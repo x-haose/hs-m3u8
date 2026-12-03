@@ -491,14 +491,15 @@ pub(super) fn unrecognized_segment(work_dir: &Path, path: &Path) -> Error {
     }
 }
 
-/// 见 [`hs_m3u8_remux::first_keyframe`]；`work_dir` 为任务目录，用于报错。要读文件，在阻塞线程池中调用。
-pub(crate) fn first_keyframe(
+/// 见 [`hs_m3u8_remux::decodable_at`]；`work_dir` 为任务目录，用于报错。要读文件，在阻塞线程池中调用。
+pub(crate) fn decodable_at(
     track: &GroupTrack,
     streams: Streams,
     container: Container,
+    start: Duration,
     work_dir: &Path,
-) -> Result<Option<Duration>, Error> {
-    hs_m3u8_remux::first_keyframe(&track_segments(track), streams, container)
+) -> Result<bool, Error> {
+    hs_m3u8_remux::decodable_at(&track_segments(track), streams, container, start)
         .map_err(|e| remux_error(e, work_dir))
 }
 

@@ -5,7 +5,9 @@ use std::time::Duration;
 use crate::group::{OpenTrack, layout_of, sources};
 use crate::input::Input;
 use crate::source::{Source, presented_us};
-use crate::{Cancel, Clip, Container, Error, Origin, StreamKind, Streams, TrackSegments, init};
+use crate::{
+    Cancel, Clip, Container, Error, Origin, StreamKind, Streams, TrackSegments, Unsupported, init,
+};
 
 /// 终点不晚于起点时报 [`Error::EmptyClip`]。
 pub(crate) fn check_clip(clip: Option<Clip>) -> Result<(), Error> {
@@ -47,39 +49,45 @@ pub(crate) fn start(
     Ok(start)
 }
 
-/// 一条轨开头的几个分片里，第一个能开始解码的视频帧离开头多久；没有这样的帧时为 None，这条轨没有视频时为 0。用于下载一段
-/// 之前判断要不要再往前取。
-pub fn first_keyframe(
+/// 一条轨开头的几个分片里有能开始解码、不晚于 `start`（从分片开头算起，容许晚 0.1 秒）的视频帧，或这条轨没有视频。
+/// 用于下载一段之前判断要不要再往前取。
+pub fn decodable_at(
     track: &TrackSegments,
     streams: Streams,
     container: Container,
-) -> Result<Option<Duration>, Error> {
+    start: Duration,
+) -> Result<bool, Error> {
     init();
     let at = Origin::Track { group: 0, track: 0 };
-    let input = match Input::open(track, at, &Cancel::never()) {
-        Ok(input) => input,
-        // 一个关键帧都没有时可能连流都探测不出
-        Err(Error::OpenInput { .. }) => return Ok(None),
+    let opened = Input::open(track, at, &Cancel::never())
+        .and_then(|input| OpenTrack::new(input, streams, container, at));
+    let opened = match opened {
+        Ok(opened) => vec![opened],
+        // 没有关键帧的分片多半也不带参数集，探测不出流或它的参数
+        Err(Error::OpenInput { .. } | Error::Unsupported(Unsupported::ParamsUnknown { .. })) => {
+            return Ok(false);
+        }
         Err(e) => return Err(e),
     };
-    let opened = vec![OpenTrack::new(input, streams, container, at)?];
     let layout = layout_of(&opened, 1)?;
     let mut sources = sources(opened, &layout, &[]);
     let source = &mut sources[0];
     if !source.has_video() {
-        return Ok(Some(Duration::ZERO));
+        return Ok(true);
     }
     while let Some((packet, mapping)) = source.read_next()? {
         if mapping.kind == StreamKind::Video {
             let first = source.first_us().expect("读到了包");
             let after = presented_us(&packet, mapping) - first;
-            return Ok(Some(Duration::from_micros(
-                u64::try_from(after).unwrap_or(0),
-            )));
+            return Ok(after <= micros(start).saturating_add(TOLERANCE_US));
         }
     }
-    Ok(None)
+    Ok(false)
 }
+
+/// 晚于起点这么多以内的关键帧当作不晚于它，微秒：音频常比视频早几十毫秒开始，播放列表声明的时长也常取整，起点正好要在一个
+/// 关键帧上时不该退回前一个。
+pub(crate) const TOLERANCE_US: i64 = 100_000;
 
 /// 微秒；大到无法表示的按最大值。
 pub(crate) fn micros(time: Duration) -> i64 {

@@ -3,6 +3,7 @@
 
 use std::collections::VecDeque;
 
+use crate::clip::TOLERANCE_US;
 use crate::ffi::{Packet, Rational, Rescale};
 use crate::group::Selected;
 use crate::inband::{Inband, Mismatch, PacketCheck};
@@ -216,7 +217,7 @@ impl Source {
             .collect();
     }
 
-    /// 读到 `target_us`（输入时间线，微秒），从不晚于它的最近一个能开始解码的视频帧起（没有视频时为音频包；都晚于它时为第
+    /// 读到 `target_us`（输入时间线，微秒），从不晚于它（视频容许 [`TOLERANCE_US`]）的最近一个能开始解码的视频帧起（没有视频时为音频包；都晚于它时为第
     /// 一个），这类流之前的包去掉，其余流留下起点之后的。
     ///
     /// 简化：起点之前的内容顺序读过去，起点所在的那个 GOP 存在内存里；大文件裁后面的一段嫌慢、或关键帧间隔长到占很多内存
@@ -224,6 +225,7 @@ impl Source {
     pub(crate) fn seek(&mut self, target_us: i64) -> Result<Found, Error> {
         let leading = self.leading();
         let video = leading == StreamKind::Video;
+        let latest_us = target_us.saturating_add(if video { TOLERANCE_US } else { 0 });
         let mut read = std::mem::take(&mut self.queue);
         let mut start = None;
         let mut end_us = i64::MIN;
@@ -245,7 +247,7 @@ impl Source {
                 }
                 continue;
             }
-            if (!video || packet.is_key()) && (start.is_none() || at <= target_us) {
+            if (!video || packet.is_key()) && (start.is_none() || at <= latest_us) {
                 start = Some(at);
                 self.queue.retain(|(_, m)| m.kind != leading);
                 self.start_from(at.min(target_us));
@@ -254,7 +256,7 @@ impl Source {
                 self.dropped[packet.stream()].before_keyframe = 0;
             }
             let dts = packet.dts().expect("读出的包都带 DTS");
-            reached |= dts.rescale(mapping.time_base, MICROS) > target_us;
+            reached |= dts.rescale(mapping.time_base, MICROS) > latest_us;
             if !video || self.decodable(&packet) {
                 self.queue.push_back((packet, mapping));
             }

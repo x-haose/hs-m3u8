@@ -94,7 +94,7 @@ impl Lane {
 
     /// 读第 `group` 组这条轨的分片 `segments`（可以没有），换到输出时间线并排进队列。`reference_us` 为本组各输入里最早的
     /// 呈现时刻（输入时间线，已按回绕对齐），`offset_us` 为本组的偏移：输出时间线上本组从 `reference_us + offset_us`
-    /// 开始。`clipped` 为本组的开头裁掉了：起点之前的 cue 不计入丢掉的。
+    /// 开始。`clipped` 为本组从只要的一段的开头起：之前的 cue 不计入丢掉的。
     pub(crate) fn load_group(
         &mut self,
         group: usize,

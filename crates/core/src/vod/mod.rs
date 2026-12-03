@@ -5,7 +5,7 @@ mod plan;
 use std::cmp::Reverse;
 use std::ops::Range;
 
-use hs_m3u8_hls::Segment;
+use hs_m3u8_hls::{InitSection, Segment};
 use hs_m3u8_remux::{Container, Streams};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
@@ -41,16 +41,35 @@ pub(crate) async fn download(
     progress: &watch::Sender<Progress>,
     cancel: &CancellationToken,
 ) -> Result<(Plan, Vec<Vec<GroupTrack>>), Error> {
+    let direct = fetcher.direct();
+    let layout = dir.layout();
     let mut plan = planner(0)?;
-    let clipped = merge.filter(|_| plan.clip().is_some());
-    if let Some((streams, container)) = clipped {
+    let mut stored = StoredInits::default();
+    let mut verified = false;
+    if let Some((streams, container)) = merge
+        && plan.clip().is_some()
+    {
         // 进度只算最后定下的计划
         let scratch = watch::Sender::new(progress.borrow().clone());
-        let inits = store_inits(&fetcher.direct(), &plan, dir.layout(), &scratch, cancel).await?;
-        verify_completed(fetcher, &plan, &names(&plan, &inits), dir, cancel).await?;
-        let mut lead_in = 0;
-        while !starts_in_time(fetcher, &plan, dir, (streams, container), &scratch, cancel).await? {
-            lead_in += 1;
+        for lead_in in 1.. {
+            let inits = store_inits(&direct, &plan, layout, &mut stored, &scratch, cancel).await?;
+            let names = names(&plan, &inits);
+            // 往前多取的分片下载之前，也要核对过已完成的
+            if !verified {
+                verified = verify_completed(fetcher, &plan, &names, dir, cancel).await?;
+            }
+            if starts_in_time(
+                fetcher,
+                &plan,
+                &names,
+                layout,
+                (streams, container),
+                &scratch,
+            )
+            .await?
+            {
+                break;
+            }
             plan = planner(lead_in)?;
         }
     }
@@ -64,11 +83,10 @@ pub(crate) async fn download(
             });
         }
     });
-    let layout = dir.layout();
-    let inits = store_inits(&fetcher.direct(), &plan, layout, progress, cancel).await?;
+    let inits = store_inits(&direct, &plan, layout, &mut stored, progress, cancel).await?;
     plan.check_inits(&inits)?;
     let names = names(&plan, &inits);
-    if clipped.is_none() {
+    if !verified {
         verify_completed(fetcher, &plan, &names, dir, cancel).await?;
     }
 
@@ -103,30 +121,26 @@ pub(crate) async fn download(
 async fn starts_in_time(
     fetcher: &mut Fetcher,
     plan: &Plan,
-    dir: &WorkDir,
+    names: &[Vec<SegmentName>],
+    layout: &Layout,
     (streams, container): (&[Streams], Container),
     scratch: &watch::Sender<Progress>,
-    cancel: &CancellationToken,
 ) -> Result<bool, Error> {
     let clipping = plan.clip().expect("只要一段时才调用");
     if !clipping.extendable() {
         return Ok(true);
     }
-    let layout = dir.layout();
-    let inits = store_inits(&fetcher.direct(), plan, layout, scratch, cancel).await?;
-    let names = names(plan, &inits);
     let track = streams
         .iter()
         .position(|&s| s != Streams::Subtitles)
         .expect("至少一条音视频轨");
     let first = plan.groups[0][track].start;
-    let item = items(plan, &names, layout)[track][first].take();
+    let item = items(plan, names, layout)[track][first].take();
     fetch(fetcher, item.into_iter().collect(), scratch).await?;
     let head = GroupTrack::of(layout, track, &names[track][first..=first]);
-    let (streams, root) = (streams[track], layout.root().to_path_buf());
-    let keyframe =
-        blocking(move || output::first_keyframe(&head, streams, container, &root)).await??;
-    Ok(keyframe.is_some_and(|after| after <= clipping.lead()))
+    let (streams, start) = (streams[track], clipping.lead());
+    let root = layout.root().to_path_buf();
+    blocking(move || output::decodable_at(&head, streams, container, start, &root)).await?
 }
 
 /// 各轨各分片的下载项：`items[t][i]` 为第 t 条轨第 i 个分片的，先下的取走后为 None。
@@ -161,19 +175,20 @@ const RECHECK_GROUPS: usize = 16;
 /// 每组最多试几个已完成的分片：取不到（404/410）的才换下一个，一次很快的请求；滚动删除旧分片的回看源可能要多试几个。
 const RECHECK_TRIES: usize = 16;
 
-/// 见 [`download`]：要核对的组里已完成的分片重新下载，与已存的比较；都相同而记录须核对时改记。
+/// 见 [`download`]：要核对的组里已完成的分片重新下载，与已存的比较；都相同而记录须核对时改记。计划里的都已完成、不必核对时
+/// 返回 false。
 async fn verify_completed(
     fetcher: &Fetcher,
     plan: &Plan,
     names: &[Vec<SegmentName>],
     dir: &WorkDir,
     cancel: &CancellationToken,
-) -> Result<(), Error> {
+) -> Result<bool, Error> {
     let layout = dir.layout();
     let groups = recheck_candidates(plan, names, layout);
     let (tracks, changed) = (plan.tracks.len(), dir.source_change().is_some());
     let Some(picked) = blocking(move || to_verify(groups, tracks, changed)).await?? else {
-        return Ok(());
+        return Ok(false);
     };
     match recheck_all(&fetcher.direct(), picked, fetcher.limit(), cancel).await? {
         Recheck::Same => {}
@@ -187,7 +202,7 @@ async fn verify_completed(
     if changed {
         dir.adopt_record().await?;
     }
-    Ok(())
+    Ok(true)
 }
 
 /// 计划里各组各轨的分片，作为核对的候选。
@@ -325,11 +340,16 @@ async fn fetch(
         .await
 }
 
-/// 拉取并存入各轨的 init 段，返回 `inits[t][i]`：第 t 条轨 `inits[i]` 的内容指纹。
+/// 这次运行已拉取并存入的 init 段：轨号与 init 段、内容指纹、字节数。
+#[derive(Default)]
+struct StoredInits(Vec<((usize, InitSection), Fingerprint, u64)>);
+
+/// 拉取并存入各轨的 init 段（`stored` 里有的不再拉取），返回 `inits[t][i]`：第 t 条轨 `inits[i]` 的内容指纹。
 async fn store_inits(
     direct: &Direct,
     plan: &Plan,
     layout: &Layout,
+    stored: &mut StoredInits,
     progress: &watch::Sender<Progress>,
     cancel: &CancellationToken,
 ) -> Result<Vec<Vec<Fingerprint>>, Error> {
@@ -337,10 +357,19 @@ async fn store_inits(
     for (track, t) in plan.tracks.iter().enumerate() {
         let mut fingerprints: Vec<Fingerprint> = Vec::with_capacity(t.inits.len());
         for init in &t.inits {
-            let data = direct.fetch_init(init, Permit::Vod, cancel).await?;
-            let len = data.len() as u64;
-            let fingerprint = Fingerprint::of_content(&data);
-            workdir::store_init(layout, track, fingerprint, data).await?;
+            let key = (track, init.clone());
+            let known = stored.0.iter().find(|(k, ..)| *k == key);
+            let (fingerprint, len) = match known {
+                Some(&(_, fingerprint, len)) => (fingerprint, len),
+                None => {
+                    let data = direct.fetch_init(init, Permit::Vod, cancel).await?;
+                    let len = data.len() as u64;
+                    let fingerprint = Fingerprint::of_content(&data);
+                    workdir::store_init(layout, track, fingerprint, data).await?;
+                    stored.0.push((key, fingerprint, len));
+                    (fingerprint, len)
+                }
+            };
             // 内容相同的 init 段共用一个文件，字节数只计一次
             if !fingerprints.contains(&fingerprint) {
                 progress.send_modify(|p| p.add_bytes(track, len));

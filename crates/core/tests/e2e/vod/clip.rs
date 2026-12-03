@@ -102,12 +102,10 @@ async fn separate_audio_is_clipped_at_the_same_time() {
     }
 }
 
-/// 分片不以关键帧开头：往前多取，直到有不晚于起点的。
-#[tokio::test(flavor = "multi_thread")]
-async fn earlier_segments_are_fetched_until_a_keyframe() {
-    let dir = test_dir("clip_keyframe");
+/// 4 秒只有开头一个关键帧，切成两片；要后一片里的一段。
+async fn long_gop(name: &str) -> (Server, JobRequest) {
+    let dir = test_dir(name);
     let server = Server::start().await;
-    // 4 秒只有开头一个关键帧，切成两片
     let mut list = String::from("#EXTM3U\n#EXT-X-TARGETDURATION:2\n");
     for name in ["seg0.ts", "seg1.ts"] {
         server.put(name, fixture(&format!("ts_long_gop/{name}")));
@@ -116,10 +114,40 @@ async fn earlier_segments_are_fetched_until_a_keyframe() {
     server.put("index.m3u8", list + "#EXT-X-ENDLIST\n");
     let mut req = request(server.url("index.m3u8"), &dir);
     req.clip = clip(3000, None);
-    let output = run(req).await.unwrap();
+    (server, req)
+}
 
+/// 分片不以关键帧开头：往前多取，直到有不晚于起点的。
+#[tokio::test(flavor = "multi_thread")]
+async fn earlier_segments_are_fetched_until_a_keyframe() {
+    let (server, req) = long_gop("clip_keyframe").await;
+    let output = run(req).await.unwrap();
     assert_range(&output, 0, 4000);
     assert_eq!((server.hits("seg0.ts"), server.hits("seg1.ts")), (1, 1));
+}
+
+/// 往前多取时中断，来源换了内容再续传：报错，不把两份内容拼在一起。
+#[tokio::test(flavor = "multi_thread")]
+async fn earlier_segments_of_changed_sources_are_not_mixed_in() {
+    let (server, req) = long_gop("clip_changed").await;
+    server.status("seg0.ts", StatusCode::FORBIDDEN);
+    run(req.clone()).await.unwrap_err();
+
+    for i in 0..2 {
+        server.put(
+            &format!("seg{i}.ts"),
+            fixture(&format!("ts_long/seg{i}.ts")),
+        );
+    }
+    let err = run(req).await.unwrap_err();
+    let unverified = matches!(
+        &err,
+        Error::WorkDir {
+            problem: WorkDirProblem::SourceUnverified,
+            ..
+        }
+    );
+    assert!(unverified, "{err:?}");
 }
 
 /// 标了 EXT-X-GAP 而合并不了的段不在输出里，起止仍按播放列表的时间线。

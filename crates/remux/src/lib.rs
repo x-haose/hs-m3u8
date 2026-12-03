@@ -59,7 +59,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Once};
 use std::time::Duration;
 
-pub use crate::clip::first_keyframe;
+pub use crate::clip::decodable_at;
 pub use crate::codecs::{Codec, Container};
 pub use crate::error::{Error, FfmpegError, Origin, Unsupported};
 pub use crate::files::{FileInput, merge_files};
