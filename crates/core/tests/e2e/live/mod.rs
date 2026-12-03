@@ -31,7 +31,7 @@ pub(crate) fn playlist(indices: &[u64], end: bool) -> String {
 }
 
 /// 同 [`playlist`]，分片路径为 `<dir>seg<i>.ts`，与 [`put_long`] 的 `dir` 对应。
-fn playlist_in(dir: &str, indices: &[u64], end: bool) -> String {
+pub(crate) fn playlist_in(dir: &str, indices: &[u64], end: bool) -> String {
     media_playlist("0.1", dir, indices, end)
 }
 
@@ -202,7 +202,7 @@ fn signed_fmp4_playlist(dir: &str, target: &str, count: usize, sig: u32, end: bo
 }
 
 /// 主播放列表：一个视频变体 video.m3u8，音频 rendition audio.m3u8。
-fn put_split_master(server: &Server) {
+pub(crate) fn put_split_master(server: &Server) {
     server.put(
         "master.m3u8",
         "#EXTM3U\n\

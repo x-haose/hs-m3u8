@@ -2,11 +2,12 @@
 
 use std::time::Duration;
 
-use hs_m3u8_core::{Clip, Error, JobRequest, Output};
+use axum::http::StatusCode;
+use hs_m3u8_core::{Clip, Error, JobRequest, Output, WorkDirProblem};
 
-use crate::live::{playlist, put_long};
+use crate::live::{playlist, playlist_in, put_long, put_split_master};
 use crate::server::Server;
-use crate::{both_targets, engine, request, run, test_dir};
+use crate::{both_targets, engine, fixture, request, run, test_dir};
 
 fn clip(start: u64, end: Option<u64>) -> Option<Clip> {
     Some(Clip {
@@ -55,24 +56,70 @@ async fn only_overlapping_segments_are_downloaded() {
     assert_eq!(index.matches("#EXTINF").count(), 2);
 }
 
-/// 同一任务目录换一段：已下的沿用，不在新的一段里的不计入进度。
+/// 同一任务目录换一段报错，给同一段时接着下。
 #[tokio::test(flavor = "multi_thread")]
-async fn another_clip_reuses_the_work_dir() {
-    let (_server, mut req, _dir) = source("clip_reuse").await;
-    req.output.keep_work_dir = true;
-    req.output.overwrite = true;
+async fn work_dirs_belong_to_one_clip() {
+    let (server, mut req, _dir) = source("clip_other").await;
+    server.status("seg1.ts", StatusCode::FORBIDDEN);
     req.clip = clip(0, Some(2000));
-    run(req.clone()).await.unwrap();
+    run(req.clone()).await.unwrap_err();
+    put_long(&server, "", &[1]);
 
-    req.clip = clip(1500, None);
-    let job = engine().start(req).unwrap();
-    let progress = job.control().progress();
-    let output = job.wait().await.unwrap();
+    let mut other = req.clone();
+    other.clip = clip(2000, None);
+    let err = run(other).await.unwrap_err();
+    let changed = matches!(
+        &err,
+        Error::WorkDir {
+            problem: WorkDirProblem::PlanChanged,
+            ..
+        }
+    );
+    assert!(changed, "{err:?}");
+    assert_range(&run(req).await.unwrap(), 0, 2000);
+}
 
-    assert_range(&output, 1000, 4000);
-    let last = progress.borrow().clone();
-    assert_eq!((last.segments.done, last.segments.total), (3, 3));
-    assert_eq!(last.duration, Duration::from_secs(3));
+/// 独立音频的分片比视频的长一点：切点错开一个分片以上也裁在同一处。
+#[tokio::test(flavor = "multi_thread")]
+async fn separate_audio_is_clipped_at_the_same_time() {
+    let dir = test_dir("clip_split");
+    let server = Server::start().await;
+    put_split_master(&server);
+    for (kind, duration) in [("video", "1"), ("audio", "1.021")] {
+        put_long(&server, &format!("{kind}/"), &[0, 1, 2, 3]);
+        let list = playlist_in(&format!("{kind}/"), &[0, 1, 2, 3], true);
+        let list = list.replacen("#EXTINF:1,", &format!("#EXTINF:{duration},"), 1);
+        server.put(&format!("{kind}.m3u8"), list);
+    }
+    for (start, end) in [(2200, 3500), (1000, 2000), (3900, 4000)] {
+        let mut req = request(server.url("master.m3u8"), &dir.join(start.to_string()));
+        req.clip = clip(start, Some(end));
+        let output = run(req).await.unwrap();
+        assert_range(&output, start / 1000 * 1000, end);
+        let report = &output.merged.unwrap().report;
+        let lengths = [0, 1].map(|i: usize| report.streams[i].duration.as_millis());
+        assert!(lengths[0].abs_diff(lengths[1]) < 300, "{lengths:?}");
+    }
+}
+
+/// 分片不以关键帧开头：往前多取，直到有不晚于起点的。
+#[tokio::test(flavor = "multi_thread")]
+async fn earlier_segments_are_fetched_until_a_keyframe() {
+    let dir = test_dir("clip_keyframe");
+    let server = Server::start().await;
+    // 4 秒只有开头一个关键帧，切成两片
+    let mut list = String::from("#EXTM3U\n#EXT-X-TARGETDURATION:2\n");
+    for name in ["seg0.ts", "seg1.ts"] {
+        server.put(name, fixture(&format!("ts_long_gop/{name}")));
+        list += &format!("#EXTINF:2,\n{name}\n");
+    }
+    server.put("index.m3u8", list + "#EXT-X-ENDLIST\n");
+    let mut req = request(server.url("index.m3u8"), &dir);
+    req.clip = clip(3000, None);
+    let output = run(req).await.unwrap();
+
+    assert_range(&output, 0, 4000);
+    assert_eq!((server.hits("seg0.ts"), server.hits("seg1.ts")), (1, 1));
 }
 
 /// 标了 EXT-X-GAP 而合并不了的段不在输出里，起止仍按播放列表的时间线。

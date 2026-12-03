@@ -8,6 +8,7 @@ mod options;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use hs_m3u8_remux::{
     Cancel, Container, Control, DiscontinuityGroup, Merged, Segment, Streams, SubtitleCues,
@@ -490,6 +491,17 @@ pub(super) fn unrecognized_segment(work_dir: &Path, path: &Path) -> Error {
     }
 }
 
+/// 见 [`hs_m3u8_remux::first_keyframe`]；`work_dir` 为任务目录，用于报错。要读文件，在阻塞线程池中调用。
+pub(crate) fn first_keyframe(
+    track: &GroupTrack,
+    streams: Streams,
+    container: Container,
+    work_dir: &Path,
+) -> Result<Option<Duration>, Error> {
+    hs_m3u8_remux::first_keyframe(&track_segments(track), streams, container)
+        .map_err(|e| remux_error(e, work_dir))
+}
+
 /// 合并或核对任务目录里的分片时 remux 的错误：放不进合并文件的为 [`crate::Unsupported::Merge`]；认不出的分片、结构不对的
 /// fMP4 与解析不了的字幕分片为任务目录损坏（下载时都核对过，即目录里的文件被改动过），认不出的与写本地 HLS 时相同（见
 /// [`unrecognized_segment`]）；读分片、写出、关闭或回读输出时文件出错为 [`Error::Io`]（如盘满），取消为
@@ -522,20 +534,21 @@ fn remux_error(error: hs_m3u8_remux::Error, work_dir: &Path) -> Error {
 
 fn remux_group(tracks: &[GroupTrack]) -> DiscontinuityGroup {
     DiscontinuityGroup {
-        tracks: tracks
+        tracks: tracks.iter().map(track_segments).collect(),
+    }
+}
+
+fn track_segments(track: &GroupTrack) -> TrackSegments {
+    TrackSegments {
+        init: track.init.clone(),
+        segments: track
+            .segments
             .iter()
-            .map(|t| TrackSegments {
-                init: t.init.clone(),
-                segments: t
-                    .segments
-                    .iter()
-                    .map(|s| Segment {
-                        path: s.path.clone(),
-                        duration_us: s.duration_us,
-                    })
-                    .collect(),
-                gaps: t.gaps.clone(),
+            .map(|s| Segment {
+                path: s.path.clone(),
+                duration_us: s.duration_us,
             })
             .collect(),
+        gaps: track.gaps.clone(),
     }
 }

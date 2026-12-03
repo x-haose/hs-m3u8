@@ -176,7 +176,12 @@ fn write(
     }
     if let Some(clip) = control.clip {
         let origins: Vec<i64> = sources.iter().map(|s| -s.offset_us).collect();
-        let start = clip::start(&mut sources, &origins, clip)?;
+        // 从开头起时照样带上 0 之前的编码器起始延迟
+        let start = if clip.start.is_zero() {
+            0
+        } else {
+            clip::start(&mut sources, &origins, clip, false)?
+        };
         for source in &mut sources {
             source.offset_us -= start;
         }

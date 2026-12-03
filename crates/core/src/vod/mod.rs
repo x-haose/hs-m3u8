@@ -20,7 +20,8 @@ use crate::recheck::{Candidate, OnTransient, Recheck, recheck};
 use crate::workdir::{self, Layout, SegmentName, SessionStart, WorkDir};
 use crate::{Error, Progress, Stage, WorkDirProblem, blocking};
 
-/// 下载计划中的 init 段与尚未完成的分片到任务目录 `dir`，返回合并输入；返回 `Ok` 即全部已在任务目录中。合并时 `merge`
+/// 下载计划（`planner` 按开头往前多取的分片数给出，见 [`starts_in_time`]）中的 init 段与尚未完成的分片到任务目录 `dir`，返回
+/// 定下的计划与合并输入；返回 `Ok` 即全部已在任务目录中。合并时 `merge`
 /// 为各轨的取流方式与合并文件的容器：先下各组各轨的第一个分片，核对能否放进（见 [`output::check_merge`]），放不进的不必
 /// 下完才报。
 ///
@@ -34,12 +35,26 @@ use crate::{Error, Progress, Stage, WorkDirProblem, blocking};
 /// 任务被取消时返回 [`Error::Cancelled`]。
 pub(crate) async fn download(
     fetcher: &mut Fetcher,
-    plan: &Plan,
+    planner: impl Fn(usize) -> Result<Plan, Error>,
     dir: &WorkDir,
     merge: Option<(&[Streams], Container)>,
     progress: &watch::Sender<Progress>,
     cancel: &CancellationToken,
-) -> Result<Vec<Vec<GroupTrack>>, Error> {
+) -> Result<(Plan, Vec<Vec<GroupTrack>>), Error> {
+    let mut plan = planner(0)?;
+    let clipped = merge.filter(|_| plan.clip().is_some());
+    if let Some((streams, container)) = clipped {
+        // 进度只算最后定下的计划
+        let scratch = watch::Sender::new(progress.borrow().clone());
+        let inits = store_inits(&fetcher.direct(), &plan, dir.layout(), &scratch, cancel).await?;
+        verify_completed(fetcher, &plan, &names(&plan, &inits), dir, cancel).await?;
+        let mut lead_in = 0;
+        while !starts_in_time(fetcher, &plan, dir, (streams, container), &scratch, cancel).await? {
+            lead_in += 1;
+            plan = planner(lead_in)?;
+        }
+    }
+    let plan = plan;
     progress.send_modify(|p| {
         p.stage = Stage::Downloading;
         for (track, (total, gap)) in plan.track_counts().enumerate() {
@@ -50,12 +65,14 @@ pub(crate) async fn download(
         }
     });
     let layout = dir.layout();
-    let inits = store_inits(&fetcher.direct(), plan, layout, progress, cancel).await?;
+    let inits = store_inits(&fetcher.direct(), &plan, layout, progress, cancel).await?;
     plan.check_inits(&inits)?;
-    let names = names(plan, &inits);
-    verify_completed(fetcher, plan, &names, dir, cancel).await?;
+    let names = names(&plan, &inits);
+    if clipped.is_none() {
+        verify_completed(fetcher, &plan, &names, dir, cancel).await?;
+    }
 
-    let mut items = items(plan, &names, layout);
+    let mut items = items(&plan, &names, layout);
     if let Some((streams, container)) = merge {
         let heads = plan
             .groups
@@ -65,7 +82,7 @@ pub(crate) async fn download(
             .filter_map(|(track, range)| items[track][range.start].take())
             .collect();
         fetch(fetcher, heads, progress).await?;
-        let groups: Vec<(usize, Vec<GroupTrack>)> = group_input(plan, &names, layout, |range| {
+        let groups: Vec<(usize, Vec<GroupTrack>)> = group_input(&plan, &names, layout, |range| {
             range.start..range.end.min(range.start + 1)
         })
         .into_iter()
@@ -77,7 +94,39 @@ pub(crate) async fn download(
     }
     let rest = items.into_iter().flatten().flatten().collect();
     fetch(fetcher, rest, progress).await?;
-    Ok(group_input(plan, &names, layout, Range::clone))
+    let groups = group_input(&plan, &names, layout, Range::clone);
+    Ok((plan, groups))
+}
+
+/// 只要一段时，第一条音视频轨下载的第一个分片里有不晚于起点的关键帧，或前面没有可以多取的了。分片多以关键帧开头，不是时
+/// （关键帧间隔比分片长）要往前多取，不然起点处的画面解不出。下载这个分片，计入 `scratch`。
+async fn starts_in_time(
+    fetcher: &mut Fetcher,
+    plan: &Plan,
+    dir: &WorkDir,
+    (streams, container): (&[Streams], Container),
+    scratch: &watch::Sender<Progress>,
+    cancel: &CancellationToken,
+) -> Result<bool, Error> {
+    let clipping = plan.clip().expect("只要一段时才调用");
+    if !clipping.extendable() {
+        return Ok(true);
+    }
+    let layout = dir.layout();
+    let inits = store_inits(&fetcher.direct(), plan, layout, scratch, cancel).await?;
+    let names = names(plan, &inits);
+    let track = streams
+        .iter()
+        .position(|&s| s != Streams::Subtitles)
+        .expect("至少一条音视频轨");
+    let first = plan.groups[0][track].start;
+    let item = items(plan, &names, layout)[track][first].take();
+    fetch(fetcher, item.into_iter().collect(), scratch).await?;
+    let head = GroupTrack::of(layout, track, &names[track][first..=first]);
+    let (streams, root) = (streams[track], layout.root().to_path_buf());
+    let keyframe =
+        blocking(move || output::first_keyframe(&head, streams, container, &root)).await??;
+    Ok(keyframe.is_some_and(|after| after <= clipping.lead()))
 }
 
 /// 各轨各分片的下载项：`items[t][i]` 为第 t 条轨第 i 个分片的，先下的取走后为 None。

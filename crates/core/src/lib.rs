@@ -98,7 +98,6 @@ pub use request::{
     Body, Call, HttpOptions, JobRequest, KeyOverride, LiveOptions, LiveStart, Method, Proxy,
     RetryPolicy, Source, Timeouts, check_option_header,
 };
-
 pub use tokio_util::sync::CancellationToken;
 pub use url::Url;
 
@@ -112,11 +111,12 @@ pub mod remux {
 }
 
 /// 把几个完整文件（如分开下载的视频与音频）的流原样复制进 `output`（`container` 的格式），在阻塞线程池中执行；格式、
-/// 编码、时间线、临时文件与各种失败见 [`hs_m3u8_remux::merge_files`]：失败或取消时 `output` 不变。`clip` 有值时只要这一段，
-/// 规则与 [`JobRequest::clip`] 相同：终点不晚于起点报 [`Error::InvalidInput`]，起点在内容结束之后报 [`Error::ClipBeyondEnd`]，
-/// 实际的起止见 [`remux::MediaReport::clip`]；只有一个输入时也可以。`cancel` 取消、或
-/// 返回的 future 被丢弃时合并在下一处检查停下，以 [`Error::Cancelled`] 结束；其余失败为 [`Error::Remux`]。`progress`
-/// 以写完的字节数调用，合计为各输入文件的字节数（见 [`remux::WriteProgress`]）。
+/// 编码、时间线、临时文件与各种失败见 [`hs_m3u8_remux::merge_files`]：失败或取消时 `output` 不变。`cancel` 取消、或
+/// 返回的 future 被丢弃时合并在下一处检查停下，以 [`Error::Cancelled`] 结束；其余失败除下面两种外为 [`Error::Remux`]。
+/// `progress` 以写完的字节数调用，合计为各输入文件的字节数（见 [`remux::WriteProgress`]）。
+///
+/// `clip` 有值时只要这一段，时刻从各文件开头算起，裁法与 [`JobRequest::clip`] 的合并文件相同，实际的起止见
+/// [`remux::MediaReport::clip`]。终点不晚于起点报 [`Error::InvalidInput`]，起点在内容结束之后报 [`Error::ClipBeyondEnd`]。
 pub async fn merge_files(
     inputs: Vec<remux::FileInput>,
     output: std::path::PathBuf,
@@ -125,7 +125,6 @@ pub async fn merge_files(
     cancel: CancellationToken,
     progress: remux::WriteProgress,
 ) -> Result<remux::MediaReport, Error> {
-    request::check_clip(clip)?;
     let _cancel_on_drop = cancel.clone().drop_guard();
     let control = hs_m3u8_remux::Control {
         cancel: hs_m3u8_remux::Cancel::new(move || cancel.is_cancelled()),
@@ -137,6 +136,7 @@ pub async fn merge_files(
         .map_err(|error| match error {
             hs_m3u8_remux::Error::Cancelled => Error::Cancelled,
             hs_m3u8_remux::Error::ClipBeyondEnd { duration } => Error::ClipBeyondEnd { duration },
+            error @ hs_m3u8_remux::Error::EmptyClip => Error::InvalidInput(error.to_string()),
             other => Error::Remux(Box::new(other)),
         })
 }

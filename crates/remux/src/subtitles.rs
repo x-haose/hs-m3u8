@@ -94,13 +94,14 @@ impl Lane {
 
     /// 读第 `group` 组这条轨的分片 `segments`（可以没有），换到输出时间线并排进队列。`reference_us` 为本组各输入里最早的
     /// 呈现时刻（输入时间线，已按回绕对齐），`offset_us` 为本组的偏移：输出时间线上本组从 `reference_us + offset_us`
-    /// 开始。
+    /// 开始。`clipped` 为本组的开头裁掉了：起点之前的 cue 不计入丢掉的。
     pub(crate) fn load_group(
         &mut self,
         group: usize,
         segments: &TrackSegments,
         reference_us: i64,
         offset_us: i64,
+        clipped: bool,
     ) -> Result<(), Error> {
         self.group = group;
         let at = self.at();
@@ -112,6 +113,7 @@ impl Lane {
             for cue in parsed.cues {
                 match align(cue, parsed.map.as_ref(), reference_us, offset_us, start_us) {
                     Some(cue) => cues.push(cue),
+                    None if clipped => {}
                     None => self.aligned_discarded += 1,
                 }
             }
@@ -183,7 +185,8 @@ impl Lane {
         self.queue.push_back(packet);
     }
 
-    /// 各组对齐后的 cue，按起点排列（起点相同的保持原来的先后）：前一组里起点晚于画面结尾的 cue 可以晚于后一组开头的。
+    /// 各组对齐后的 cue，到 `end_us`（输出时间线上的微秒，到结尾为 [`i64::MAX`]）为止，跨过它的截短；按起点排列（起点相同
+    /// 的保持原来的先后）：前一组里起点晚于画面结尾的 cue 可以晚于后一组开头的。
     pub(crate) fn into_cues(mut self, end_us: i64) -> Vec<Cue> {
         self.cues.retain(|c| c.start_us < end_us);
         for cue in &mut self.cues {

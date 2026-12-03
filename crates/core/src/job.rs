@@ -196,18 +196,18 @@ async fn run_vod(
 ) -> Result<Output, Error> {
     let streams = resolved.streams();
     let selection = resolved.selection_record();
-    let plan = Plan::new(
-        resolved.tracks,
-        &streams,
-        task.request.key.is_some(),
-        task.request.clip,
-    )?;
+    let (tracks, custom_key) = (resolved.tracks, task.request.key.is_some());
+    let clip = task.request.clip;
+    let planner = |lead_in| {
+        let clip = clip.map(|clip| (clip, lead_in));
+        Plan::new(tracks.clone(), &streams, custom_key, clip)
+    };
     let record = HlsRecord {
         preference_digest,
         url_digest: url_digest(&task.request.source.url),
         selection,
         kind: RecordKind::Vod {
-            plan_digest: plan.digest(),
+            plan_digest: planner(0)?.digest(),
         },
     };
     let dir = WorkDir::open(
@@ -223,9 +223,9 @@ async fn run_vod(
         .output
         .merged()
         .map(|(_, container)| (streams.as_slice(), container));
-    let groups = vod::download(
+    let (plan, groups) = vod::download(
         &mut fetcher,
-        &plan,
+        planner,
         &dir,
         merge,
         &task.progress,
@@ -238,7 +238,7 @@ async fn run_vod(
         selection: dir.record().selection.clone(),
         missed: plan.missed(),
         live: None,
-        clip: plan.clip(),
+        clip: plan.clip().cloned(),
     };
     task.finish(dir, input).await
 }

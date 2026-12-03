@@ -4,6 +4,7 @@ use std::path::Path;
 
 use crate::chain::ffmpeg_path;
 use crate::clip::{self, check_clip};
+use crate::compare::Desc;
 use crate::ffi::Rescale;
 use crate::group::{add_unused, layout_of, open_group, primed, references_of};
 use crate::source::{Source, presented_us};
@@ -157,14 +158,16 @@ fn write_groups(
     let references = references_of(&sources, media_outputs);
     if let Some(clip) = control.clip {
         let wraps = wrap_shifts_us(&sources);
-        let origin_us =
-            earliest_us(&sources, &wraps).ok_or(Error::EmptyGroup { group: groups[0].0 })?;
+        let leading = clip::leading(&sources);
+        let empty = || Error::EmptyGroup { group: groups[0].0 };
+        let origin_us = sources[leading].first_us().ok_or_else(empty)? + wraps[leading];
         let origins: Vec<i64> = wraps.iter().map(|wrap| origin_us - wrap).collect();
-        let start = clip::start(&mut sources, &origins, clip)?;
+        clip::start(&mut sources, &origins, clip, groups.len() > 1)?;
         for source in &mut sources {
             source.prime()?;
         }
-        muxer.clip(clip, start);
+        let start_us = earliest_us(&sources, &wraps).ok_or_else(empty)?;
+        muxer.clip(clip, start_us - origin_us);
     }
     let (group, tracks0) = groups[0];
     write_group(
@@ -192,6 +195,9 @@ fn write_groups(
         if let Some((output, _)) = lane.output {
             muxer.set_discarded_cues(output, lane.aligned_discarded + lane.packet_discarded);
         }
+    }
+    if control.clip.is_some() {
+        check_written(&muxer, &layout, groups[0].0)?;
     }
     let end_us = muxer.clip_end_us();
     let report = muxer.finish_verified(path, cancel, unused)?;
@@ -224,7 +230,8 @@ fn write_group(
         source.offset_us = wrap_us + offset_us;
     }
     for lane in lanes.iter_mut() {
-        lane.load_group(group, &tracks[lane.track], reference_us, offset_us)?;
+        let clipped = muxer.clips_start(group);
+        lane.load_group(group, &tracks[lane.track], reference_us, offset_us, clipped)?;
     }
     // 全组已写出的最大 DTS，输出时间线上的微秒
     let mut clock_us: Option<i64> = None;
@@ -277,6 +284,23 @@ fn offset_of(
         muxer.coarsest_tick_us(),
     );
     Ok((offset_us, min_pts_us))
+}
+
+/// 只要一段时，各路音视频流在这一段里都有内容，否则报 [`Error::EmptyInput`]：MP4 封装器不写没有包的轨，回读对不上。
+fn check_written(muxer: &Muxer, layout: &[Vec<Desc>], group: usize) -> Result<(), Error> {
+    let outputs = layout
+        .iter()
+        .enumerate()
+        .flat_map(|(track, descs)| descs.iter().map(move |desc| (track, desc)));
+    for (output, (track, desc)) in outputs.enumerate() {
+        if muxer.outcome(output).0 == 0 {
+            return Err(Error::EmptyInput {
+                at: Origin::Track { group, track },
+                kind: desc.shape.kind(),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// 各输入排着的包里最早的呈现时刻，按回绕对齐后的微秒；一个包都没有时为 None。

@@ -19,6 +19,7 @@ use crate::selection::{SelectionRecord, track_streams};
 use crate::{Error, Unsupported};
 
 /// 解析得到的一条轨：媒体播放列表的地址与首次拉到的内容。轨号见 [`crate::Selected`]。
+#[derive(Clone)]
 pub(crate) struct ResolvedTrack {
     pub url: Url,
     pub playlist: MediaPlaylist,

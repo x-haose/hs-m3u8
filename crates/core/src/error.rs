@@ -2,7 +2,7 @@
 //!
 //! 按调用方的处理方式分类：
 //! - 改请求再试：[`Error::InvalidInput`]；[`Error::OutputExists`]（要求覆盖）；[`Error::OutputOccupied`]（换路径）；
-//!   [`Error::Select`]（选轨偏好与来源不符）；[`Error::LiveNotEnabled`]（开启直播录制）；[`Unsupported::Merge`]、
+//!   [`Error::Select`]（选轨偏好与来源不符）；[`Error::LiveNotEnabled`]（开启直播录制）；[`Error::ClipBeyondEnd`]、[`Error::ClipLive`]（改或去掉只要的一段）；[`Unsupported::Merge`]、
 //!   [`Unsupported::Hls`]（改用另一种输出）；
 //! - 来源本身不行，同样的请求再试也不会成功：[`Error::Playlist`]、[`Error::NotMediaPlaylist`]、[`Error::Unsupported`]
 //!   的其余各项、[`Error::Integrity`]、[`Error::KeyLength`]、[`Error::ResponseTooLarge`]；文件任务的来源换了：
@@ -65,6 +65,12 @@ pub enum Error {
     /// 来源是直播，而 [`crate::JobRequest::live`] 为 None
     #[error("来源是直播（播放列表没有 EXT-X-ENDLIST），请求没有开启直播录制")]
     LiveNotEnabled,
+    /// 只要的一段（[`crate::JobRequest::clip`]、[`crate::merge_files`]）从内容结束之后才开始；`duration` 为内容的总时长
+    #[error("只要的一段从内容结束（{duration:?}）之后才开始")]
+    ClipBeyondEnd { duration: Duration },
+    /// 要的是一段（[`crate::JobRequest::clip`]），而来源是直播
+    #[error("来源是直播，不能只要一段")]
+    ClipLive,
     #[error("不支持：{0}")]
     Unsupported(Unsupported),
     /// 请求失败；在最外层时是播放列表或 init 段的请求（分片与 key 的包在 [`Error::Segment`]、[`Error::Key`] 里）。
@@ -150,12 +156,6 @@ pub enum Error {
         path: PathBuf,
         cause: io::Error,
     },
-    /// 只要的一段（[`crate::JobRequest::clip`]、[`crate::merge_files`]）从内容结束之后才开始；`duration` 为内容的总时长
-    #[error("只要的一段从内容结束（{duration:?}）之后才开始")]
-    ClipBeyondEnd { duration: Duration },
-    /// 要的是一段（[`crate::JobRequest::clip`]），而来源是直播
-    #[error("来源是直播，不能只要一段")]
-    ClipLive,
     /// 路径的根 `root`（Windows 的盘符、网络共享）读不到：盘不在、共享连不上或没有权限。根下的东西看不到不当作没有，
     /// 不据此删东西、丢记录
     #[error("读不到 {}：{cause}", .root.display())]
@@ -742,9 +742,9 @@ pub enum WorkDirProblem {
     /// （含自动选到的字幕这次多了或少了）照样报这一项
     #[error("来源的轨道与记录的不同")]
     TracksMismatch,
-    /// 点播：播放列表的分片与记录的不一致（多为换了另一档或来源重新生成了分片），已下载的不能沿用，重新选轨也不行；换一
-    /// 个任务目录，或放弃任务（[`crate::Engine::discard`]）
-    #[error("播放列表的分片与记录的不一致，不能续传")]
+    /// 点播：播放列表的分片与记录的不一致（多为换了另一档或来源重新生成了分片），或要的是另一段
+    /// （[`crate::JobRequest::clip`]），已下载的不能沿用，重新选轨也不行；换一个任务目录，或放弃任务（[`crate::Engine::discard`]）
+    #[error("播放列表的分片或要的一段与记录的不一致，不能续传")]
     PlanChanged,
     /// 记录的变体或音频 rendition 已不在主播放列表中：身份相同的已不在，或按稳定 ID 找到的那条分辨率、编码种类与记录的
     /// 不同。选的仍是同一内容时，重新探测后用新得到的 `choice()`（或别的偏好）并重新选轨

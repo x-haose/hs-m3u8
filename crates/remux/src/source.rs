@@ -50,6 +50,8 @@ pub(crate) struct Source {
     last_segment: Option<usize>,
     /// 补开头缺的 DTS（见 [`Source::read_input`]）
     fill: DtsFill,
+    /// 按输入流下标：第一个包呈现的时刻，见 [`Source::first_us`]
+    first_us: Vec<Option<i64>>,
     /// 只要一段时，这一刻（输入时间线，微秒）之前的非视频包不要；视频的起点见 [`Source::seek`]
     from_us: Option<i64>,
     /// 已读出、待写入的包及其映射；包一定带 DTS
@@ -108,6 +110,7 @@ impl Source {
             keyframe_pts: vec![None; streams],
             fill: DtsFill::new(&mapped),
             last_segment: None,
+            first_us: vec![None; streams],
             from_us: None,
             queue: VecDeque::new(),
             finished: false,
@@ -150,6 +153,7 @@ impl Source {
                 self.dropped[packet.stream()].without_dts += 1;
                 continue;
             }
+            self.first_us[packet.stream()].get_or_insert_with(|| presented_us(&packet, mapping));
             if mapping.kind == StreamKind::Video && !self.decodable(&packet) {
                 self.dropped[packet.stream()].before_keyframe += 1;
                 continue;
@@ -180,6 +184,20 @@ impl Source {
             .any(|m| m.kind == StreamKind::Video)
     }
 
+    /// 定起点的那类流：有视频时为视频，没有时为音频。
+    fn leading(&self) -> StreamKind {
+        if self.has_video() {
+            StreamKind::Video
+        } else {
+            StreamKind::Audio
+        }
+    }
+
+    /// 各路流读到的第一个包（含解不出而丢掉的）里最早呈现的时刻，输入时间线上的微秒。
+    pub(crate) fn first_us(&self) -> Option<i64> {
+        self.first_us.iter().flatten().copied().min()
+    }
+
     /// 包在只要的一段之前（视频除外，见 `from_us`）。
     fn before_start(&self, packet: &Packet, mapping: Mapping) -> bool {
         mapping.kind != StreamKind::Video
@@ -198,14 +216,17 @@ impl Source {
             .collect();
     }
 
-    /// 读到 `target_us`（输入时间线，微秒），视频从不晚于它的最近一个能开始解码的帧起（没有时为之后的第一个），之前的包都
-    /// 去掉；返回这一帧呈现的时刻。不贡献视频时从 `target_us` 起的第一个包起。内容在 `target_us` 之前就结束时为 `Err`，值为
-    /// 结束的时刻。
-    pub(crate) fn seek(&mut self, target_us: i64) -> Result<Result<i64, i64>, Error> {
+    /// 读到 `target_us`（输入时间线，微秒），从不晚于它的最近一个能开始解码的视频帧起（没有视频时为音频包；都晚于它时为第
+    /// 一个），这类流之前的包去掉，其余流留下起点之后的。
+    ///
+    /// 简化：起点之前的内容顺序读过去，起点所在的那个 GOP 存在内存里；大文件裁后面的一段嫌慢、或关键帧间隔长到占很多内存
+    /// 时，改为按文件的索引定位。
+    pub(crate) fn seek(&mut self, target_us: i64) -> Result<Found, Error> {
+        let leading = self.leading();
+        let video = leading == StreamKind::Video;
         let mut read = std::mem::take(&mut self.queue);
-        let has_video = self.has_video();
         let mut start = None;
-        let mut end = i64::MIN;
+        let mut end_us = i64::MIN;
         let mut reached = false;
         loop {
             let next = match read.pop_front() {
@@ -217,35 +238,35 @@ impl Source {
                 break;
             };
             let at = presented_us(&packet, mapping);
-            end = end.max(at + packet.duration().rescale(mapping.time_base, MICROS));
-            if mapping.kind != StreamKind::Video {
-                if !has_video && at >= target_us {
-                    reached = true;
-                    start.get_or_insert(at);
-                }
-                if (has_video || reached) && !self.before_start(&packet, mapping) {
+            end_us = end_us.max(at + packet.duration().rescale(mapping.time_base, MICROS));
+            if mapping.kind != leading {
+                if !self.before_start(&packet, mapping) {
                     self.queue.push_back((packet, mapping));
                 }
                 continue;
             }
-            if packet.is_key() && (start.is_none() || at <= target_us) {
+            if (!video || packet.is_key()) && (start.is_none() || at <= target_us) {
                 start = Some(at);
-                self.queue.retain(|(_, m)| m.kind != StreamKind::Video);
-                self.start_from(at);
+                self.queue.retain(|(_, m)| m.kind != leading);
+                self.start_from(at.min(target_us));
                 // 随后的前导帧按新的起点判断解不解得出
                 self.keyframe_pts[packet.stream()] = None;
+                self.dropped[packet.stream()].before_keyframe = 0;
             }
             let dts = packet.dts().expect("读出的包都带 DTS");
             reached |= dts.rescale(mapping.time_base, MICROS) > target_us;
-            if self.decodable(&packet) {
+            if !video || self.decodable(&packet) {
                 self.queue.push_back((packet, mapping));
             }
         }
-        match start {
-            _ if !reached && (end <= target_us || !has_video) => Ok(Err(end)),
-            Some(start) => Ok(Ok(start)),
-            None => Err(Error::Unsupported(Unsupported::NoKeyframe { at: self.at })),
-        }
+        let start_us = start.ok_or(match leading {
+            StreamKind::Video => Error::Unsupported(Unsupported::NoKeyframe { at: self.at }),
+            kind => Error::EmptyInput { at: self.at, kind },
+        })?;
+        Ok(Found {
+            start_us,
+            ended_us: (!reached && end_us <= target_us).then_some(end_us),
+        })
     }
 
     /// 包 `packet` 的核对结果 `checked`：通过为真；读不出的计入损坏字节、为假；其余报错。
@@ -445,6 +466,14 @@ impl Source {
                 .min()
         })
     }
+}
+
+/// [`Source::seek`] 找到的起点。
+pub(crate) struct Found {
+    /// 输入时间线上的微秒
+    pub(crate) start_us: i64,
+    /// 内容在目标之前就结束时，结束的时刻
+    pub(crate) ended_us: Option<i64>,
 }
 
 /// 包呈现的时刻（没有 PTS 时取 DTS），输入时间线上的微秒。

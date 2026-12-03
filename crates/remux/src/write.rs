@@ -157,6 +157,11 @@ impl Muxer {
         });
     }
 
+    /// 第 `group` 组的开头裁掉了。
+    pub(crate) fn clips_start(&self, group: usize) -> bool {
+        group == 0 && self.clip.as_ref().is_some_and(|cut| cut.start_us > 0)
+    }
+
     /// 输出时间线上写到哪里为止，微秒；到结尾为 [`i64::MAX`]。
     pub(crate) fn clip_end_us(&self) -> i64 {
         self.clip.as_ref().map_or(i64::MAX, |cut| cut.end_us)

@@ -59,6 +59,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Once};
 use std::time::Duration;
 
+pub use crate::clip::first_keyframe;
 pub use crate::codecs::{Codec, Container};
 pub use crate::error::{Error, FfmpegError, Origin, Unsupported};
 pub use crate::files::{FileInput, merge_files};
@@ -267,7 +268,7 @@ pub struct MediaReport {
     /// 输入里没有进输出的音视频流：一条轨（或一个输入）里要取的那类流有几路时，第一路之后的（见 [`Streams`]）。同一条轨
     /// 各组里同一路（流下标、参数与语言都相同）只列第一次出现的；调用方没要的那类流不列
     pub unused: Vec<UnusedStream>,
-    /// 只要一段时（见 [`Control::clip`]）它实际的起止，`end` 有值；没要一段时为 None
+    /// 只要一段时（见 [`Control::clip`]）它实际的起止，`end` 有值，时刻同要的那一段；没要一段时为 None
     pub clip: Option<Clip>,
 }
 
@@ -344,12 +345,19 @@ impl fmt::Debug for WriteProgress {
     }
 }
 
-/// 内容里的一段，时刻从内容开头（不裁时输出的 0 处）算起。
+/// 内容里的一段；时刻从哪里算起由用到它的地方定。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Clip {
     pub start: Duration,
-    /// 须大于 `start`；None 为到结尾
+    /// 须晚于 `start`；None 为到结尾
     pub end: Option<Duration>,
+}
+
+impl Clip {
+    /// 终点不晚于起点。
+    pub fn is_empty(&self) -> bool {
+        self.end.is_some_and(|end| end <= self.start)
+    }
 }
 
 /// 调用方对合并的控制：取消、进度与只要哪一段。默认不取消、不报进度、要全部。
@@ -357,9 +365,10 @@ pub struct Clip {
 pub struct Control {
     pub cancel: Cancel,
     pub progress: WriteProgress,
-    /// 只要这一段，不重新编码：从不晚于起点的最近一个能开始解码的视频帧起（没有时为之后的第一个），各路流从这一刻起；解
-    /// 码时刻到了终点即止，视频因此可能多出几帧。实际的起止见 [`MediaReport::clip`]。起点之前的内容照样读一遍；起点不在
-    /// 内容里报 [`Error::ClipBeyondEnd`]
+    /// 只要这一段，不重新编码：各路流从不晚于起点的最近一个能开始解码的视频帧起（没有视频时为音频包），之前没有这样的帧时
+    /// 从起点起；解码时刻到了终点即止，视频因此可能多出几帧。实际的起止见 [`MediaReport::clip`]。时刻从内容开头算起：
+    /// [`remux`] 为视频所在的轨（没有视频时为第一条轨）第 0 组的开头，起点须在第 0 组里；[`merge_files`] 为各文件平移之后的 0 处。内
+    /// 容在起点之前就结束报 [`Error::ClipBeyondEnd`]，有一路流在这一段里没有内容报 [`Error::EmptyInput`]
     pub clip: Option<Clip>,
 }
 
