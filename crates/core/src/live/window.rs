@@ -213,8 +213,7 @@ impl Window {
         window
     }
 
-    /// 起点要按播放列表定、`segments`（播放列表的分片）不为空时，定下起点。暂存的播放列表在准备之前（决定拉哪些 init
-    /// 段）定，会话定下后刷新得到的不经准备，处理时定。
+    /// 起点要按播放列表定、`segments`（播放列表的分片）不为空时，定下起点。准备播放列表、决定拉哪些 init 段之前调用。
     pub(super) fn settle_start(&mut self, segments: &[Segment]) {
         if segments.is_empty() {
             return;
@@ -266,6 +265,11 @@ impl Window {
         self.processed.refill = None;
     }
 
+    /// 起点已定，知道哪些分片要录（见 [`Window::settle_start`]）。
+    pub(super) fn start_settled(&self) -> bool {
+        self.from_end.is_none()
+    }
+
     pub(super) fn recorded_us(&self) -> u64 {
         self.recorded_us
     }
@@ -295,7 +299,6 @@ impl Window {
         if playlist.segments.is_empty() {
             return Ok(ControlFlow::Continue(Update::unchanged(playlist.ended)));
         }
-        self.settle_start(&playlist.segments);
         match self.align(playlist) {
             Alignment::Proceed => {}
             Alignment::Skip => return Ok(ControlFlow::Continue(Update::unchanged(false))),

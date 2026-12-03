@@ -271,6 +271,35 @@ pub(crate) fn audio_object_type(config: &[u8]) -> Option<u32> {
     }
 }
 
+/// MP4 里 E-AC-3 的样本描述（dec3，ETSI TS 102 366 附录 F）写明的第一个独立子流的声道。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Eac3Channels {
+    acmod: u32,
+    lfeon: u32,
+    /// 从属子流的声道位置；没有从属子流时为 None
+    chan_loc: Option<u32>,
+}
+
+/// dec3 的内容 `config` 写明的声道；数据不够时为 None。
+pub(crate) fn eac3_channels(config: &[u8]) -> Option<Eac3Channels> {
+    let mut b = Bits::new(config);
+    // 码率与独立子流数；这个子流的 fscod、bsid、保留位、asvc、bsmod
+    b.read(13 + 3)?;
+    b.read(2 + 5 + 1 + 1 + 3)?;
+    let acmod = b.read(3)?;
+    let lfeon = b.read(1)?;
+    b.read(3)?;
+    let chan_loc = match b.read(4)? {
+        0 => None,
+        _ => Some(b.read(9)?),
+    };
+    Some(Eac3Channels {
+        acmod,
+        lfeon,
+        chan_loc,
+    })
+}
+
 /// 按位从高到低读字节。
 struct Bits<'a> {
     data: &'a [u8],
@@ -526,6 +555,32 @@ mod tests {
         let header = |mode| mpeg_audio(&mpeg_frame(3, 1, 9, 0, 0, mode, 4)).unwrap().0;
         assert_eq!(header(0), header(1));
         assert_ne!(header(0), header(3));
+    }
+
+    #[test]
+    fn eac3_channels_ignore_the_bitrate() {
+        let dec3 = |bitrate, acmod, lfeon, chan_loc: Option<u32>| {
+            let dependent = match chan_loc {
+                Some(chan_loc) => [(1, 4), (chan_loc, 9)],
+                None => [(0, 4), (0, 1)],
+            };
+            let head = [
+                (bitrate, 13),
+                (0, 3),
+                (0, 2),
+                (16, 5),
+                (0, 5),
+                (acmod, 3),
+                (lfeon, 1),
+                (0, 3),
+            ];
+            eac3_channels(&bits(&[&head[..], &dependent].concat())).unwrap()
+        };
+        assert_eq!(dec3(128, 7, 0, None), dec3(192, 7, 0, None));
+        // 声道数相同的 5.0 与 4.1；有无从属子流
+        assert_ne!(dec3(128, 7, 0, None), dec3(128, 6, 1, None));
+        assert_ne!(dec3(128, 7, 1, None), dec3(128, 7, 1, Some(2)));
+        assert_eq!(eac3_channels(&[0; 3]), None);
     }
 
     #[test]

@@ -62,7 +62,7 @@ pub(super) struct Fetched {
 /// 发起一次刷新需要的信息。
 pub(super) struct RefreshRequest {
     pub url: Url,
-    /// 会话还没定下时为 None：不知道哪些分片要录，不拉 init 段
+    /// 会话或起点还没定下时为 None：不知道哪些分片要录，不拉 init 段，拉到的播放列表先暂存
     pub inits: Option<InitsToFetch>,
 }
 
@@ -240,7 +240,10 @@ impl LiveTrack {
         self.last_started = Some(now);
         RefreshRequest {
             url: self.url.clone(),
-            inits: self.window().map(Window::inits_to_fetch),
+            inits: self
+                .window()
+                .filter(|window| window.start_settled())
+                .map(Window::inits_to_fetch),
         }
     }
 

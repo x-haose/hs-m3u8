@@ -1,6 +1,6 @@
 //! 后续组与第 0 组的流布局、编码参数与解码配置的比较：MP4 的样本描述由第 0 组的写成，其余组须相同。
 
-use crate::{Error, Origin, Shape, StreamKind, Unsupported, ffi};
+use crate::{Error, Origin, Shape, StreamKind, Unsupported, ffi, frame};
 
 impl Shape {
     /// 与第 0 组同一路流的编码参数比较；视频的像素格式可能探测不出，其余各项在打开时已确认探测得出。
@@ -109,6 +109,8 @@ pub(crate) enum Config {
         config: Vec<u8>,
         decoded: Option<ffi::DecodedAac>,
     },
+    /// fMP4 里的 E-AC-3：init 段里的 dec3 写明的声道；dec3 里的码率等不影响解码，不比较
+    InitEac3(Option<frame::Eac3Channels>),
     /// 参数随帧携带（TS 与打包音频）：音频以第 0 组第一个包的帧头为准逐包核对（见 [`crate::inband::Inband`]）；视频的参
     /// 数集在关键帧前重复、解码器按带内的解码，只核对编码参数（宽高与像素格式，见 [`Shape`]）
     Inband,

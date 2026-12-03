@@ -704,23 +704,40 @@ async fn recording_can_start_near_the_end() {
     assert_eq!(server.hits("seg0.ts"), 1);
 }
 
-/// 从末尾往回录，第一份播放列表还没有分片：起点按之后第一份有分片的定。
+/// 从末尾往回录，第一份播放列表还没有分片：起点按之后第一份有分片的定，起点之前的分片与 init 段都不取。
 #[tokio::test(flavor = "multi_thread")]
 async fn the_start_near_the_end_waits_for_the_first_segments() {
     let dir = test_dir("live_start_empty");
     let server = Server::start().await;
-    put_long(&server, "", &[0, 1, 2, 3]);
+    for name in ["init.mp4", "seg1.m4s"] {
+        server.put(
+            &format!("video/{name}"),
+            fixture(&format!("fmp4_a/video/{name}")),
+        );
+    }
+    server.status("old/init.mp4", StatusCode::FORBIDDEN);
+    let head = "#EXTM3U\n#EXT-X-TARGETDURATION:0.1\n#EXT-X-MEDIA-SEQUENCE:0\n";
     server.put_sequence(
         "live.m3u8",
-        vec![playlist(&[], false), playlist(&[0, 1, 2, 3], true)],
+        vec![
+            head.to_owned(),
+            format!(
+                "{head}#EXT-X-MAP:URI=\"old/init.mp4\"\n#EXTINF:1,\nold/seg0.m4s\n#EXT-X-DISCONTINUITY\n\
+                 #EXT-X-MAP:URI=\"video/init.mp4\"\n#EXTINF:1,\nvideo/seg1.m4s\n#EXT-X-ENDLIST\n"
+            ),
+        ],
     );
     let mut req = live_request(server.url("live.m3u8"), &dir, STALL);
     req.live.as_mut().unwrap().start = LiveStart::FromEnd(Duration::from_secs(1));
 
     let output = run(req).await.unwrap();
 
-    assert_output(&output, &expected_long(&dir, &[3], &[1]));
-    assert_eq!(server.hits("seg2.ts"), 0);
+    let group = DiscontinuityGroup {
+        tracks: vec![track("fmp4_a/video", Some("init.mp4"), &["seg1.m4s"])],
+    };
+    assert_output(&output, &expected(&dir, &[all()], &[group]));
+    let old = (server.hits("old/init.mp4"), server.hits("old/seg0.m4s"));
+    assert_eq!(old, (0, 0));
 }
 
 /// 从末尾录起的中断后续录：接着录，不回头补起点之前的。
