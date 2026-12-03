@@ -150,8 +150,8 @@ unsafe extern "C" fn seek(opaque: *mut c_void, offset: i64, whence: c_int) -> i6
 /// 读写错误交给 FFmpeg 的错误码：Unix 上带 errno 的照原样（Windows 上的是 Win32 错误码，不是 errno，不用）；其余按
 /// 种类：提前读到末尾为 AVERROR_EOF，TimedOut、Unsupported 为 ETIMEDOUT、ENOSYS，别的为 EIO。
 ///
-/// 不交给 FFmpeg EAGAIN（含 WouldBlock）：读源是阻塞的，而 avio 把回调的错误记下后不再调用回调，每次读都返回同一个
-/// EAGAIN，`avformat_find_stream_info` 遇到 EAGAIN 重试，探测就停不下来；按 EIO 报。
+/// 不交给 FFmpeg EAGAIN（含 WouldBlock）：读源是阻塞的，而 `avformat_find_stream_info` 遇到 EAGAIN 就重试，读源一直
+/// 返回它时探测停不下来；按 EIO 报。
 fn io_error_code(error: &io::Error) -> c_int {
     #[cfg(unix)]
     if let Some(errno) = error

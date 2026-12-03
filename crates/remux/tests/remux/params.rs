@@ -51,6 +51,26 @@ fn equivalent_aac_configs_from_two_encoders_merge() {
     }
 }
 
+/// fMP4 的 E-AC-3：样本描述（dec3）里的码率不同，解码参数相同，照常合并。
+#[test]
+fn eac3_bitrate_changes_between_groups_merge() {
+    let dir = work_dir("eac3_bitrate");
+    let first = track("fmp4_eac3");
+    let mut init = std::fs::read(first.init.as_ref().unwrap()).unwrap();
+    // dec3 的内容以 13 位的码率（kbps）开头
+    let dec3 = init.windows(4).position(|w| w == b"dec3").unwrap();
+    init[dec3 + 4] += 1;
+    let path = dir.join("init.mp4");
+    std::fs::write(&path, init).unwrap();
+    let second = TrackSegments {
+        init: Some(path),
+        ..first.clone()
+    };
+    let groups = [group([first]), group([second])];
+    let output = dir.join("out.mp4");
+    remux(&[Streams::Audio], &groups, &output, &Control::default()).unwrap();
+}
+
 /// 视频的色度采样变了（4:2:0 与 4:4:4，宽高相同）：跨组与组内都报出。TS 的参数集随帧携带，FFmpeg 按带内的解得出，
 /// 只认样本描述的解码器（如 AVFoundation）解不出。
 #[test]

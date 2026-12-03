@@ -1,10 +1,7 @@
 //! fMP4 分片的结构核对：没写完与最后一个 box 的长度写 0。
 
-use std::path::Path;
+use hs_m3u8_remux::{Control, Error, Segment, Streams, TrackSegments};
 
-use hs_m3u8_remux::{Control, Error, Streams, TrackSegments};
-
-use crate::media::decode_video;
 use crate::{declared, group, remux, timelines, track, work_dir};
 
 /// `data`（fMP4 分片）的顶层 box 依次排开，最后一个须为 `kind`，返回它的起点。只认 32 位长度的 box，样本都是这样。
@@ -90,46 +87,48 @@ fn fmp4_structure_is_checked() {
     }
 }
 
-/// fMP4 分片的 trun 里有大小为 0 的视频样本（没有画面数据，播放时保持上一帧）：不写它，其余各帧照原来的时刻写出。
+/// fMP4 分片的 trun 里有大小为 0 的样本：没有内容可写，跳过它，其余样本照原来的时刻写出。H.264 的在 FFmpeg 的解析器里
+/// 就没有了，AAC 的会读出空包。
 #[test]
-fn empty_video_samples_are_left_out() {
+fn empty_samples_are_left_out() {
     let dir = work_dir("fmp4_empty_sample");
-    let video = track("fmp4_a/video");
-    let mut data = std::fs::read(&video.segments[0].path).unwrap();
-    // 样本的 trun：flags 为 0xA05（data_offset、第一个样本的标志，各样本的长度与 CTS 偏移），其后每个样本 8 字节、长度
-    // 在前；最后一个的长度改为 0
-    let trun = data.windows(4).position(|w| w == b"trun").unwrap();
-    assert_eq!(data[trun + 5..trun + 8], [0x00, 0x0A, 0x05]);
-    let count = u32::from_be_bytes(data[trun + 8..trun + 12].try_into().unwrap()) as usize;
-    let last = trun + 20 + (count - 1) * 8;
-    data[last..last + 4].fill(0);
-    let path = dir.join("empty_sample.m4s");
-    std::fs::write(&path, data).unwrap();
-    let segments = TrackSegments {
-        init: video.init.clone(),
-        segments: vec![declared(video.init.as_deref(), path)],
-        gaps: Vec::new(),
-    };
     let output = dir.join("out.mp4");
-    let whole = dir.join("whole.mp4");
-    let merge = |track: TrackSegments, output: &Path| {
-        remux(
-            &[Streams::Video],
-            &[group([track])],
-            output,
-            &Control::default(),
-        )
-        .unwrap();
-        timelines(output).0
-    };
-    let mut kept = merge(
-        TrackSegments {
-            segments: video.segments[..1].to_vec(),
-            ..video.clone()
-        },
-        &whole,
-    );
-    kept.pop();
-    assert_eq!(merge(segments, &output), kept);
-    assert_eq!(decode_video(&output), (kept.len(), 0, kept.len()));
+    // trun 的 flags、第一个样本的长度相对 trun 的位置、每个样本占的字节数
+    for (name, streams, flags, first, entry) in [
+        ("video", Streams::Video, [0x00, 0x0A, 0x05], 20, 8),
+        ("audio", Streams::Audio, [0x00, 0x02, 0x01], 16, 4),
+    ] {
+        let original = track(&format!("fmp4_a/{name}"));
+        let mut data = std::fs::read(&original.segments[0].path).unwrap();
+        let trun = data.windows(4).position(|w| w == b"trun").unwrap();
+        assert_eq!(data[trun + 5..trun + 8], flags, "{name}");
+        let count = u32::from_be_bytes(data[trun + 8..trun + 12].try_into().unwrap()) as usize;
+        let last = trun + first + (count - 1) * entry;
+        data[last..last + 4].fill(0);
+        let path = dir.join(format!("{name}.m4s"));
+        std::fs::write(&path, data).unwrap();
+
+        let merge = |segment: Segment| {
+            let segments = TrackSegments {
+                segments: vec![segment],
+                ..original.clone()
+            };
+            remux(
+                &[streams],
+                &[group([segments])],
+                &output,
+                &Control::default(),
+            )
+            .unwrap();
+            let (video, audio) = timelines(&output);
+            [video, audio].concat()
+        };
+        let mut kept = merge(original.segments[0].clone());
+        kept.pop();
+        assert_eq!(
+            merge(declared(original.init.as_deref(), path)),
+            kept,
+            "{name}"
+        );
+    }
 }

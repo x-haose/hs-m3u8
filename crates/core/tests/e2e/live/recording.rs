@@ -704,6 +704,25 @@ async fn recording_can_start_near_the_end() {
     assert_eq!(server.hits("seg0.ts"), 1);
 }
 
+/// 从末尾往回录，第一份播放列表还没有分片：起点按之后第一份有分片的定。
+#[tokio::test(flavor = "multi_thread")]
+async fn the_start_near_the_end_waits_for_the_first_segments() {
+    let dir = test_dir("live_start_empty");
+    let server = Server::start().await;
+    put_long(&server, "", &[0, 1, 2, 3]);
+    server.put_sequence(
+        "live.m3u8",
+        vec![playlist(&[], false), playlist(&[0, 1, 2, 3], true)],
+    );
+    let mut req = live_request(server.url("live.m3u8"), &dir, STALL);
+    req.live.as_mut().unwrap().start = LiveStart::FromEnd(Duration::from_secs(1));
+
+    let output = run(req).await.unwrap();
+
+    assert_output(&output, &expected_long(&dir, &[3], &[1]));
+    assert_eq!(server.hits("seg2.ts"), 0);
+}
+
 /// 从末尾录起的中断后续录：接着录，不回头补起点之前的。
 #[tokio::test(flavor = "multi_thread")]
 async fn resuming_does_not_go_back_before_the_start() {

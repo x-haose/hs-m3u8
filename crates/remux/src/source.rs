@@ -126,7 +126,8 @@ impl Source {
 
     /// 读下一个要写出的包，读到末尾返回 `None` 并记下 `finished`（之后不再调用）。
     ///
-    /// - 跳过未映射流的包；进输出的流里的空包报 [`Error::EmptyPacket`]。
+    /// - 跳过未映射流的包，与既没有数据也没有附加数据的包（如 fMP4 里大小为 0 的样本，播放时保持上一帧）：MP4 封装器会
+    ///   丢掉后者而不报错，写出与回读的包数就对不上；要经解析器的流里，链接的 FFmpeg 本来就不给出这样的包。
     /// - 没有 DTS 的包、组开头解不出的视频包（见 [`Source::decodable`]）与损坏（读不出帧头或帧长与包长对不上）的音频包
     ///   记入 `dropped`；打包音频丢弃的损坏字节读到末尾时才是全部（见 [`Input::discarded`]），那时一并记入。
     /// - 参数随帧携带的包核对参数，要放进 MP4 的 E-AC-3 核对帧结构。
@@ -145,10 +146,7 @@ impl Source {
                 continue;
             };
             if !packet.has_payload() {
-                return Err(Error::EmptyPacket {
-                    at: self.at,
-                    kind: mapping.kind,
-                });
+                continue;
             }
             if packet.dts().is_none() {
                 self.dropped[packet.stream()].without_dts += 1;

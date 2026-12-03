@@ -55,6 +55,9 @@ fn select(
                     config: extradata,
                     decoded: stream.decoded_aac(),
                 }
+            } else if id == CodecId::EAC3 {
+                // 解码参数随帧携带；FFmpeg 给出的 dec3 里还有码率，不同也照样解得出
+                Config::Init(Vec::new())
             } else {
                 Config::Init(extradata)
             }
