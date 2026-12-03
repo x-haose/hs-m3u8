@@ -70,14 +70,31 @@ impl SelectionRecord {
         }
     }
 
+    /// 变体占一条轨；`audio_only` 见 [`crate::JobRequest::audio_only`]，这时只在用混着的音频时占。
+    pub(crate) fn has_variant_track(&self, audio_only: bool) -> bool {
+        self.muxed_audio || !audio_only
+    }
+
     /// 在 `master` 中找回这次选轨：音频、字幕在找到的变体引用的组里找，且须有独立的媒体播放列表；找到的变体分辨率或
-    /// 编码种类、音频与字幕的语言与记录的不同（见 [`VariantRecord::agrees`]、[`RenditionRecord::agrees`]）也算找不到。
-    pub(crate) fn find(&self, master: &MasterPlaylist) -> Option<Selection> {
-        let variant_index = self.variant.key.find(master)?;
+    /// 编码种类、音频与字幕的语言与记录的不同（见 [`VariantRecord::agrees`]、[`RenditionRecord::agrees`]）也算找不到。变体不占
+    /// 轨（见 [`SelectionRecord::has_variant_track`]）而找不到时，用引用同一音频组、找得回音频与字幕的变体。
+    pub(crate) fn find(&self, master: &MasterPlaylist, audio_only: bool) -> Option<Selection> {
+        let same = self.variant.key.find(master).filter(|&index| {
+            let variant = &master.variants[index];
+            self.variant.agrees(variant.resolution, &variant.codecs)
+        });
+        let others = (0..master.variants.len()).filter(|&index| {
+            !self.has_variant_track(audio_only)
+                && master.variants[index].audio.as_ref() == self.variant.audio_group()
+        });
+        same.into_iter()
+            .chain(others)
+            .find_map(|index| self.find_with(master, index))
+    }
+
+    /// 变体为第 `variant_index` 个时的选轨；在它引用的组里找不回音频或字幕时为 None。
+    fn find_with(&self, master: &MasterPlaylist, variant_index: usize) -> Option<Selection> {
         let variant = &master.variants[variant_index];
-        if !self.variant.agrees(variant.resolution, &variant.codecs) {
-            return None;
-        }
         let find_all = |records: &[RenditionRecord], kind, group: Option<&str>| {
             records
                 .iter()
@@ -205,6 +222,13 @@ pub(crate) fn track_labels(selection: Option<&SelectionRecord>, tracks: usize) -
 }
 
 impl VariantRecord {
+    /// 引用的音频组（AUDIO 属性）。
+    fn audio_group(&self) -> Option<&String> {
+        let (VariantKey::Stable { audio_group, .. } | VariantKey::Attributes { audio_group, .. }) =
+            &self.key;
+        audio_group.as_ref()
+    }
+
     /// 与 `other` 是同一条变体：身份相同，且分辨率、编码种类不矛盾（见 [`VariantRecord::agrees`]）。
     pub(crate) fn same_as(&self, other: &VariantRecord) -> bool {
         self.key == other.key && self.agrees(other.resolution, &other.codecs)
@@ -215,11 +239,9 @@ impl VariantRecord {
     /// 没引用时音频混在流里，比视频与音频的；字幕的都不比。按属性认的身份本身含这些属性，只有按稳定 ID 认的会不符：来源
     /// 把同一稳定 ID 给了另一档，违反了稳定 ID 的约定。
     fn agrees(&self, resolution: Option<Resolution>, codecs: &[String]) -> bool {
-        let (VariantKey::Stable { audio_group, .. } | VariantKey::Attributes { audio_group, .. }) =
-            &self.key;
         let compared = |kind| match kind {
             CodecKind::Video => true,
-            CodecKind::Audio => audio_group.is_none(),
+            CodecKind::Audio => self.audio_group().is_none(),
             CodecKind::Subtitles => false,
         };
         let families = |codecs: &[String]| {
@@ -268,7 +290,7 @@ mod tests {
         let record = SelectionRecord::of(&selection, &before);
         for &(version, found) in after {
             assert_eq!(
-                record.find(&parsed(master(version))).is_some(),
+                record.find(&parsed(master(version)), false).is_some(),
                 found,
                 "{version}"
             );

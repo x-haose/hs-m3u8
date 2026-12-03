@@ -51,7 +51,7 @@ pub struct VariantPreference {
 /// 同一分辨率的变体怎样取舍；分辨率高的总在前。有没写 RESOLUTION 的（分辨率比不了）时都只比带宽。都相同时取靠后的。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum VariantOrder {
-    /// 先帧率高的（没写 FRAME-RATE 的按 30），再带宽高的
+    /// 先帧率超过 30 的，再带宽高的；没写 FRAME-RATE 的当作不超过（RFC 8216 4.3.4.2 建议超过的写出来）
     #[default]
     Quality,
     /// 先 H.264 的，再 SDR 的，然后同 [`VariantOrder::Quality`]
@@ -71,7 +71,8 @@ pub enum Renditions {
     /// 组里语言是其中任一种的都要，按出现顺序；一条也没有时，音频同 [`Renditions::Default`]，字幕不选。`zh` 也匹配
     /// `zh-Hans`，反过来不匹配；不分大小写。至少一项，空的报 [`SelectError::NoChoices`]
     Languages(Vec<String>),
-    /// 按次序取组里第一种有的语言，只要一条：这种语言里 DEFAULT=YES 的，没有时为第一条；其余同 [`Renditions::Languages`]
+    /// 按次序取组里第一种有的语言，只要一条：同一语言里不是强制字幕的优先，再是 DEFAULT=YES 的，再是靠前的；
+    /// 都没有时同 [`Renditions::Languages`]
     FirstLanguage(Vec<String>),
     /// 逐个指定，按给出的顺序成轨；两项选到同一条时报 [`SelectError::Duplicate`]。至少一项，空的报
     /// [`SelectError::NoChoices`]：一条也不要用 [`Renditions::None`]
@@ -282,10 +283,9 @@ fn pick<'a>(
             languages
                 .iter()
                 .find_map(|wanted| {
-                    let spoken = || in_group().filter(|(_, r)| speaks(r, wanted));
-                    spoken()
-                        .find(|(_, r)| r.default)
-                        .or_else(|| spoken().next())
+                    in_group()
+                        .filter(|(_, r)| speaks(r, wanted))
+                        .min_by_key(|(_, r)| (r.forced, !r.default))
                 })
                 .into_iter()
                 .collect(),
@@ -394,8 +394,7 @@ fn preferred_variant(master: &MasterPlaylist, preference: &VariantPreference) ->
                     u64::from(r.width) * u64::from(r.height),
                     compatible && v.codecs.iter().any(h264),
                     compatible && range.is_none_or(|range| range.eq_ignore_ascii_case("SDR")),
-                    // RFC 8216 要求超过 30 帧的写出来
-                    v.frame_rate.unwrap_or(30_000),
+                    v.frame_rate.is_some_and(|rate| rate > 30_000),
                 )
             });
             (order, v.bandwidth.unwrap_or(0))

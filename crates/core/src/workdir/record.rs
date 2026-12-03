@@ -114,6 +114,14 @@ pub(crate) enum RecordKind {
     Live,
 }
 
+/// 一条轨选的是什么。
+enum Chosen<'a> {
+    /// 来源本身的媒体播放列表
+    Source,
+    Variant(&'a VariantRecord),
+    Rendition(&'a RenditionRecord),
+}
+
 impl HlsRecord {
     /// 各轨的取流方式，由选轨决定。
     pub(crate) fn streams(&self) -> Vec<Streams> {
@@ -134,26 +142,32 @@ impl HlsRecord {
             .then_some(WorkDirProblem::PreferenceChanged)
     }
 
-    /// 与 `current` 相比，各轨所选的是否不是同一条，按轨道顺序：变体那条（只要音频时可以没有）比所选变体（来源本身是媒体播放列表时为没有，同一
-    /// 条见 [`VariantRecord::same_as`]），其后各条依次比音频、字幕（见 [`RenditionRecord::same_as`]）。两者轨道结构（见
-    /// [`HlsRecord::streams`]）相同时才有意义。
+    /// 各轨选的是什么，按轨号，与 [`HlsRecord::streams`] 一一对应。
+    fn chosen(&self) -> Vec<Chosen<'_>> {
+        let Some(selection) = &self.selection else {
+            return vec![Chosen::Source];
+        };
+        selection
+            .has_variant_track(self.audio_only)
+            .then_some(Chosen::Variant(&selection.variant))
+            .into_iter()
+            .chain(selection.renditions().map(Chosen::Rendition))
+            .collect()
+    }
+
+    /// 与 `current` 相比，各轨所选的是否不是同一条（见 [`VariantRecord::same_as`]、[`RenditionRecord::same_as`]），按轨号。
+    /// 两者轨道结构（见 [`HlsRecord::streams`]）相同时才有意义。
     pub(super) fn changed_tracks(&self, current: &HlsRecord) -> Vec<bool> {
-        match (self.selection.as_ref(), current.selection.as_ref()) {
-            (Some(recorded), Some(current)) => {
-                let variant = self.streams().len() > recorded.renditions().count();
-                variant
-                    .then(|| !recorded.variant.same_as(&current.variant))
-                    .into_iter()
-                    .chain(
-                        recorded
-                            .renditions()
-                            .zip(current.renditions())
-                            .map(|(a, b)| !a.same_as(b)),
-                    )
-                    .collect()
-            }
-            (recorded, current) => vec![recorded.is_some() != current.is_some()],
-        }
+        self.chosen()
+            .iter()
+            .zip(current.chosen())
+            .map(|pair| match pair {
+                (Chosen::Source, Chosen::Source) => false,
+                (Chosen::Variant(a), Chosen::Variant(b)) => !a.same_as(b),
+                (Chosen::Rendition(a), Chosen::Rendition(b)) => !a.same_as(b),
+                _ => true,
+            })
+            .collect()
     }
 
     /// `self` 里与 `recorded` 是同一条（见 [`HlsRecord::changed_tracks`]）的轨，属性换成 `recorded` 里的：同一条轨沿用
@@ -1076,6 +1090,19 @@ mod tests {
             muxed_audio.conflict(&media, SelectionCheck::SameTracks),
             Some(WorkDirProblem::TracksMismatch)
         );
+
+        // 只要音频时，混着的音频与独立音频的轨道结构相同，仍是两条
+        let audio_only = |record: &HlsRecord| HlsRecord {
+            audio_only: true,
+            ..record.clone()
+        };
+        let mut separate = audio_only(&recorded);
+        separate.selection.as_mut().unwrap().subtitles.clear();
+        let muxed = audio_only(&muxed_audio);
+        assert_eq!(separate.conflict(&muxed, SelectionCheck::SameLayout), None);
+        for (a, b) in [(&separate, &muxed), (&muxed, &separate)] {
+            assert_eq!(a.changed_tracks(b), [true]);
+        }
     }
 
     /// 摘要写在 job.json 里，值变了即任务目录格式变了，须升格式版本。期望值是按各函数文档所述的编码，用另一个

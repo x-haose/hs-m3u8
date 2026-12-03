@@ -13,7 +13,8 @@
 //! 或取消时不生成输出，任务目录保留以便续传。
 //!
 //! 结果与错误里的轨道编号（`track`）：第 0 条为所选变体（来源本身是媒体播放列表时即它），其后依次是所选的各独立音频
-//! rendition、各字幕 rendition（见 [`Selected`]）。
+//! rendition、各字幕 rendition（见 [`Selected`]）。只要音频（[`JobRequest::audio_only`]）而有独立音频时没有变体这条，从第一条
+//! 独立音频数起。
 
 mod blocking;
 
@@ -145,7 +146,8 @@ pub async fn merge_files(
 pub mod hls {
     pub use hs_m3u8_hls::{
         Encryption, Malformed, Preference, RenditionChoice, RenditionKey, RenditionKind,
-        Renditions, Resolution, SelectError, SyntaxError, VariantChoice, VariantKey,
+        Renditions, Resolution, SelectError, SyntaxError, VariantChoice, VariantKey, VariantOrder,
+        VariantPreference,
     };
 }
 
@@ -334,7 +336,8 @@ impl Engine {
     /// 任务目录见 [`OutputOptions::resolved_work_dir`]。目录里是点播的下载时报
     /// [`WorkDirProblem::NotLiveRecording`]（点播用同样的请求再次运行即可续传）；没有可合并的分片时报
     /// [`Error::NothingRecorded`]。录到了字幕分片，而输出既不封进、也不另存字幕，又没有本地 HLS 时，经 [`Job::wait`] 报
-    /// [`Error::InvalidInput`]（要读了任务目录才知道）。结果的 [`LiveReport::end`] 为 None。
+    /// [`Error::InvalidInput`]（要读了任务目录才知道）；录的是只要音频（[`JobRequest::audio_only`]）而输出有本地 HLS 时同样。结果的
+    /// [`LiveReport::end`] 为 None。
     pub fn merge_recorded(&self, output: OutputOptions) -> Result<Job, Error> {
         let output = output.resolve()?;
         let (progress_tx, progress) = watch::channel(Progress::default());

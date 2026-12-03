@@ -1,7 +1,7 @@
 //! 只要音频：有独立音频时不下视频分片，混在视频里的只写音频。
 
 use axum::http::StatusCode;
-use hs_m3u8_core::hls::Renditions;
+use hs_m3u8_core::hls::{Renditions, VariantChoice, VariantOrder, VariantPreference};
 use hs_m3u8_core::remux::StreamKind;
 use hs_m3u8_core::{Error, Output, Target, WorkDirProblem};
 
@@ -81,6 +81,13 @@ async fn resuming_keeps_the_choice() {
     );
     assert!(mismatch, "{err:?}");
 
+    // 用不到的变体换了一档，照样接着下
+    server.put(
+        "master.m3u8",
+        "#EXTM3U\n\
+         #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"en\",DEFAULT=YES,URI=\"audio.m3u8\"\n\
+         #EXT-X-STREAM-INF:BANDWIDTH=2,RESOLUTION=640x360,AUDIO=\"aud\"\nvideo.m3u8\n",
+    );
     server.put("audio/seg2.m4s", fixture("fmp4_a/audio/seg2.m4s"));
     let output = run(req).await.unwrap();
     assert_eq!(kinds(&output), [StreamKind::Audio]);
@@ -99,4 +106,20 @@ async fn requests_that_cannot_be_audio_only_are_rejected() {
         let err = run(req).await.unwrap_err();
         assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
     }
+}
+
+/// 经 core 的接口按画质上限与语言选，再只要音频。
+#[tokio::test(flavor = "multi_thread")]
+async fn preferences_apply_to_the_audio() {
+    let dir = test_dir("audio_only_preference");
+    let server = Server::start().await;
+    put_master(&server, true);
+    let mut req = request(server.url("master.m3u8"), &dir);
+    req.source.preference.variant = VariantChoice::Preferred(VariantPreference {
+        max_height: Some(720),
+        order: VariantOrder::Compatibility,
+    });
+    req.source.preference.audio = Renditions::FirstLanguage(vec!["ja".into()]);
+    req.audio_only = true;
+    assert_eq!(kinds(&run(req).await.unwrap()), [StreamKind::Audio]);
 }

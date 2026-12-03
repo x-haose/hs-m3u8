@@ -694,7 +694,11 @@ fn variants_are_preferred_within_a_height_limit() {
         ),
         (
             "avc30",
-            "BANDWIDTH=5000,RESOLUTION=1920x1080,CODECS=\"avc1.640028\",FRAME-RATE=30",
+            "BANDWIDTH=5000,RESOLUTION=1920x1080,CODECS=\"avc1.640028\",FRAME-RATE=29.970",
+        ),
+        (
+            "thin30",
+            "BANDWIDTH=1000,RESOLUTION=1920x1080,FRAME-RATE=30.000",
         ),
         (
             "portrait",
@@ -721,6 +725,7 @@ fn variants_are_preferred_within_a_height_limit() {
         (&all, None, quality, "unknown"),
         (&["4k-hevc", "unknown"], Some(1080), quality, "4k-hevc"),
         (&["unknown"], Some(1080), quality, "unknown"),
+        (&["avc30", "thin30"], None, quality, "avc30"),
     ] {
         let preference = Preference {
             variant: VariantChoice::Preferred(VariantPreference { max_height, order }),
@@ -779,5 +784,25 @@ fn renditions_are_chosen_by_language_preference() {
         };
         assert_eq!(names(&selection.audio), audio, "{choice:?}");
         assert_eq!(names(&selection.subtitles), subtitles, "{choice:?}");
+    }
+}
+
+/// 只要一条字幕时不取强制字幕，除非这种语言只有它。
+#[test]
+fn full_subtitles_are_preferred_to_forced_ones() {
+    let m = master(
+        "#EXTM3U\n\
+         #EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"s\",NAME=\"forced\",LANGUAGE=\"es\",DEFAULT=YES,FORCED=YES,URI=\"f\"\n\
+         #EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"s\",NAME=\"full\",LANGUAGE=\"es\",URI=\"s\"\n\
+         #EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"s\",NAME=\"only\",LANGUAGE=\"fr\",FORCED=YES,URI=\"o\"\n\
+         #EXT-X-STREAM-INF:BANDWIDTH=1,SUBTITLES=\"s\"\nv\n",
+    );
+    for (language, index) in [("es", 1), ("fr", 2)] {
+        let preference = Preference {
+            subtitles: Renditions::FirstLanguage(vec![language.into()]),
+            ..Preference::default()
+        };
+        let selection = select(&m, &preference).unwrap();
+        assert_eq!(selection.subtitles[0].index, index, "{language}");
     }
 }

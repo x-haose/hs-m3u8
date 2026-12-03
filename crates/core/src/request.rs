@@ -26,7 +26,7 @@ pub struct Source {
     /// 已完成的分片时按记录的身份找回同一条轨，不按偏好重新选（[`JobRequest::reselect`] 时重新选）；找回的变体分辨率、
     /// 编码种类须与记录的相符，来源把同一稳定 ID 给了另一档时不算同一条。按身份选的（`Matching`）续传时要给当初那个：重
     /// 新探测后再 `choice()` 得到的身份可能不同（来源没写稳定 ID 时身份含码率等属性），选的仍是同一内容时用
-    /// [`JobRequest::reselect`]
+    /// [`JobRequest::reselect`]。按语言选的（`Languages`、`FirstLanguage`）还认同一种语言的别的代码：`zh` 也匹配 `chi`、`zho`
     pub preference: hls::Preference,
     pub http: HttpOptions,
     pub hooks: Arc<dyn Hooks>,
@@ -182,7 +182,8 @@ pub struct JobRequest {
     /// [`Error::ClipLive`]，都要拉了播放列表才知道，经 [`crate::Job::wait`] 返回。续传要给同一段，任务目录里有另一段已完成的
     /// 分片时报 [`crate::WorkDirProblem::PlanChanged`]
     pub clip: Option<Clip>,
-    /// 只要音频：有独立音频时只下它，不下视频分片；音频混在视频里时照样下那些分片，合并文件只写音频。只能输出合并文件，有
+    /// 只要音频：有独立音频时只下它，不下视频分片；音频混在视频里时照样下那些分片，合并文件只写音频（不改选纯音频的变体，
+    /// 它的音质通常更低，要它时点名选）。只能输出合并文件，有
     /// 本地 HLS 输出或选轨偏好不要音频时报 [`Error::InvalidInput`]。与任务目录记录的不同时报
     /// [`crate::WorkDirProblem::TracksMismatch`]
     pub audio_only: bool,

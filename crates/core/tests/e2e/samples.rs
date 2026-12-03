@@ -32,7 +32,8 @@ use crate::{engine, fixture, request, run, test_dir};
 ///   [`FILE_ETAG`]、[`FILE_LAST_MODIFIED`]；格式版本 15 起给了内容身份 [`FILE_IDENTITY`]
 /// - `vod-tracks`（格式版本 16 起）：视频加两条独立音频、一条 WebVTT 字幕的 fMP4 点播，按 [`tracks_preference`] 选了全部
 ///   音频与字幕，第二条音频最后一个分片取不到而失败
-const SAMPLES: [&str; 7] = [
+/// - `vod-audio-only`（格式版本 17 起）：来源同 `vod`，只要音频，音频最后一个分片取不到而失败
+const SAMPLES: [&str; 8] = [
     "vod",
     "vod-ts",
     "vod-muxed",
@@ -40,10 +41,11 @@ const SAMPLES: [&str; 7] = [
     "live-sessions",
     "file",
     "vod-tracks",
+    "vod-audio-only",
 ];
 
 /// 只在这个格式版本起才有的样本。
-const SINCE: [(&str, u64); 2] = [("file", 14), ("vod-tracks", 16)];
+const SINCE: [(&str, u64); 3] = [("file", 14), ("vod-tracks", 16), ("vod-audio-only", 17)];
 
 /// `vod-tracks` 样本的选轨偏好：全部音频与字幕。
 fn tracks_preference() -> Preference {
@@ -54,12 +56,14 @@ fn tracks_preference() -> Preference {
     }
 }
 
-/// 样本 `sample` 的点播请求：`vod-tracks` 带它的选轨偏好（见 [`tracks_preference`]），其余为默认。
+/// 样本 `sample` 的点播请求：`vod-tracks` 带它的选轨偏好（见 [`tracks_preference`]），`vod-audio-only` 只要音频，
+/// 其余为默认。
 fn vod_request(sample: &Path, url: hs_m3u8_core::Url, dir: &Path) -> JobRequest {
     let mut req = request(url, dir);
     if sample.file_name().is_some_and(|n| n == "vod-tracks") {
         req.source.preference = tracks_preference();
     }
+    req.audio_only = sample.file_name().is_some_and(|n| n == "vod-audio-only");
     req
 }
 
@@ -472,6 +476,16 @@ async fn write_samples() {
     let failed = run(req.clone()).await;
     assert!(matches!(failed, Err(Error::Segment { .. })), "{failed:?}");
     save(&req, "vod-tracks", &source.files);
+
+    let mut source = SampleSource::start().await;
+    put_fmp4_split(&mut source, ("", ""), true);
+    let missing = "audio/seg2.m4s";
+    source.server.status(missing, StatusCode::NOT_FOUND);
+    let mut req = request(source.server.url("index.m3u8"), &dir.join("vod-audio-only"));
+    req.audio_only = true;
+    let failed = run(req.clone()).await;
+    assert!(matches!(failed, Err(Error::Segment { .. })), "{failed:?}");
+    save(&req, "vod-audio-only", &source.files);
 
     let server = FileServer::start().await;
     let body = content(FILE_LEN);

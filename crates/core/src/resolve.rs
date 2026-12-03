@@ -122,7 +122,7 @@ pub(crate) async fn resolve_playlist(
         Playlist::Master(master) => master,
     };
     let (mut selection, explicit) = match recorded {
-        Some(record) => match record.find(&master) {
+        Some(record) => match record.find(&master, audio_only) {
             Some(selection) => (selection, true),
             None => return Ok(None),
         },
