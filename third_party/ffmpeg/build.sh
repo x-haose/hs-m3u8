@@ -9,9 +9,9 @@
 # Windows：在已加载 MSVC 环境的 MSYS2 bash 中运行，产物为 MSVC 静态库（*.lib）。
 set -euo pipefail
 
-VERSION=9.0.2
+VERSION=9.1
 # 官方发布 tarball 的 SHA-256；该文件已用 FFmpeg 发布签名密钥 FCF986EA15E6E293A5644F10B4322F04D67658D8 验签
-SHA256=8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e
+SHA256=1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433
 
 ROOT=$(cd "$(dirname "$0")" && pwd)
 FETCH_ONLY=false

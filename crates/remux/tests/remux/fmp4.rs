@@ -1,10 +1,11 @@
 //! fMP4 分片的结构核对：没写完与最后一个 box 的长度写 0。
 
-use hs_m3u8_remux::{Control, Error, Origin, Streams, TrackSegments};
+use std::path::Path;
 
-use crate::remux;
+use hs_m3u8_remux::{Control, Error, Streams, TrackSegments};
 
-use crate::{declared, group, track, work_dir};
+use crate::media::decode_video;
+use crate::{declared, group, remux, timelines, track, work_dir};
 
 /// `data`（fMP4 分片）的顶层 box 依次排开，最后一个须为 `kind`，返回它的起点。只认 32 位长度的 box，样本都是这样。
 fn last_box(data: &[u8], kind: &[u8; 4]) -> usize {
@@ -89,10 +90,9 @@ fn fmp4_structure_is_checked() {
     }
 }
 
-/// fMP4 分片的 trun 里有大小为 0 的样本：链接的 FFmpeg 解析 trun 时即报 AVERROR_INVALIDDATA（mov.c 的 mov_read_trun），
-/// 按打开输入失败报出，不会读出没有数据的包交给封装器（MP4 封装器会丢掉它，写出的包数与回读的对不上）。
+/// fMP4 分片的 trun 里有大小为 0 的视频样本（没有画面数据，播放时保持上一帧）：不写它，其余各帧照原来的时刻写出。
 #[test]
-fn empty_samples_are_reported_as_invalid_input() {
+fn empty_video_samples_are_left_out() {
     let dir = work_dir("fmp4_empty_sample");
     let video = track("fmp4_a/video");
     let mut data = std::fs::read(&video.segments[0].path).unwrap();
@@ -110,15 +110,26 @@ fn empty_samples_are_reported_as_invalid_input() {
         segments: vec![declared(video.init.as_deref(), path)],
         gaps: Vec::new(),
     };
-    let err = remux(
-        &[Streams::Video],
-        &[group([segments])],
-        &dir.join("out.mp4"),
-        &Control::default(),
-    )
-    .unwrap_err();
-    assert!(
-        matches!(&err, Error::OpenInput { at: Origin::Track { group: 0, track: 0 }, cause } if cause.code == hs_m3u8_ffmpeg_sys::AVERROR_INVALIDDATA),
-        "实际 {err:?}"
+    let output = dir.join("out.mp4");
+    let whole = dir.join("whole.mp4");
+    let merge = |track: TrackSegments, output: &Path| {
+        remux(
+            &[Streams::Video],
+            &[group([track])],
+            output,
+            &Control::default(),
+        )
+        .unwrap();
+        timelines(output).0
+    };
+    let mut kept = merge(
+        TrackSegments {
+            segments: video.segments[..1].to_vec(),
+            ..video.clone()
+        },
+        &whole,
     );
+    kept.pop();
+    assert_eq!(merge(segments, &output), kept);
+    assert_eq!(decode_video(&output), (kept.len(), 0, kept.len()));
 }

@@ -132,8 +132,7 @@ pub enum Error {
     #[error("读取{at}失败：{cause}")]
     Read { at: Origin, cause: FfmpegError },
     /// 进输出的流里读到既没有数据也没有附加数据的包。输出为 MP4 时封装器会丢掉它而不报错，写出与回读的包数就对不上；
-    /// 链接的 FFmpeg 里 mov 与 matroska 的解复用器读到大小为 0 的样本时自己报 AVERROR_INVALIDDATA（[`Error::OpenInput`]
-    /// 或 [`Error::Read`]），TS 与裸音频的解复用器不保证不给出这样的包
+    /// 要经解析器的流（如 MP4 里的 H.264）里大小为 0 的样本，链接的 FFmpeg 不给出包，不会报这个错误
     #[error("{at}的{kind}流里有既没有数据也没有附加数据的包")]
     EmptyPacket { at: Origin, kind: StreamKind },
     #[error("写入输出失败：{0}")]
