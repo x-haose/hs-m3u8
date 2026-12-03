@@ -19,6 +19,7 @@ pub type AVPacketSideDataType = ::std::os::raw::c_int;
 pub type AVPictureStructure = ::std::os::raw::c_int;
 pub type AVIODataMarkerType = ::std::os::raw::c_int;
 pub type AVStreamGroupParamsType = ::std::os::raw::c_int;
+pub type AVStreamGroupEntryType = ::std::os::raw::c_int;
 pub type av_format_control_message = ::std::option::Option<
     unsafe extern "C" fn(
         s: *mut AVFormatContext,
@@ -191,7 +192,7 @@ pub struct AVCodecParameters {
 #[repr(align(8))]
 #[derive(Debug, Copy, Clone)]
 pub struct AVCodecContext {
-    pub _bindgen_opaque_blob: __BindgenOpaqueArray8<[u8; 864usize]>,
+    pub _bindgen_opaque_blob: __BindgenOpaqueArray8<[u8; 872usize]>,
 }
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -431,6 +432,12 @@ pub struct AVIAMFMixPresentation {
 }
 #[repr(C)]
 #[derive(Copy, Clone)]
+pub struct AVStreamGroupEntry {
+    pub type_: AVStreamGroupEntryType,
+    pub __bindgen_anon_1: AVStreamGroupEntry__bindgen_ty_1,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
 pub struct AVStreamGroup {
     pub av_class: *const AVClass,
     pub priv_data: *mut ::std::os::raw::c_void,
@@ -442,6 +449,10 @@ pub struct AVStreamGroup {
     pub nb_streams: ::std::os::raw::c_uint,
     pub streams: *mut *mut AVStream,
     pub disposition: ::std::os::raw::c_int,
+    pub nb_entries: ::std::os::raw::c_uint,
+    pub entries: *mut *mut AVStreamGroupEntry,
+    pub coded_side_data: *mut AVPacketSideData,
+    pub nb_coded_side_data: ::std::os::raw::c_int,
 }
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -561,6 +572,7 @@ pub struct AVFormatContext {
     >,
     pub duration_probesize: i64,
     pub name: *mut ::std::os::raw::c_char,
+    pub recursion_limit: ::std::os::raw::c_int,
 }
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -588,21 +600,21 @@ pub struct AVOption {
     pub _address: u8,
 }
 pub const LIBAVUTIL_VERSION_MAJOR: ::std::os::raw::c_int = 61;
-pub const LIBAVUTIL_VERSION_MINOR: ::std::os::raw::c_int = 1;
-pub const LIBAVUTIL_VERSION_MICRO: ::std::os::raw::c_int = 102;
+pub const LIBAVUTIL_VERSION_MINOR: ::std::os::raw::c_int = 19;
+pub const LIBAVUTIL_VERSION_MICRO: ::std::os::raw::c_int = 100;
 pub const AV_LOG_QUIET: ::std::os::raw::c_int = -8;
 pub const AV_DICT_IGNORE_SUFFIX: ::std::os::raw::c_int = 2;
 pub const AV_INPUT_BUFFER_PADDING_SIZE: ::std::os::raw::c_int = 64;
 pub const LIBAVCODEC_VERSION_MAJOR: ::std::os::raw::c_int = 63;
 pub const AV_PKT_FLAG_KEY: ::std::os::raw::c_int = 1;
-pub const LIBAVCODEC_VERSION_MINOR: ::std::os::raw::c_int = 1;
-pub const LIBAVCODEC_VERSION_MICRO: ::std::os::raw::c_int = 102;
+pub const LIBAVCODEC_VERSION_MINOR: ::std::os::raw::c_int = 24;
+pub const LIBAVCODEC_VERSION_MICRO: ::std::os::raw::c_int = 100;
 pub const LIBAVFORMAT_VERSION_MAJOR: ::std::os::raw::c_int = 63;
 pub const AVSEEK_SIZE: ::std::os::raw::c_int = 65536;
 pub const AVSEEK_FORCE: ::std::os::raw::c_int = 131072;
 pub const AVIO_FLAG_WRITE: ::std::os::raw::c_int = 2;
-pub const LIBAVFORMAT_VERSION_MINOR: ::std::os::raw::c_int = 1;
-pub const LIBAVFORMAT_VERSION_MICRO: ::std::os::raw::c_int = 102;
+pub const LIBAVFORMAT_VERSION_MINOR: ::std::os::raw::c_int = 16;
+pub const LIBAVFORMAT_VERSION_MICRO: ::std::os::raw::c_int = 100;
 pub const AVPROBE_PADDING_SIZE: ::std::os::raw::c_int = 32;
 pub const AV_DISPOSITION_DEFAULT: ::std::os::raw::c_int = 1;
 pub const AV_DISPOSITION_FORCED: ::std::os::raw::c_int = 64;
@@ -940,7 +952,10 @@ pub const AV_PIX_FMT_GBRP10MSBLE: AVPixelFormat = 263;
 pub const AV_PIX_FMT_GBRP12MSBBE: AVPixelFormat = 264;
 pub const AV_PIX_FMT_GBRP12MSBLE: AVPixelFormat = 265;
 pub const AV_PIX_FMT_OHCODEC: AVPixelFormat = 266;
-pub const AV_PIX_FMT_NB: AVPixelFormat = 267;
+pub const AV_PIX_FMT_CUARRAY: AVPixelFormat = 267;
+pub const AV_PIX_FMT_XYZP12LE: AVPixelFormat = 268;
+pub const AV_PIX_FMT_XYZP12BE: AVPixelFormat = 269;
+pub const AV_PIX_FMT_NB: AVPixelFormat = 270;
 pub const AVCOL_PRI_RESERVED0: AVColorPrimaries = 0;
 pub const AVCOL_PRI_BT709: AVColorPrimaries = 1;
 pub const AVCOL_PRI_UNSPECIFIED: AVColorPrimaries = 2;
@@ -1397,6 +1412,9 @@ pub const AV_CODEC_ID_APV: AVCodecID = 270;
 pub const AV_CODEC_ID_PRORES_RAW: AVCodecID = 271;
 pub const AV_CODEC_ID_JPEGXS: AVCodecID = 272;
 pub const AV_CODEC_ID_WEBP_ANIM: AVCodecID = 273;
+pub const AV_CODEC_ID_ASTC: AVCodecID = 274;
+pub const AV_CODEC_ID_RW2: AVCodecID = 275;
+pub const AV_CODEC_ID_IMM6: AVCodecID = 276;
 pub const AV_CODEC_ID_FIRST_AUDIO: AVCodecID = 65536;
 pub const AV_CODEC_ID_PCM_S16LE: AVCodecID = 65536;
 pub const AV_CODEC_ID_PCM_S16BE: AVCodecID = 65537;
@@ -1435,6 +1453,7 @@ pub const AV_CODEC_ID_PCM_F16LE: AVCodecID = 65569;
 pub const AV_CODEC_ID_PCM_F24LE: AVCodecID = 65570;
 pub const AV_CODEC_ID_PCM_VIDC: AVCodecID = 65571;
 pub const AV_CODEC_ID_PCM_SGA: AVCodecID = 65572;
+pub const AV_CODEC_ID_PCM_DVDA: AVCodecID = 65573;
 pub const AV_CODEC_ID_ADPCM_IMA_QT: AVCodecID = 69632;
 pub const AV_CODEC_ID_ADPCM_IMA_WAV: AVCodecID = 69633;
 pub const AV_CODEC_ID_ADPCM_IMA_DK3: AVCodecID = 69634;
@@ -1497,6 +1516,8 @@ pub const AV_CODEC_ID_ADPCM_IMA_MAGIX: AVCodecID = 69690;
 pub const AV_CODEC_ID_ADPCM_PSXC: AVCodecID = 69691;
 pub const AV_CODEC_ID_ADPCM_CIRCUS: AVCodecID = 69692;
 pub const AV_CODEC_ID_ADPCM_IMA_ESCAPE: AVCodecID = 69693;
+pub const AV_CODEC_ID_ADPCM_RHETOREX: AVCodecID = 69694;
+pub const AV_CODEC_ID_ADPCM_IMA_CITRIX: AVCodecID = 69695;
 pub const AV_CODEC_ID_AMR_NB: AVCodecID = 73728;
 pub const AV_CODEC_ID_AMR_WB: AVCodecID = 73729;
 pub const AV_CODEC_ID_RA_144: AVCodecID = 77824;
@@ -1663,6 +1684,7 @@ pub const AV_CODEC_ID_BIN_DATA: AVCodecID = 98314;
 pub const AV_CODEC_ID_SMPTE_2038: AVCodecID = 98315;
 pub const AV_CODEC_ID_LCEVC: AVCodecID = 98316;
 pub const AV_CODEC_ID_SMPTE_436M_ANC: AVCodecID = 98317;
+pub const AV_CODEC_ID_ITUT_T35: AVCodecID = 98318;
 pub const AV_CODEC_ID_PROBE: AVCodecID = 102400;
 pub const AV_CODEC_ID_MPEG2TS: AVCodecID = 131072;
 pub const AV_CODEC_ID_MPEG4SYSTEMS: AVCodecID = 131073;
@@ -1731,7 +1753,8 @@ pub const AV_PKT_DATA_RTCP_SR: AVPacketSideDataType = 39;
 pub const AV_PKT_DATA_EXIF: AVPacketSideDataType = 40;
 pub const AV_PKT_DATA_DYNAMIC_HDR_SMPTE_2094_APP5: AVPacketSideDataType = 41;
 pub const AV_PKT_DATA_HEVC_CONF: AVPacketSideDataType = 42;
-pub const AV_PKT_DATA_NB: AVPacketSideDataType = 43;
+pub const AV_PKT_DATA_GAIN_MAP_PARAMS: AVPacketSideDataType = 43;
+pub const AV_PKT_DATA_NB: AVPacketSideDataType = 44;
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
     ["Size of AVPacketSideData"][::std::mem::size_of::<AVPacketSideData>() - 24usize];
@@ -1836,7 +1859,7 @@ const _: () = {
 };
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
-    ["Size of AVCodecContext"][::std::mem::size_of::<AVCodecContext>() - 864usize];
+    ["Size of AVCodecContext"][::std::mem::size_of::<AVCodecContext>() - 872usize];
     ["Alignment of AVCodecContext"][::std::mem::align_of::<AVCodecContext>() - 8usize];
 };
 pub const AV_PICTURE_STRUCTURE_UNKNOWN: AVPictureStructure = 0;
@@ -2167,6 +2190,28 @@ pub const AV_STREAM_GROUP_PARAMS_TILE_GRID: AVStreamGroupParamsType = 3;
 pub const AV_STREAM_GROUP_PARAMS_LCEVC: AVStreamGroupParamsType = 4;
 pub const AV_STREAM_GROUP_PARAMS_TREF: AVStreamGroupParamsType = 5;
 pub const AV_STREAM_GROUP_PARAMS_DOLBY_VISION: AVStreamGroupParamsType = 6;
+pub const AV_STREAM_GROUP_PARAMS_GAIN_MAP: AVStreamGroupParamsType = 7;
+pub const AV_STREAM_GROUP_PARAMS_ALPHA: AVStreamGroupParamsType = 8;
+pub const AV_STREAM_GROUP_ENTRY_STREAM: AVStreamGroupEntryType = 0;
+pub const AV_STREAM_GROUP_ENTRY_STREAM_GROUP: AVStreamGroupEntryType = 1;
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of AVStreamGroupEntry__bindgen_ty_1"]
+        [::std::mem::size_of::<AVStreamGroupEntry__bindgen_ty_1>() - 8usize];
+    ["Alignment of AVStreamGroupEntry__bindgen_ty_1"]
+        [::std::mem::align_of::<AVStreamGroupEntry__bindgen_ty_1>() - 8usize];
+    ["Offset of field: AVStreamGroupEntry__bindgen_ty_1::stream"]
+        [::std::mem::offset_of!(AVStreamGroupEntry__bindgen_ty_1, stream) - 0usize];
+    ["Offset of field: AVStreamGroupEntry__bindgen_ty_1::stream_group"]
+        [::std::mem::offset_of!(AVStreamGroupEntry__bindgen_ty_1, stream_group) - 0usize];
+};
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of AVStreamGroupEntry"][::std::mem::size_of::<AVStreamGroupEntry>() - 16usize];
+    ["Alignment of AVStreamGroupEntry"][::std::mem::align_of::<AVStreamGroupEntry>() - 8usize];
+    ["Offset of field: AVStreamGroupEntry::type_"]
+        [::std::mem::offset_of!(AVStreamGroupEntry, type_) - 0usize];
+};
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
     ["Size of AVStreamGroup__bindgen_ty_1"]
@@ -2188,7 +2233,7 @@ const _: () = {
 };
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
-    ["Size of AVStreamGroup"][::std::mem::size_of::<AVStreamGroup>() - 80usize];
+    ["Size of AVStreamGroup"][::std::mem::size_of::<AVStreamGroup>() - 104usize];
     ["Alignment of AVStreamGroup"][::std::mem::align_of::<AVStreamGroup>() - 8usize];
     ["Offset of field: AVStreamGroup::av_class"]
         [::std::mem::offset_of!(AVStreamGroup, av_class) - 0usize];
@@ -2209,6 +2254,14 @@ const _: () = {
         [::std::mem::offset_of!(AVStreamGroup, streams) - 64usize];
     ["Offset of field: AVStreamGroup::disposition"]
         [::std::mem::offset_of!(AVStreamGroup, disposition) - 72usize];
+    ["Offset of field: AVStreamGroup::nb_entries"]
+        [::std::mem::offset_of!(AVStreamGroup, nb_entries) - 76usize];
+    ["Offset of field: AVStreamGroup::entries"]
+        [::std::mem::offset_of!(AVStreamGroup, entries) - 80usize];
+    ["Offset of field: AVStreamGroup::coded_side_data"]
+        [::std::mem::offset_of!(AVStreamGroup, coded_side_data) - 88usize];
+    ["Offset of field: AVStreamGroup::nb_coded_side_data"]
+        [::std::mem::offset_of!(AVStreamGroup, nb_coded_side_data) - 96usize];
 };
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
@@ -2252,7 +2305,7 @@ pub const AVFMT_DURATION_FROM_STREAM: AVDurationEstimationMethod = 1;
 pub const AVFMT_DURATION_FROM_BITRATE: AVDurationEstimationMethod = 2;
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
-    ["Size of AVFormatContext"][::std::mem::size_of::<AVFormatContext>() - 480usize];
+    ["Size of AVFormatContext"][::std::mem::size_of::<AVFormatContext>() - 488usize];
     ["Alignment of AVFormatContext"][::std::mem::align_of::<AVFormatContext>() - 8usize];
     ["Offset of field: AVFormatContext::av_class"]
         [::std::mem::offset_of!(AVFormatContext, av_class) - 0usize];
@@ -2403,6 +2456,8 @@ const _: () = {
         [::std::mem::offset_of!(AVFormatContext, duration_probesize) - 464usize];
     ["Offset of field: AVFormatContext::name"]
         [::std::mem::offset_of!(AVFormatContext, name) - 472usize];
+    ["Offset of field: AVFormatContext::recursion_limit"]
+        [::std::mem::offset_of!(AVFormatContext, recursion_limit) - 480usize];
 };
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
@@ -2450,6 +2505,12 @@ pub union AVChannelLayout__bindgen_ty_1 {
 pub union AVStreamGroupLayeredVideo__bindgen_ty_1 {
     pub el_index: ::std::os::raw::c_uint,
     pub lcevc_index: ::std::os::raw::c_uint,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union AVStreamGroupEntry__bindgen_ty_1 {
+    pub stream: *mut AVStream,
+    pub stream_group: *mut AVStreamGroup,
 }
 #[repr(C)]
 #[derive(Copy, Clone)]
