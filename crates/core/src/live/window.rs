@@ -294,7 +294,6 @@ impl Window {
         if playlist.segments.is_empty() {
             return Ok(ControlFlow::Continue(Update::unchanged(playlist.ended)));
         }
-        self.settle_start(&playlist.segments);
         match self.align(playlist) {
             Alignment::Proceed => {}
             Alignment::Skip => return Ok(ControlFlow::Continue(Update::unchanged(false))),
