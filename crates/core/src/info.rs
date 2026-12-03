@@ -22,6 +22,10 @@ pub struct VariantInfo {
     pub resolution: Option<Resolution>,
     /// CODECS 拆开后的各项，如 `avc1.640028`、`mp4a.40.2`
     pub codecs: Vec<String>,
+    /// FRAME-RATE，千分之一帧每秒（如 29970）；来源没写或写得不是数时为 None
+    pub frame_rate: Option<u32>,
+    /// VIDEO-RANGE 原样，如 `SDR`、`HLG`、`PQ`；来源没写时为 None，即 SDR
+    pub video_range: Option<String>,
     /// 引用的音频组（AUDIO 属性）
     pub audio_group: Option<String>,
     /// 引用的字幕组（SUBTITLES 属性）
@@ -247,6 +251,8 @@ fn variant_info(master: &MasterPlaylist, index: usize) -> VariantInfo {
         bandwidth: variant.bandwidth,
         resolution: variant.resolution,
         codecs: variant.codecs.clone(),
+        frame_rate: variant.frame_rate,
+        video_range: variant.video_range.clone(),
         audio_group: variant.audio.clone(),
         subtitle_group: variant.subtitles.clone(),
         key: VariantKey::of(master, index).expect("下标在范围内"),

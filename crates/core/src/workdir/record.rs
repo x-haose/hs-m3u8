@@ -2,6 +2,7 @@
 
 use hs_m3u8_hls::{
     Preference, RenditionChoice, RenditionKey, Renditions, Resolution, VariantChoice, VariantKey,
+    VariantOrder, VariantPreference,
 };
 use hs_m3u8_remux::Streams;
 use serde::{Deserialize, Serialize};
@@ -203,13 +204,22 @@ impl HlsRecord {
 /// 选轨偏好的摘要（SHA-256 十六进制）。语言代码与选轨一样不区分 ASCII 大小写；按身份选的写成 job.json 里身份的写法
 /// （JSON，其中换行已转义）。每项一行；语言里不会有换行（由 [`crate::Source`] 的校验保证），编码没有歧义：
 /// - `variant <变体>`，再是音频：默认为 `audio default`，指定一条为 `audio <那一条>`（同 15 及以前只能选一条音频时的写法，
-///   旧任务目录的摘要不变），其余为 `audio none`、`audio all`，或 `audio these <条数>` 后各条一行 `audio <那一条>`；
+///   旧任务目录的摘要不变），其余为 `audio none`、`audio all`，或 `audio these <条数>`（按语言的为 `audio languages <种数>`、
+///   `audio first-language <种数>`）后各条一行 `audio <那一条>`；
 /// - 字幕不为不要时另起几行，写法同音频、前缀为 `subtitles`（只选一条也写 `subtitles these 1`）。
 pub(crate) fn preference_digest(preference: &Preference) -> String {
     let variant = match &preference.variant {
         VariantChoice::Best => "best".to_owned(),
         VariantChoice::Index(index) => format!("index {index}"),
         VariantChoice::Matching(key) => format!("matching {}", json(&VariantKeyFile::from(key))),
+        VariantChoice::Preferred(VariantPreference { max_height, order }) => {
+            let order = match order {
+                VariantOrder::Quality => "quality",
+                VariantOrder::Compatibility => "compatibility",
+            };
+            let limit = max_height.map_or_else(|| "none".to_owned(), |max| max.to_string());
+            format!("preferred {order} {limit}")
+        }
     };
     let choice = |choice: &RenditionChoice| match choice {
         RenditionChoice::Language(language) => {
@@ -220,10 +230,22 @@ pub(crate) fn preference_digest(preference: &Preference) -> String {
             format!("matching {}", json(&RenditionKeyFile::from(key)))
         }
     };
+    let languages = |prefix: &str, how: &str, wanted: &[String]| {
+        let mut lines = format!("{prefix} {how} {}\n", wanted.len());
+        for language in wanted {
+            lines.push_str(&format!(
+                "{prefix} language {}\n",
+                language.to_ascii_lowercase()
+            ));
+        }
+        lines
+    };
     let renditions = |prefix: &str, renditions: &Renditions, single: bool| match renditions {
         Renditions::None => format!("{prefix} none\n"),
         Renditions::Default => format!("{prefix} default\n"),
         Renditions::All => format!("{prefix} all\n"),
+        Renditions::Languages(wanted) => languages(prefix, "languages", wanted),
+        Renditions::FirstLanguage(wanted) => languages(prefix, "first-language", wanted),
         Renditions::These(choices) if single && choices.len() == 1 => {
             format!("{prefix} {}\n", choice(&choices[0]))
         }
@@ -1127,6 +1149,19 @@ mod tests {
         assert_eq!(
             preference_digest(&preference),
             "d5530def81f9637b8eb00ec1b2bc7f5c115e0d481c1bfd9955329aa2e0bf91f1"
+        );
+        let preferred = Preference {
+            variant: VariantChoice::Preferred(VariantPreference {
+                max_height: Some(1080),
+                order: VariantOrder::Compatibility,
+            }),
+            audio: Renditions::FirstLanguage(vec!["JA".into(), "en".into()]),
+            subtitles: Renditions::Languages(vec!["zh".into()]),
+        };
+        // "variant preferred compatibility 1080\naudio first-language 2\naudio language ja\naudio language en\nsubtitles languages 1\nsubtitles language zh\n"
+        assert_eq!(
+            preference_digest(&preferred),
+            "7850e3bd142c54310233e76bf59e37d5f54c7b135ffb645a3af4cf2e508d6185"
         );
         let all = Preference {
             subtitles: Renditions::All,

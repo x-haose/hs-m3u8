@@ -2,8 +2,8 @@
 
 use hs_m3u8_hls::{
     Error, Malformed, MasterPlaylist, Playlist, Preference, RenditionChoice, RenditionKey,
-    RenditionKind, Renditions, Resolution, SelectError, SyntaxError, Url, VariantChoice,
-    VariantKey, parse, select,
+    RenditionKind, Renditions, Resolution, SelectError, SelectedRendition, SyntaxError, Url,
+    VariantChoice, VariantKey, VariantOrder, VariantPreference, parse, select,
 };
 
 const BASE: &str = "https://video.example.com/ext_tw_video/123/pu/pl/master.m3u8?tag=12";
@@ -678,4 +678,106 @@ fn named_subtitles_without_a_group_and_empty_choices_are_errors() {
             kind: RenditionKind::Audio
         }
     );
+}
+
+/// 画质上限按短边比，都超过时取最低的一档；同一分辨率里按取向排，分辨率总在前。
+#[test]
+fn variants_are_preferred_within_a_height_limit() {
+    let variants = [
+        (
+            "4k-hevc",
+            "BANDWIDTH=9000,RESOLUTION=3840x2160,CODECS=\"hvc1.2.4.L150\",VIDEO-RANGE=PQ",
+        ),
+        (
+            "hevc60",
+            "BANDWIDTH=3000,RESOLUTION=1920x1080,CODECS=\"hvc1.1.6.L123\",FRAME-RATE=59.940",
+        ),
+        (
+            "avc30",
+            "BANDWIDTH=5000,RESOLUTION=1920x1080,CODECS=\"avc1.640028\",FRAME-RATE=30",
+        ),
+        (
+            "portrait",
+            "BANDWIDTH=2000,RESOLUTION=720x1280,CODECS=\"avc1.64001f\"",
+        ),
+        ("unknown", "BANDWIDTH=99000,CODECS=\"avc1.64001f\""),
+    ];
+    let playlist = |names: &[&str]| {
+        let lines = variants.iter().filter(|(name, _)| names.contains(name));
+        let lines =
+            lines.map(|(name, attributes)| format!("#EXT-X-STREAM-INF:{attributes}\n{name}\n"));
+        master(&format!("#EXTM3U\n{}", lines.collect::<String>()))
+    };
+    let sized = ["4k-hevc", "hevc60", "avc30", "portrait"];
+    let all = ["4k-hevc", "hevc60", "avc30", "portrait", "unknown"];
+    let (quality, compatibility) = (VariantOrder::Quality, VariantOrder::Compatibility);
+    for (names, max_height, order, chosen) in [
+        (&sized[..], None, compatibility, "4k-hevc"),
+        (&sized, Some(1080), quality, "hevc60"),
+        (&sized, Some(1080), compatibility, "avc30"),
+        (&sized, Some(720), quality, "portrait"),
+        (&sized, Some(360), quality, "portrait"),
+        (&all, Some(1080), quality, "hevc60"),
+        (&all, None, quality, "unknown"),
+        (&["4k-hevc", "unknown"], Some(1080), quality, "4k-hevc"),
+        (&["unknown"], Some(1080), quality, "unknown"),
+    ] {
+        let preference = Preference {
+            variant: VariantChoice::Preferred(VariantPreference { max_height, order }),
+            ..Preference::default()
+        };
+        let selection = select(&playlist(names), &preference).unwrap();
+        let path = selection.variant.uri.path().to_owned();
+        assert!(
+            path.ends_with(chosen),
+            "{names:?} {max_height:?} {order:?}：{path}"
+        );
+    }
+}
+
+/// 按语言选：都要的按出现顺序；只要第一种的优先取默认的；都没有时音频用默认的，字幕不选。
+#[test]
+fn renditions_are_chosen_by_language_preference() {
+    let mut text = String::from("#EXTM3U\n");
+    for (kind, group) in [("AUDIO", "a"), ("SUBTITLES", "s")] {
+        for (name, language, default) in [
+            ("en", "en", "YES"),
+            ("comments", "ja", "NO"),
+            ("ja", "ja-JP", "YES"),
+            ("zh", "zh-Hans", "NO"),
+        ] {
+            text += &format!(
+                "#EXT-X-MEDIA:TYPE={kind},GROUP-ID=\"{group}\",NAME=\"{name}\",LANGUAGE=\"{language}\",DEFAULT={default},URI=\"{name}\"\n"
+            );
+        }
+    }
+    text += "#EXT-X-STREAM-INF:BANDWIDTH=1,AUDIO=\"a\",SUBTITLES=\"s\"\nv\n";
+    let m = master(&text);
+    let languages = |l: &[&str]| Renditions::Languages(l.iter().map(|&l| l.to_owned()).collect());
+    let first = |l: &[&str]| Renditions::FirstLanguage(l.iter().map(|&l| l.to_owned()).collect());
+    for (choice, audio, subtitles) in [
+        (
+            languages(&["ZH", "ja"]),
+            &["comments", "ja", "zh"][..],
+            &["comments", "ja", "zh"][..],
+        ),
+        (first(&["fr", "ja", "en"]), &["ja"], &["ja"]),
+        (first(&["fr"]), &["en"], &[]),
+        (languages(&["fr"]), &["en"], &[]),
+    ] {
+        let preference = Preference {
+            audio: choice.clone(),
+            subtitles: choice.clone(),
+            ..Preference::default()
+        };
+        let selection = select(&m, &preference).unwrap();
+        let names = |selected: &[SelectedRendition]| -> Vec<String> {
+            selected
+                .iter()
+                .map(|s| s.rendition.name.clone().unwrap())
+                .collect()
+        };
+        assert_eq!(names(&selection.audio), audio, "{choice:?}");
+        assert_eq!(names(&selection.subtitles), subtitles, "{choice:?}");
+    }
 }

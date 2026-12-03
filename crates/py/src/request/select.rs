@@ -257,6 +257,7 @@ impl Preference {
                 core::hls::VariantChoice::Matching(key) => {
                     VariantChoice::Matching { key: key.into() }
                 }
+                other => unreachable!("核心默认取最高画质的变体，不是 {other:?}"),
             },
             audio: match audio {
                 core::hls::Renditions::Default => AudioChoice::Default {},

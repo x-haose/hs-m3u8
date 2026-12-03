@@ -496,15 +496,36 @@ const CODES: &[(&str, &str, &str)] = &[
 /// 代码。主标签是 ISO 639-1 两字母代码或 639-2 三字母代码（不分大小写）时认得；ISO 639-3 才有的（如 `yue`）、私用与
 /// 认不出的为 None。
 pub(crate) fn iso639_2(tag: &str) -> Option<(&'static str, &'static str)> {
+    codes(tag).map(|(b, t, _)| (b, t))
+}
+
+/// 语言标签 `tag` 的各种写法：主标签依次换成同一种语言的两字母、639-2/B、639-2/T 代码，其余各段照旧（`zh-Hans` 为
+/// `zh-Hans`、`chi-Hans`、`zho-Hans`）；主标签不是 ISO 639-1、639-2 代码时只有它自己。
+pub fn language_aliases(tag: &str) -> Vec<String> {
+    let Some((b, t, a2)) = codes(tag) else {
+        return vec![tag.to_owned()];
+    };
+    let rest = tag.find(['-', '_']).map_or("", |at| &tag[at..]);
+    let mut aliases: Vec<String> = [a2, b, t]
+        .iter()
+        .filter(|code| !code.is_empty())
+        .map(|code| format!("{code}{rest}"))
+        .collect();
+    aliases.dedup();
+    aliases
+}
+
+/// `tag` 的主标签在 [`CODES`] 里的那一行。
+fn codes(tag: &str) -> Option<(&'static str, &'static str, &'static str)> {
     let primary = tag.split(['-', '_']).next()?.to_ascii_lowercase();
     CODES
         .iter()
+        .copied()
         .find(|(b, t, a2)| match primary.len() {
             2 => *a2 == primary,
             3 => *b == primary || *t == primary,
             _ => false,
         })
-        .map(|&(b, t, _)| (b, t))
 }
 
 #[cfg(test)]
@@ -520,5 +541,16 @@ mod tests {
         assert_eq!(iso639_2("yue"), None);
         assert_eq!(iso639_2("x-klingon"), None);
         assert_eq!(iso639_2(""), None);
+    }
+
+    #[test]
+    fn language_tags_have_aliases() {
+        assert_eq!(language_aliases("zho"), ["zh", "chi", "zho"]);
+        assert_eq!(
+            language_aliases("ZH-Hans"),
+            ["zh-Hans", "chi-Hans", "zho-Hans"]
+        );
+        assert_eq!(language_aliases("en"), ["en", "eng"]);
+        assert_eq!(language_aliases("yue-HK"), ["yue-HK"]);
     }
 }

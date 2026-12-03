@@ -2,6 +2,7 @@
 
 use crate::{
     CodecKind, MasterPlaylist, Rendition, RenditionKey, RenditionKind, Variant, VariantKey,
+    codec_family,
 };
 
 /// 调用方对选轨的要求；默认取最高画质的变体、其音频组里的默认音频，不要字幕。
@@ -34,6 +35,27 @@ pub enum VariantChoice {
     Index(usize),
     /// 身份相同的变体（见 [`VariantKey`]）：之后拉到的主播放列表增删重排了变体，也选到同一个
     Matching(VariantKey),
+    /// 按画质上限与取向选
+    Preferred(VariantPreference),
+}
+
+/// 选变体的画质上限与取向；纯音频的变体同 [`VariantChoice::Best`]，在有别的变体时不考虑。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct VariantPreference {
+    /// 分辨率短边的上限，像素（如 1080；竖屏视频也按短边比）。写了 RESOLUTION 的都超过时取其中短边最小的；有写了的就不考
+    /// 虑没写的，都没写时不起作用。None 为不限
+    pub max_height: Option<u32>,
+    pub order: VariantOrder,
+}
+
+/// 同一分辨率的变体怎样取舍；分辨率高的总在前。有没写 RESOLUTION 的（分辨率比不了）时都只比带宽。都相同时取靠后的。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VariantOrder {
+    /// 先帧率高的（没写 FRAME-RATE 的按 30），再带宽高的
+    #[default]
+    Quality,
+    /// 先 H.264 的，再 SDR 的，然后同 [`VariantOrder::Quality`]
+    Compatibility,
 }
 
 /// 一类 rendition（音频或字幕）选哪些，都在所选变体引用的那一组里找。
@@ -46,6 +68,11 @@ pub enum Renditions {
     Default,
     /// 组里全部，按出现顺序；组里一条也没有时同 [`Renditions::Default`]
     All,
+    /// 组里语言是其中任一种的都要，按出现顺序；一条也没有时，音频同 [`Renditions::Default`]，字幕不选。`zh` 也匹配
+    /// `zh-Hans`，反过来不匹配；不分大小写。至少一项，空的报 [`SelectError::NoChoices`]
+    Languages(Vec<String>),
+    /// 按次序取组里第一种有的语言，只要一条：这种语言里 DEFAULT=YES 的，没有时为第一条；其余同 [`Renditions::Languages`]
+    FirstLanguage(Vec<String>),
     /// 逐个指定，按给出的顺序成轨；两项选到同一条时报 [`SelectError::Duplicate`]。至少一项，空的报
     /// [`SelectError::NoChoices`]：一条也不要用 [`Renditions::None`]
     These(Vec<RenditionChoice>),
@@ -129,7 +156,7 @@ pub enum SelectError {
     /// 按语言点名了字幕，所选变体却没有引用字幕组
     #[error("所选变体没有{}组，按语言点名的找不到", kind_name(*kind))]
     NoGroup { kind: RenditionKind },
-    /// [`Renditions::These`] 是空的
+    /// [`Renditions::These`]、[`Renditions::Languages`] 或 [`Renditions::FirstLanguage`] 是空的
     #[error("指定{}时一项也没给", kind_name(*kind))]
     NoChoices { kind: RenditionKind },
     /// 选中的字幕没写 URI（RFC 8216 4.3.4.1 要求 SUBTITLES 必须有）
@@ -157,6 +184,9 @@ pub fn select(master: &MasterPlaylist, preference: &Preference) -> Result<Select
         }
         VariantChoice::Matching(key) => key.find(master).ok_or(SelectError::VariantNotFound)?,
         VariantChoice::Best => best_variant(master).ok_or(SelectError::NoVariants)?,
+        VariantChoice::Preferred(preference) => {
+            preferred_variant(master, preference).ok_or(SelectError::NoVariants)?
+        }
     };
     let variant = &master.variants[variant_index];
     // 点名的选项照变体引用的组名找，找不到时报出这个组名；Default 与 All 在组里一条也没有时用混着的音频
@@ -215,6 +245,17 @@ fn pick<'a>(
 ) -> Result<Vec<(usize, &'a Rendition)>, SelectError> {
     let in_group =
         || renditions(master, kind).filter(move |(_, r)| Some(r.group.as_str()) == group);
+    let speaks = |rendition: &Rendition, wanted: &str| {
+        let found = rendition.language.as_deref();
+        found.is_some_and(|found| language_matches(wanted, found))
+    };
+    let or_default = |picked: Vec<(usize, &'a Rendition)>| {
+        if picked.is_empty() && kind == RenditionKind::Audio {
+            pick(master, kind, group, &Renditions::Default)
+        } else {
+            Ok(picked)
+        }
+    };
     match choice {
         Renditions::None => Ok(Vec::new()),
         Renditions::All => Ok(in_group().collect()),
@@ -227,6 +268,28 @@ fn pick<'a>(
             })
         }
         Renditions::These(choices) if choices.is_empty() => Err(SelectError::NoChoices { kind }),
+        Renditions::Languages(languages) | Renditions::FirstLanguage(languages)
+            if languages.is_empty() =>
+        {
+            Err(SelectError::NoChoices { kind })
+        }
+        Renditions::Languages(languages) => or_default(
+            in_group()
+                .filter(|(_, r)| languages.iter().any(|wanted| speaks(r, wanted)))
+                .collect(),
+        ),
+        Renditions::FirstLanguage(languages) => or_default(
+            languages
+                .iter()
+                .find_map(|wanted| {
+                    let spoken = || in_group().filter(|(_, r)| speaks(r, wanted));
+                    spoken()
+                        .find(|(_, r)| r.default)
+                        .or_else(|| spoken().next())
+                })
+                .into_iter()
+                .collect(),
+        ),
         Renditions::These(choices) => {
             let mut picked: Vec<(usize, &Rendition)> = Vec::with_capacity(choices.len());
             for choice in choices {
@@ -299,15 +362,50 @@ fn one<'a>(
     }
 }
 
-/// 见 [`VariantChoice::Best`]。
-fn best_variant(master: &MasterPlaylist) -> Option<usize> {
+/// 各变体与它们的下标；有别的变体时不含确定是纯音频的。
+fn candidates(master: &MasterPlaylist) -> Vec<(usize, &Variant)> {
     let all = || master.variants.iter().enumerate();
     let with_video: Vec<(usize, &Variant)> = all().filter(|(_, v)| !audio_only(v)).collect();
-    let candidates = if with_video.is_empty() {
+    if with_video.is_empty() {
         all().collect()
     } else {
         with_video
-    };
+    }
+}
+
+/// 见 [`VariantPreference`]。
+fn preferred_variant(master: &MasterPlaylist, preference: &VariantPreference) -> Option<usize> {
+    let mut candidates = candidates(master);
+    let height = |v: &Variant| v.resolution.map(|r| r.width.min(r.height));
+    if let Some(max) = preference.max_height
+        && let Some(lowest) = candidates.iter().filter_map(|(_, v)| height(v)).min()
+    {
+        candidates.retain(|(_, v)| height(v).is_some_and(|h| h <= max.max(lowest)));
+    }
+    let comparable = candidates.iter().all(|(_, v)| v.resolution.is_some());
+    candidates
+        .into_iter()
+        .max_by_key(|(_, v)| {
+            let compatible = preference.order == VariantOrder::Compatibility;
+            let h264 = |codec: &String| matches!(codec_family(codec).as_str(), "avc1" | "avc3");
+            let range = v.video_range.as_deref();
+            let order = v.resolution.filter(|_| comparable).map(|r| {
+                (
+                    u64::from(r.width) * u64::from(r.height),
+                    compatible && v.codecs.iter().any(h264),
+                    compatible && range.is_none_or(|range| range.eq_ignore_ascii_case("SDR")),
+                    // RFC 8216 要求超过 30 帧的写出来
+                    v.frame_rate.unwrap_or(30_000),
+                )
+            });
+            (order, v.bandwidth.unwrap_or(0))
+        })
+        .map(|(index, _)| index)
+}
+
+/// 见 [`VariantChoice::Best`]。
+fn best_variant(master: &MasterPlaylist) -> Option<usize> {
+    let candidates = candidates(master);
     let comparable = candidates.iter().all(|(_, v)| v.resolution.is_some());
     candidates
         .into_iter()
@@ -341,6 +439,13 @@ pub fn renditions(
         .iter()
         .filter(move |r| r.kind == kind)
         .enumerate()
+}
+
+/// 语言标签 `found` 以 `wanted` 的各段开头（RFC 4647 3.3.1 的基本过滤）。
+fn language_matches(wanted: &str, found: &str) -> bool {
+    let subtags =
+        |tag: &str| -> Vec<String> { tag.split(['-', '_']).map(str::to_ascii_lowercase).collect() };
+    subtags(found).starts_with(&subtags(wanted))
 }
 
 /// 有独立媒体播放列表时为它；没有 URI 的 rendition 混在变体流里。

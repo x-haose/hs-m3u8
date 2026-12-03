@@ -22,7 +22,7 @@ pub use media::{
 };
 pub use select::{
     Preference, RenditionChoice, Renditions, SelectError, SelectedRendition, Selection,
-    VariantChoice, renditions, select,
+    VariantChoice, VariantOrder, VariantPreference, renditions, select,
 };
 pub use url::Url;
 

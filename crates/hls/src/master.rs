@@ -20,6 +20,10 @@ pub struct Variant {
     pub resolution: Option<Resolution>,
     /// CODECS 拆开后的各项，如 `avc1.640028`、`mp4a.40.2`
     pub codecs: Vec<String>,
+    /// FRAME-RATE，千分之一帧每秒（如 29970）；没写或写得不是数时为 None
+    pub frame_rate: Option<u32>,
+    /// VIDEO-RANGE 原样，如 `SDR`、`HLG`、`PQ`；没写时为 None，即 SDR
+    pub video_range: Option<String>,
     /// AUDIO 属性：引用的音频 rendition 组
     pub audio: Option<String>,
     /// SUBTITLES 属性：引用的字幕 rendition 组
@@ -104,6 +108,8 @@ pub(crate) fn parse(text: &str, url: &Url) -> Result<MasterPlaylist, Malformed> 
                     bandwidth: info.bandwidth,
                     resolution: info.resolution,
                     codecs: info.codecs,
+                    frame_rate: info.frame_rate,
+                    video_range: info.video_range,
                     audio: info.audio,
                     subtitles: info.subtitles,
                     stable_id: info.stable_id,
@@ -131,6 +137,8 @@ struct StreamInf {
     bandwidth: Option<u64>,
     resolution: Option<Resolution>,
     codecs: Vec<String>,
+    frame_rate: Option<u32>,
+    video_range: Option<String>,
     audio: Option<String>,
     subtitles: Option<String>,
     stable_id: Option<String>,
@@ -154,6 +162,12 @@ fn parse_stream_inf(value: &str) -> Result<StreamInf, SyntaxError> {
                     .collect()
             })
             .unwrap_or_default(),
+        frame_rate: attrs
+            .get("FRAME-RATE")
+            .and_then(|rate| rate.trim().parse::<f64>().ok())
+            .filter(|rate| (0.0..=1_000_000.0).contains(rate))
+            .map(|rate| (rate * 1000.0).round() as u32),
+        video_range: attrs.get("VIDEO-RANGE").map(str::to_owned),
         audio: attrs.get("AUDIO").map(str::to_owned),
         subtitles: attrs.get("SUBTITLES").map(str::to_owned),
         stable_id: attrs.get("STABLE-VARIANT-ID").map(str::to_owned),

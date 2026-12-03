@@ -4,10 +4,10 @@ use std::sync::Arc;
 
 use futures_util::StreamExt;
 use hs_m3u8_hls::{
-    self as hls, CodecKind, MasterPlaylist, MediaPlaylist, Playlist, Renditions, Segment,
-    Selection, renditions,
+    self as hls, CodecKind, MasterPlaylist, MediaPlaylist, Playlist, Preference, Renditions,
+    Segment, Selection, renditions,
 };
-use hs_m3u8_remux::Streams;
+use hs_m3u8_remux::{Streams, language_aliases};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
@@ -122,7 +122,7 @@ pub(crate) async fn resolve_playlist(
             None => return Ok(None),
         },
         None => (
-            hls::select(&master, &source.preference)?,
+            hls::select(&master, &with_language_aliases(&source.preference))?,
             matches!(source.preference.subtitles, Renditions::These(_)),
         ),
     };
@@ -180,6 +180,23 @@ pub(crate) async fn resolve_playlist(
             skipped_subtitles,
         }),
     }))
+}
+
+/// `preference` 里按语言选的（[`Renditions::Languages`]、[`Renditions::FirstLanguage`]）补上各语言的其他写法：来源写两字母
+/// 还是三字母代码都选得到。
+fn with_language_aliases(preference: &Preference) -> Preference {
+    let aliases =
+        |languages: &[String]| languages.iter().flat_map(|l| language_aliases(l)).collect();
+    let expand = |renditions: &Renditions| match renditions {
+        Renditions::Languages(languages) => Renditions::Languages(aliases(languages)),
+        Renditions::FirstLanguage(languages) => Renditions::FirstLanguage(aliases(languages)),
+        other => other.clone(),
+    };
+    Preference {
+        variant: preference.variant.clone(),
+        audio: expand(&preference.audio),
+        subtitles: expand(&preference.subtitles),
+    }
 }
 
 /// 同时拉取的字幕媒体播放列表数：字幕组常有几十种语言，一起发会被限流。
@@ -389,4 +406,28 @@ pub(crate) fn require_key_uris<'a>(
         ))));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 来源写三字母代码，按两字母代码也选得到。
+    #[test]
+    fn languages_are_found_in_any_code_form() {
+        let text = "#EXTM3U\n\
+             #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"en\",LANGUAGE=\"eng\",DEFAULT=YES,URI=\"en\"\n\
+             #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"zh\",LANGUAGE=\"chi\",URI=\"zh\"\n\
+             #EXT-X-STREAM-INF:BANDWIDTH=1,AUDIO=\"a\"\nv\n";
+        let url = Url::parse("https://example.com/master.m3u8").unwrap();
+        let Ok(Playlist::Master(master)) = hls::parse(text, &url) else {
+            panic!("应为主播放列表");
+        };
+        let preference = Preference {
+            audio: Renditions::FirstLanguage(vec!["zh".into()]),
+            ..Preference::default()
+        };
+        let selection = hls::select(&master, &with_language_aliases(&preference)).unwrap();
+        assert_eq!(selection.audio[0].index, 1);
+    }
 }
