@@ -9,7 +9,7 @@ use url::Url;
 
 use super::headers;
 use crate::hooks::Purpose;
-use crate::http::{Http, Permit, RangeRequest, Span, Streaming, http_error};
+use crate::http::{Http, OpenFailure, Permit, RangeRequest, Span, Streaming, http_error};
 use crate::{Error, HttpErrorKind, WorkDirProblem};
 
 /// 一段剩下的 `remaining` 这次请求到哪里（不含）：给了块大小 `chunk` 时至多一块。
@@ -39,7 +39,7 @@ pub(super) async fn open_range(
     length: u64,
     root: &Path,
     cancel: &CancellationToken,
-) -> Result<Opened, Error> {
+) -> Result<Opened, OpenFailure> {
     let changed = || Error::WorkDir {
         path: root.to_path_buf(),
         problem: WorkDirProblem::FileChanged,
@@ -55,27 +55,30 @@ pub(super) async fn open_range(
         .open(Purpose::File, url, &request, Permit::Vod, cancel)
         .await
     {
-        Err(Error::Http {
-            kind: HttpErrorKind::Status(416),
+        Err(OpenFailure {
+            error:
+                Error::Http {
+                    kind: HttpErrorKind::Status(416),
+                    ..
+                },
             ..
-        }) => return Err(changed()),
+        }) => return Err(changed().into()),
         other => other?,
     };
     let status = stream.status();
     if status != StatusCode::PARTIAL_CONTENT {
         return match validator {
-            Some(_) => Err(changed()),
-            None => Err(http_error(
-                stream.url(),
-                HttpErrorKind::RangeIgnored(status.as_u16()),
-            )),
+            Some(_) => Err(changed().into()),
+            None => {
+                Err(http_error(stream.url(), HttpErrorKind::RangeIgnored(status.as_u16())).into())
+            }
         };
     }
     if validator.is_some_and(|sent| headers::contradicts(stream.headers(), sent)) {
-        return Err(changed());
+        return Err(changed().into());
     }
     match stream.content_range() {
-        Some((_, _, Some(total))) if total != length => Err(changed()),
+        Some((_, _, Some(total))) if total != length => Err(changed().into()),
         Some((first, last, Some(_))) if first == span.start => {
             let end = (last + 1).min(span.end);
             Ok(Opened {
@@ -89,10 +92,7 @@ pub(super) async fn open_range(
                 .headers()
                 .get(reqwest::header::CONTENT_RANGE)
                 .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned());
-            Err(http_error(
-                stream.url(),
-                HttpErrorKind::RangeMismatch(value),
-            ))
+            Err(http_error(stream.url(), HttpErrorKind::RangeMismatch(value)).into())
         }
     }
 }
@@ -125,11 +125,15 @@ pub(super) async fn open_from_zero(
         .open(Purpose::File, url, &request, permit, cancel)
         .await
     {
-        Err(Error::Http {
-            kind: HttpErrorKind::Status(416),
+        Err(OpenFailure {
+            error:
+                Error::Http {
+                    kind: HttpErrorKind::Status(416),
+                    ..
+                },
             ..
         }) => {}
-        Err(error) => return Err(error),
+        Err(failure) => return Err(failure.error),
         Ok(stream) if stream.status() != StatusCode::PARTIAL_CONTENT => {
             return Ok(FromZero::Ignored(stream));
         }

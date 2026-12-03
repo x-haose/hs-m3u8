@@ -17,7 +17,7 @@ use super::range_set::RangeSet;
 use super::schedule::Schedule;
 use crate::error::io_error;
 use crate::hooks::Purpose;
-use crate::http::{Http, Permit, RangeRequest, Streaming};
+use crate::http::{Http, OpenFailure, Permit, RangeRequest, Streaming};
 use crate::workdir::FileDir;
 use crate::{Error, FileProgress, HttpErrorKind, HttpFailure, Throttled, WorkDirProblem, blocking};
 
@@ -470,11 +470,15 @@ impl Ctx {
         self.progress.send_modify(|p| p.connections = active);
     }
 
-    /// 连接 `id` 的新请求以 `error` 失败：是限连的样子（见 [`throttle_failure`]）且还有别的连接在途时，降低上限、把这一
+    /// 连接 `id` 的新请求以 `failed` 失败：是限连的样子（见 [`throttle_failure`]）且还有别的连接在途时，降低上限、把这一
     /// 段放回（同一次加锁里：放回的段总有在途的连接下完自己的之后接手），报进进度，返回 true；否则为 false，按普通失败
     /// 处理。
-    fn throttled(&self, id: u64, error: &Error) -> bool {
-        let Some(failure) = throttle_failure(error) else {
+    fn throttled(&self, id: u64, failed: &OpenFailure) -> bool {
+        // 别的连接都还在等限速或引擎名额时，失败与连接数无关
+        if !failed.others {
+            return false;
+        }
+        let Some(failure) = throttle_failure(&failed.error) else {
             return false;
         };
         let mut shared = self.lock();
@@ -535,8 +539,10 @@ impl Ctx {
                     .await;
                     match opened {
                         Ok(opened) => opened,
-                        Err(error) if self.throttled(id, &error) => return Ok(Outcome::Throttled),
-                        Err(error) => return Err(error),
+                        Err(failure) if self.throttled(id, &failure) => {
+                            return Ok(Outcome::Throttled);
+                        }
+                        Err(failure) => return Err(failure.error),
                     }
                 }
             };

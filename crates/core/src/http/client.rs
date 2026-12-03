@@ -22,6 +22,10 @@ const SYSTEM_PROXY_TTL: Duration = Duration::from_secs(5);
 /// 16 KiB 收不下有的网站（如 YouTube 网页的响应头约 20 KiB），超过时整个请求失败。
 const MAX_RESPONSE_HEADER_LIST: u32 = 256 * 1024;
 
+/// HTTP/2 连接级的接收窗口，字节：大过同一连接上各个流的窗口（各 2 MiB）之和。等限速而没读的分片占满它时，同一连接上的
+/// 播放列表与 key 也收不到。
+const CONNECTION_WINDOW: u32 = 1 << 30;
+
 /// 本任务的 Cookie 存储：调用方给的（见 [`crate::CookieStore`]）或本任务自己的，换客户端时沿用。
 pub(super) struct Cookies(pub(super) Box<dyn reqwest::cookie::CookieStore>);
 
@@ -148,6 +152,7 @@ fn build(config: &Config, route: Route<'_>) -> Result<reqwest::Client, Error> {
         .no_zstd()
         .no_deflate()
         .http2_max_header_list_size(MAX_RESPONSE_HEADER_LIST)
+        .http2_initial_connection_window_size(CONNECTION_WINDOW)
         .tls_danger_accept_invalid_certs(config.insecure);
     let builder = match config.redirects {
         Redirects::Follow => builder,

@@ -372,10 +372,25 @@ impl LiveTrack {
         if self.preparing.is_some() {
             return None;
         }
-        let inits = self.window()?.inits_to_fetch();
+        let Role::Decided(window) = &mut self.role else {
+            return None;
+        };
         let fetched = self.pending.pop_front()?;
+        window.settle_start(&fetched.playlist.segments);
         self.preparing = Some(now);
-        Some((fetched, inits))
+        Some((fetched, window.inits_to_fetch()))
+    }
+
+    /// 最早暂存的播放列表里，序号大于 `through` 的分片的总时长。
+    pub(super) fn held_after(&self, through: u64) -> Duration {
+        let segments = self.pending.front().map(|f| &f.playlist.segments);
+        let us = segments
+            .into_iter()
+            .flatten()
+            .filter(|s| s.sequence > through)
+            .map(|s| s.duration_us)
+            .sum();
+        Duration::from_micros(us)
     }
 
     /// 正在准备的那份准备好了，接着处理它。

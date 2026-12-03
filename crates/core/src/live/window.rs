@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::ops::ControlFlow;
+use std::time::Duration;
 
 use hs_m3u8_hls::{InitSection, MediaPlaylist, Segment};
 
@@ -181,6 +182,8 @@ pub(super) struct Window {
     recorded_us: u64,
     /// 这条轨在这个会话的起点，写进每个分片的文件名
     start: SessionStart,
+    /// 起点还要按第一份有分片的播放列表定（见 [`Start::FromEnd`]）
+    from_end: Option<Duration>,
 }
 
 impl Window {
@@ -196,9 +199,11 @@ impl Window {
             group_inits: HashMap::new(),
             recorded_us,
             start: SessionStart::Fresh,
+            from_end: None,
         };
         match start {
             Start::New(SessionStart::Fresh) => {}
+            Start::FromEnd(back) => window.from_end = Some(back),
             Start::New(after @ SessionStart::After(through)) => {
                 window.start = after;
                 window.processed.last = Some(through);
@@ -206,6 +211,25 @@ impl Window {
             Start::Continue(earlier) => window.continue_from(&earlier),
         }
         window
+    }
+
+    /// 起点要按播放列表定、`segments`（播放列表的分片）不为空时，定下起点。处理播放列表、决定拉哪些 init 段之前调用。
+    pub(super) fn settle_start(&mut self, segments: &[Segment]) {
+        if segments.is_empty() {
+            return;
+        }
+        let Some(back) = self.from_end.take() else {
+            return;
+        };
+        let mut covered = Duration::ZERO;
+        for pair in segments.windows(2).rev() {
+            covered += Duration::from_micros(pair[1].duration_us);
+            if covered >= back {
+                self.start = SessionStart::After(pair[0].sequence);
+                self.processed.last = Some(pair[0].sequence);
+                return;
+            }
+        }
     }
 
     /// 接着之前的会话：比对基准、编号与各组的 init 段都沿用它的分片。
@@ -270,6 +294,7 @@ impl Window {
         if playlist.segments.is_empty() {
             return Ok(ControlFlow::Continue(Update::unchanged(playlist.ended)));
         }
+        self.settle_start(&playlist.segments);
         match self.align(playlist) {
             Alignment::Proceed => {}
             Alignment::Skip => return Ok(ControlFlow::Continue(Update::unchanged(false))),

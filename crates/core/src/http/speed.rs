@@ -1,7 +1,7 @@
-//! 下载限速：引擎的（所有任务合计）与任务自己的各一个 [`SpeedLimit`]，请求读响应体时按它们等（见 [`Throttle`]）。
+//! 下载限速：引擎的（所有任务合计）与任务自己的各一个 [`SpeedLimit`]，请求读响应体时按它们等（见 [`SpeedLimits`]）。
 //!
 //! 限速靠晚一点读：不读时 TCP 的接收窗口满了，服务器就停下来等。等太久服务器会断开，所以限得低时同时传的连接也少
-//! （见 [`Throttle::admit`]）。
+//! （见 [`SpeedLimits::admit`]），每次读也最多等 [`MAX_WAIT`]。
 
 use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -14,11 +14,15 @@ use tokio::time::Instant;
 /// 的连接的时限（nginx 默认 60 秒）。
 const MIN_CONNECTION_SPEED: u64 = 64 << 10;
 
+/// 读一块之前最多等这么久，到了就读一次：留够余地，不让服务器断开（见 [`MIN_CONNECTION_SPEED`]）。在这些时候速度会超过上
+/// 限：上限突然调低而在途的连接还多，直播占满了引擎的上限，或上限低到十几 KB/s 以下。欠的额度也最多算这么久。
+const MAX_WAIT: Duration = Duration::from_secs(30);
+
 /// 空闲时最多攒下这么久的额度：抵掉定时器醒晚的几毫秒，又不会歇一会儿就突发一段。
 const BURST: f64 = 0.1;
 
-/// 不等的请求（见 [`Pace`]）最多让额度欠这么久：直播一口气下几 GB 的回看时，其他任务不为它停上几个小时。
-const UNPACED_DEBT: f64 = 1.0;
+/// 不等的请求（见 [`Pace`]）最多让额度欠这么久：直播一口气下几 GB 的回看时，其他任务不为它停很久。
+const UNPACED_DEBT: Duration = Duration::from_secs(1);
 
 /// 一个下载速度上限，可随时改。
 pub(crate) struct SpeedLimit {
@@ -72,13 +76,16 @@ impl SpeedLimit {
         self.state.lock().expect("持锁期间只算额度，不会 panic")
     }
 
-    /// 改上限，对在途的请求立即生效。已欠的额度照旧，从不限改成有限时从 0 算起。
+    /// 改上限，对在途的请求立即生效。已欠的额度照旧（按新的上限最多欠 [`MAX_WAIT`]），从不限改成有限时从 0 算起。
     pub(crate) fn set(&self, rate: Option<NonZeroU64>) {
         {
             let mut state = self.lock();
             state.refill(Instant::now());
             if state.rate.is_none() {
                 state.balance = 0.0;
+            }
+            if let Some(rate) = rate {
+                state.balance = state.balance.max(-owed(rate, MAX_WAIT));
             }
             state.rate = rate;
         }
@@ -108,18 +115,19 @@ impl SpeedLimit {
         }
     }
 
-    /// 记下读了 `len` 字节；`paced` 为这个请求按限速等，不等的最多欠 [`UNPACED_DEBT`]。
+    /// 记下读了 `len` 字节；`paced` 为这个请求按限速等。等的最多欠 [`MAX_WAIT`]，不等的最多欠 [`UNPACED_DEBT`]。
     fn charge(&self, len: usize, paced: bool) {
         let mut state = self.lock();
         let Some(rate) = state.rate else { return };
         state.refill(Instant::now());
-        let after = state.balance - len as f64;
-        state.balance = if paced {
-            after
-        } else {
-            after.max(state.balance.min(-(rate.get() as f64) * UNPACED_DEBT))
-        };
+        let most = owed(rate, if paced { MAX_WAIT } else { UNPACED_DEBT });
+        state.balance = (state.balance - len as f64).max(state.balance.min(-most));
     }
+}
+
+/// 上限 `rate` 下欠 `time` 的字节数。
+fn owed(rate: NonZeroU64, time: Duration) -> f64 {
+    rate.get() as f64 * time.as_secs_f64()
 }
 
 /// 一个请求按哪些上限等；不等的照样计入速度。
@@ -135,14 +143,14 @@ pub(super) enum Pace {
 
 /// 一个任务的请求用的限速。
 #[derive(Clone)]
-pub(crate) struct Throttle {
+pub(crate) struct SpeedLimits {
     engine: Arc<SpeedLimit>,
     job: Arc<SpeedLimit>,
 }
 
-impl Throttle {
+impl SpeedLimits {
     pub(crate) fn new(engine: Arc<SpeedLimit>, job: Arc<SpeedLimit>) -> Self {
-        Throttle { engine, job }
+        SpeedLimits { engine, job }
     }
 
     /// 发请求之前等到可以多传一个：任务的第一个总是可以；之后的要再多一个时每个连接仍分得到
@@ -164,7 +172,7 @@ impl Throttle {
             }
         }
         Transfer {
-            throttle: self.clone(),
+            limits: self.clone(),
             pace,
         }
     }
@@ -187,25 +195,31 @@ impl Throttle {
 
 /// 一个在途的请求，丢弃即结束。
 pub(super) struct Transfer {
-    throttle: Throttle,
+    limits: SpeedLimits,
     pace: Pace,
 }
 
 impl Transfer {
-    /// 读下一块之前等到不欠额度。
+    /// 读下一块之前等到不欠额度，最多等 [`MAX_WAIT`]。
     pub(super) async fn ready(&self) {
-        if self.pace != Pace::Free {
-            self.throttle.job.ready().await;
-        }
-        if self.pace == Pace::Both {
-            self.throttle.engine.ready().await;
+        let paid = async {
+            if self.pace != Pace::Free {
+                self.limits.job.ready().await;
+            }
+            if self.pace == Pace::Both {
+                self.limits.engine.ready().await;
+            }
+        };
+        tokio::select! {
+            _ = paid => {}
+            _ = tokio::time::sleep(MAX_WAIT) => {}
         }
     }
 
     /// 读到了 `len` 字节。
     pub(super) fn charge(&self, len: usize) {
-        self.throttle.job.charge(len, self.pace != Pace::Free);
-        self.throttle.engine.charge(len, self.pace == Pace::Both);
+        self.limits.job.charge(len, self.pace != Pace::Free);
+        self.limits.engine.charge(len, self.pace == Pace::Both);
     }
 }
 
@@ -214,11 +228,11 @@ impl Drop for Transfer {
         if self.pace == Pace::Free {
             return;
         }
-        self.throttle.job.lock().transfers -= 1;
-        self.throttle.job.changed.notify_waiters();
+        self.limits.job.lock().transfers -= 1;
+        self.limits.job.changed.notify_waiters();
         if self.pace == Pace::Both {
-            self.throttle.engine.lock().transfers -= 1;
-            self.throttle.engine.changed.notify_waiters();
+            self.limits.engine.lock().transfers -= 1;
+            self.limits.engine.changed.notify_waiters();
         }
     }
 }
@@ -259,7 +273,7 @@ mod tests {
         let other = limit.clone();
         let waiting = tokio::spawn(async move { waited(&other).await });
         tokio::time::sleep(Duration::from_secs(1)).await;
-        // 还欠 9 MB，提到 9 MB/s 后再等一秒；反复设同一个值不清账、也不突发
+        // 还欠 9 MB，提到 9 MB/s 后再等一秒；反复设同一个值不清掉欠的额度、也不突发
         for _ in 0..3 {
             limit.set(rate(9 * MB));
         }
@@ -281,9 +295,39 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn reads_are_never_held_back_for_long() {
+        let engine = SpeedLimit::new(rate(100 * MB));
+        let limits = SpeedLimits::new(engine.clone(), SpeedLimit::new(None));
+        let transfer = limits.admit(Pace::Both).await;
+        let held_back = async || {
+            let start = Instant::now();
+            transfer.ready().await;
+            start.elapsed().as_secs_f64().round()
+        };
+        // 欠着额度时调低上限，只按新上限欠 30 秒
+        engine.charge(100 * MB as usize, true);
+        engine.set(rate(1000));
+        assert_eq!(held_back().await, 30.0);
+        assert_eq!(held_back().await, 0.0);
+        // 直播一直占满上限时也轮得到
+        let live = tokio::spawn({
+            let engine = engine.clone();
+            async move {
+                loop {
+                    engine.charge(MB as usize, false);
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(held_back().await, 30.0);
+        live.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn slow_limits_allow_fewer_connections_but_one_per_job() {
         let engine = SpeedLimit::new(rate(2 * MIN_CONNECTION_SPEED));
-        let job = || Throttle::new(engine.clone(), SpeedLimit::new(None));
+        let job = || SpeedLimits::new(engine.clone(), SpeedLimit::new(None));
         let (a, b) = (job(), job());
         let first = a.admit(Pace::Both).await;
         let _second = a.admit(Pace::Both).await;

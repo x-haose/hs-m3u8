@@ -145,7 +145,7 @@ pub mod hls {
 pub(crate) use blocking::blocking;
 
 use crate::http::{
-    Deadline, Http, Observer, Permits, Redirects, RetryWaiting, SpeedLimit, Throttle,
+    Deadline, Http, Observer, Permits, Redirects, RetryWaiting, SpeedLimit, SpeedLimits,
 };
 
 /// 下载引擎；持有跨任务共享的在途请求上限与总限速。
@@ -173,15 +173,16 @@ impl Engine {
         }
     }
 
-    /// 所有任务合计的下载速度上限，字节每秒；None（默认）不限。随时可改，对在途的请求立即生效，已欠的额度照旧：每秒改
-    /// 一次也不会多下。克隆的引擎共用同一个上限；任务另有自己的上限时（[`JobRequest::speed_limit`]、
-    /// [`FileRequest::speed_limit`]）两个都满足。
+    /// 所有任务合计的下载速度上限，字节每秒；None（默认）不限。随时可改，对在途的请求立即生效，已欠的额度照旧，反复设置不
+    /// 会多下；设成 None 时清掉。克隆的引擎共用同一个上限。
     ///
-    /// 限的是点播的分片与文件内容。播放列表、key 与 init 段，以及不属于下载的请求（[`Engine::probe`]、
-    /// [`Engine::identify`]、[`Engine::fetch`]、[`Engine::call`]）计入速度但不等。直播的分片也不等，由其他任务让出速度：
-    /// 等久了会滑出窗口、永久缺失。直播的码率超过上限时其他任务几乎停下。
+    /// 限的是点播的分片与文件内容；任务另有自己的上限时（[`JobRequest::speed_limit`]、[`FileRequest::speed_limit`]）两个都
+    /// 满足。播放列表、key 与 init 段，以及不属于下载的请求（[`Engine::probe`]、[`Engine::identify`]、[`Engine::fetch`]、
+    /// [`Engine::call`]）计入速度但不等。直播的分片也不等，由其他任务让出速度：等久了会滑出窗口、永久缺失。直播的码率超过
+    /// 上限时其他任务几乎停下。
     ///
-    /// 限得低时同时传的连接会少于任务的并发数，让每个连接的速度不低到被服务器断开；每个任务至少有一个。
+    /// 限得低时新发的请求会少于任务的并发数（每个任务至少一个），让每个连接的速度不低到被服务器断开。已在传的连接不减，每
+    /// 个至少半分钟读一次，所以突然调低后的一段时间里速度会超过上限。
     pub fn set_speed_limit(&self, limit: Option<NonZeroU64>) {
         self.speed.set(limit);
     }
@@ -191,7 +192,7 @@ impl Engine {
         Http::new(
             source,
             self.requests.clone(),
-            Throttle::new(self.speed.clone(), SpeedLimit::new(None)),
+            SpeedLimits::new(self.speed.clone(), SpeedLimit::new(None)),
             None,
             Deadline::Request,
             redirects,
@@ -275,7 +276,7 @@ impl Engine {
         let http = Http::new(
             &request.source,
             self.requests.clone(),
-            Throttle::new(self.speed.clone(), speed.clone()),
+            SpeedLimits::new(self.speed.clone(), speed.clone()),
             Some(Arc::new(ProgressObserver::new(progress_tx.clone()))),
             Deadline::Idle,
             Redirects::Follow,
@@ -301,7 +302,7 @@ impl Engine {
         let http = Http::new(
             &request.source,
             self.requests.clone(),
-            Throttle::new(self.speed.clone(), speed.clone()),
+            SpeedLimits::new(self.speed.clone(), speed.clone()),
             Some(Arc::new(ProgressObserver::new(progress_tx.clone()))),
             Deadline::Request,
             Redirects::Follow,

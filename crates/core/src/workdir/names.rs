@@ -7,7 +7,7 @@ use crate::ident::Fingerprint;
 pub(crate) enum SessionStart {
     /// 从当时窗口的起点录
     Fresh,
-    /// 跳过不超过该序号的分片：它们录在更早的会话里
+    /// 跳过不超过该序号的分片：它们录在更早的会话里，或在调用方要的起点之前
     After(u64),
 }
 

@@ -163,7 +163,7 @@ pub struct JobRequest {
     /// 本任务同时下载的分片数
     pub concurrency: NonZeroUsize,
     /// 本任务的下载速度上限，字节每秒；None 不限。限的是分片，直播的也限：低于码率时分片会滑出窗口、永久缺失。运行中用
-    /// [`crate::JobControl::set_speed_limit`] 改，与引擎的总上限（[`crate::Engine::set_speed_limit`]）都满足
+    /// [`crate::JobControl::set_speed_limit`] 改；引擎另有总上限，见 [`crate::Engine::set_speed_limit`]
     pub speed_limit: Option<NonZeroU64>,
     /// 直播的录制方式；None 时拒绝直播（[`Error::LiveNotEnabled`]）
     pub live: Option<LiveOptions>,
@@ -381,7 +381,7 @@ pub struct LiveOptions {
     /// 停滞判定的时长，不能为 0；实际至少等三个目标时长（目标时长比它还长时，正常的直播两次出新分片之间
     /// 也会超过它）。大到无法表示的时长视为不限
     pub stall_timeout: Duration,
-    /// 新开始的录制从哪里起；任务目录里已有录到的分片时（续录）不看
+    /// 新开始的录制从哪里起。续录（任务目录里已有录到的分片）时不看：接着录，还没录到的轨从已录的轨当初的起点起
     pub start: LiveStart,
 }
 
@@ -453,9 +453,9 @@ impl Default for RetryPolicy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Timeouts {
     pub connect: Duration,
-    /// 两次读到数据之间的最长间隔
+    /// 两次读到数据之间的最长间隔，等限速的时间不算
     pub read_idle: Duration,
-    /// 单次尝试从发出到读完的上限，等限速的时间不算；默认 600 秒，几 MB 的分片在几十 KB/s 时仍能读完
+    /// 单次尝试从发出到读完的上限，等限速的时间不算（服务器没给响应体长度时算）；默认 600 秒，几 MB 的分片在几十 KB/s 时仍能读完
     pub request: Duration,
 }
 

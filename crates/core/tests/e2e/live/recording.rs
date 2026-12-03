@@ -12,8 +12,8 @@ use hs_m3u8_core::{
 use hs_m3u8_remux::DiscontinuityGroup;
 
 use super::{
-    STALL, expected_split, interrupt, live_request, missed, outcome, playlist, playlist_in,
-    put_long, report, signed_fmp4_playlist, split_source,
+    STALL, expected_split, expected_split_long, interrupt, live_request, missed, outcome, playlist,
+    playlist_in, put_long, put_split_master, report, signed_fmp4_playlist, split_source,
 };
 use crate::server::Server;
 use crate::{
@@ -721,4 +721,33 @@ async fn resuming_does_not_go_back_before_the_start() {
     assert_output(&output, &expected_long(&dir, &[2, 3], &[2]));
     assert_eq!(outcome(&output), report(LiveEnd::EndList, 1, vec![]));
     assert_eq!(server.hits("seg1.ts"), 0);
+}
+
+/// 从末尾录起，视频录到了、音频还没录到时中断：续录时音频从视频当初的起点起，不从窗口最早处录。
+#[tokio::test(flavor = "multi_thread")]
+async fn tracks_not_recorded_yet_resume_from_the_same_start() {
+    let dir = test_dir("live_start_split_resume");
+    let server = Server::start().await;
+    put_split_master(&server);
+    for kind in ["video", "audio"] {
+        put_long(&server, &format!("{kind}/"), &[0, 1, 2, 3]);
+        let name = format!("{kind}.m3u8");
+        server.put(&name, playlist_in(&format!("{kind}/"), &[0, 1, 2], false));
+    }
+    let mut req = live_request(server.url("master.m3u8"), &dir, STALL);
+    req.concurrency = NonZeroUsize::new(4).unwrap();
+    req.live.as_mut().unwrap().start = LiveStart::FromEnd(Duration::from_secs(1));
+    server.gate("audio/seg2.ts");
+    interrupt(&req, |p| p.segments.done == 1).await;
+    server.ungate("audio/seg2.ts");
+
+    for kind in ["video", "audio"] {
+        let list = playlist_in(&format!("{kind}/"), &[0, 1, 2, 3], true);
+        server.put(&format!("{kind}.m3u8"), list);
+    }
+    let output = run(req).await.unwrap();
+
+    let expected = expected_split_long(&dir, &[(&[2, 3], &[2, 3])]);
+    assert_output(&output, &expected);
+    assert_eq!(server.hits("audio/seg1.ts"), 0);
 }

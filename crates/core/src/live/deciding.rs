@@ -2,15 +2,17 @@
 //! 结论后定下会话（规则见 [`super::session`]），再开始录。判定期间各轨照常刷新，拉到的都暂存起来，会话定下后
 //! 按顺序处理；已有候选的轨在等本任务，不算停滞。字幕轨不参与判定（见 [`super::session`]）：拉到的照样暂存，不等它。
 
+use std::time::Duration;
+
 use hs_m3u8_hls::MediaPlaylist;
 use tokio::time::Instant;
 
-use super::session::{Decision, Undecided, Verdict, Verdicts, session_start};
+use super::session::{Decision, Start, Undecided, Verdict, Verdicts};
 use super::track::Fetched;
 use super::window::overlaps;
 use super::{Phase, Recorder};
 use crate::recheck::{Candidate, Recheck};
-use crate::workdir::WorkDir;
+use crate::workdir::{SessionStart, WorkDir};
 use crate::{Error, WorkDirProblem};
 
 impl Recorder<'_> {
@@ -18,15 +20,13 @@ impl Recorder<'_> {
     /// 已录满的轨这次不录，拿它核对作证据，其余以 `first` 作为判定期间拉到的第一份。
     pub(super) async fn start(&mut self, first: Vec<Fetched>) -> Result<(), Error> {
         if matches!(self.phase, Phase::Decided { .. }) {
-            let start = self.options.start;
-            let starts = first
-                .iter()
-                .map(|fetched| session_start(start, &fetched.playlist.segments))
-                .collect();
+            let tracks = first.len();
             for (track, fetched) in first.into_iter().enumerate() {
                 self.tracks[track].hold(fetched);
             }
-            return self.enter_session(Decision::first(starts)).await;
+            return self
+                .enter_session(Decision::first(tracks, self.options.start))
+                .await;
         }
         let max_us = self.max_us();
         for (track, fetched) in first.into_iter().enumerate() {
@@ -152,7 +152,7 @@ impl Recorder<'_> {
         if !verdicts.is_complete() {
             return Ok(());
         }
-        let decision = match verdicts.decide() {
+        let mut decision = match verdicts.decide() {
             Ok(decision) => decision,
             Err(Undecided::SessionsExhausted) => return Err(self.sessions_exhausted()),
             Err(Undecided::Unverified) => {
@@ -168,7 +168,29 @@ impl Recorder<'_> {
                 });
             }
         };
+        if let Some(back) = self.continued_from(&decision) {
+            for start in decision.tracks.iter_mut().flatten() {
+                if matches!(start, Start::New(SessionStart::Fresh)) {
+                    *start = Start::FromEnd(back);
+                }
+            }
+        }
         self.enter_session(decision).await
+    }
+
+    /// 接着之前的会话录、而那个会话不是从窗口起点录的（见 [`crate::LiveStart`]）：它的起点离播放列表末尾多久，这个会话里还
+    /// 没录到的轨也从那里起。有音视频轨从窗口起点录的，或不接着之前的会话时为 None，照旧从窗口起点录。
+    fn continued_from(&self, decision: &Decision) -> Option<Duration> {
+        let mut earliest = None;
+        for ((start, track), &media) in decision.tracks.iter().zip(&self.tracks).zip(&self.media) {
+            if let Some(Start::Continue(recorded)) = start
+                && media
+            {
+                let back = track.held_after(recorded.skipped_through()?);
+                earliest = earliest.max(Some(back));
+            }
+        }
+        earliest
     }
 
     /// 定下会话：本次的记录有须核对的差别（见 [`WorkDir::source_change`]）而已核对上时改记；记下要录的轨的起点；各轨按

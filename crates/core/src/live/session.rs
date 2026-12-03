@@ -18,8 +18,6 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use hs_m3u8_hls::Segment;
-
 use crate::LiveStart;
 use crate::workdir::{SegmentFile, SegmentName, SessionStart, SourceChange, Stored};
 
@@ -27,6 +25,8 @@ use crate::workdir::{SegmentFile, SegmentName, SessionStart, SourceChange, Store
 pub(super) enum Start {
     /// 在这个会话里从这里开始录，起点要记进任务目录
     New(SessionStart),
+    /// 在这个会话里从第一份有分片的播放列表的末尾往回这么久开始录（规则见 [`LiveStart::FromEnd`]）
+    FromEnd(Duration),
     /// 接着这条轨在这个会话里已录的部分：沿用其编号与已记下的起点，补录窗口内尚未录完的分片
     Continue(LatestSession),
 }
@@ -132,29 +132,18 @@ pub(super) struct Decision {
 }
 
 impl Decision {
-    /// 目录里没有录过的分片：第 0 个会话，各轨的起点为 `starts`。
-    pub(super) fn first(starts: Vec<SessionStart>) -> Self {
+    /// 目录里没有录过的分片：第 0 个会话，`tracks` 条轨都从 `start` 录。
+    pub(super) fn first(tracks: usize, start: LiveStart) -> Self {
+        let start = || match start {
+            LiveStart::WindowStart => Start::New(SessionStart::Fresh),
+            LiveStart::FromEnd(back) => Start::FromEnd(back),
+        };
         Decision {
             session: 0,
             adopt: true,
-            tracks: starts.into_iter().map(|s| Some(Start::New(s))).collect(),
+            tracks: (0..tracks).map(|_| Some(start())).collect(),
         }
     }
-}
-
-/// 新开始的录制里一条轨的起点，`segments` 为首次拉到的播放列表的分片（规则见 [`LiveStart`]）。
-pub(super) fn session_start(start: LiveStart, segments: &[Segment]) -> SessionStart {
-    let LiveStart::FromEnd(back) = start else {
-        return SessionStart::Fresh;
-    };
-    let mut covered = Duration::ZERO;
-    for pair in segments.windows(2).rev() {
-        covered += Duration::from_micros(pair[1].duration_us);
-        if covered >= back {
-            return SessionStart::After(pair[0].sequence);
-        }
-    }
-    SessionStart::Fresh
 }
 
 /// 正在判定的会话：各轨最近的会话与收集到的结论。

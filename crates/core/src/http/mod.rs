@@ -1,4 +1,4 @@
-//! 带重试、超时、取消、全局并发上限与请求回调的 HTTP 请求：下载与认地址用的 GET，调用接口用的各种方法。
+//! 带重试、超时、取消、限速、全局并发上限与请求回调的 HTTP 请求：下载与认地址用的 GET，调用接口用的各种方法。
 
 mod browser;
 mod classify;
@@ -7,7 +7,7 @@ mod speed;
 
 use std::hash::BuildHasher;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 use hs_m3u8_hls::ByteRange;
@@ -23,7 +23,7 @@ use url::Url;
 use self::classify::classify;
 use self::client::{Clients, Cookies};
 use self::speed::{Pace, Transfer};
-pub(crate) use self::speed::{SpeedLimit, Throttle};
+pub(crate) use self::speed::{SpeedLimit, SpeedLimits};
 use crate::cookies::Provider;
 use crate::hooks::{HookKind, Hooks, Purpose, RequestParts, run_hook};
 use crate::request::{
@@ -33,7 +33,7 @@ use crate::request::{
 use crate::{Error, FetchFailure, HttpErrorKind, IntegrityFailure};
 
 /// 一次尝试的时限，见 [`crate::Timeouts`]：都有连接超时与读空闲超时，`Request` 另限整次尝试的时长。等限速（见
-/// [`Throttle`]）的时间都不算。
+/// [`SpeedLimits`]）的时间不算，但不知道响应体长度时算进整次尝试的。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Deadline {
     /// 从发出到读完不超过 [`crate::Timeouts::request`]：播放列表、key、init 段、分片、认出地址与取回小资源的请求
@@ -91,13 +91,15 @@ pub(crate) struct Http {
     hooks: Arc<dyn Hooks>,
     /// 引擎内所有任务共享；占名额的每次尝试从调用 `on_request` 回调到读完响应体占用一个
     requests: Arc<Permits>,
-    throttle: Throttle,
+    limits: SpeedLimits,
     timeouts: Timeouts,
     deadline: Deadline,
     /// 请求的进展报给它（任务的进度）；探测、认出地址、取回小资源与调用接口时为 None
     observer: Option<Arc<dyn Observer>>,
     /// 文件用途（[`Purpose::File`]）的请求按在地址栏打开发（见 [`browser`]）
     navigate: bool,
+    /// 已发出（或正要发出）、响应体还没读完的请求数；等限速、等引擎名额的不算
+    in_flight: Arc<AtomicUsize>,
     /// 下一次退避的 [`RetryWaiting::id`]
     next_wait: AtomicU64,
     jitter: std::hash::RandomState,
@@ -159,7 +161,7 @@ impl Http {
     pub(crate) fn new(
         source: &Source,
         requests: Arc<Permits>,
-        throttle: Throttle,
+        limits: SpeedLimits,
         observer: Option<Arc<dyn Observer>>,
         deadline: Deadline,
         redirects: Redirects,
@@ -198,11 +200,12 @@ impl Http {
             retry: options.retry,
             hooks: source.hooks.clone(),
             requests,
-            throttle,
+            limits,
             timeouts: options.timeouts,
             deadline,
             observer,
             navigate: false,
+            in_flight: Arc::default(),
             next_wait: AtomicU64::new(0),
             jitter: std::hash::RandomState::new(),
         })
@@ -334,12 +337,22 @@ impl Http {
         request: &RangeRequest,
         permit: Permit,
         cancel: &CancellationToken,
-    ) -> Result<Streaming, Error> {
+    ) -> Result<Streaming, OpenFailure> {
         let held = self.acquire(purpose, permit, cancel).await?;
-        let parts = self.prepare(purpose, url).await?;
-        let (response, clock) = self.send(purpose, &parts, request, cancel).await?;
-        check_status(&response, &parts.url, None)?;
-        Ok(self.streaming(parts.url, response, clock, held))
+        let opened = async {
+            let parts = self.prepare(purpose, url).await?;
+            let (response, clock) = self.send(purpose, &parts, request, cancel).await?;
+            check_status(&response, &parts.url, None)?;
+            Ok((parts.url, response, clock))
+        };
+        match opened.await {
+            Ok((url, response, clock)) => Ok(self.streaming(url, response, clock, held)),
+            // 还占着位置（`held`）时看：放开之后等着的会补上来
+            Err(error) => Err(OpenFailure {
+                error,
+                others: self.in_flight.load(Ordering::Relaxed) > 1,
+            }),
+        }
     }
 
     /// 发出 `method` 的 `url`、带上请求体 `body`，收到响应头即返回，响应体由调用方读（见 [`Streaming`]）；用于调用接
@@ -378,8 +391,9 @@ impl Http {
         }
         let (response, clock) = self.dispatch(builder, &parts.url, cancel).await?;
         let held = Held {
-            transfer: self.throttle.admit(Pace::Free).await,
+            transfer: self.limits.admit(Pace::Free).await,
             _permit: None,
+            _in_flight: InFlight::new(&self.in_flight),
         };
         Ok(self.streaming(parts.url, response, clock, held))
     }
@@ -416,7 +430,7 @@ impl Http {
             Permit::Live => (Some(&self.requests.live), Pace::Free),
         };
         let held = async {
-            let transfer = self.throttle.admit(pace).await;
+            let transfer = self.limits.admit(pace).await;
             let permit = match semaphore {
                 Some(semaphore) => {
                     let permit = semaphore.clone().acquire_owned().await;
@@ -427,6 +441,7 @@ impl Http {
             Held {
                 transfer,
                 _permit: permit,
+                _in_flight: InFlight::new(&self.in_flight),
             }
         };
         tokio::select! {
@@ -571,6 +586,45 @@ impl Clock {
 struct Held {
     transfer: Transfer,
     _permit: Option<OwnedSemaphorePermit>,
+    _in_flight: InFlight,
+}
+
+/// 在 [`Http`] 的在途请求数里占一个，丢弃即减去。
+struct InFlight(Arc<AtomicUsize>);
+
+impl InFlight {
+    fn new(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::Relaxed);
+        InFlight(count.clone())
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// [`Http::open`] 失败。
+pub(crate) struct OpenFailure {
+    pub error: Error,
+    /// 失败时同一任务还有别的请求在途
+    pub others: bool,
+}
+
+impl From<OpenFailure> for Error {
+    fn from(failure: OpenFailure) -> Self {
+        failure.error
+    }
+}
+
+impl From<Error> for OpenFailure {
+    fn from(error: Error) -> Self {
+        OpenFailure {
+            error,
+            others: false,
+        }
+    }
 }
 
 /// 没收到响应的一次请求。
@@ -708,7 +762,10 @@ impl Streaming {
             _ = cancel.cancelled() => return Err(Error::Cancelled),
             _ = self.held.transfer.ready() => {}
         }
-        self.clock.paused += asked.elapsed();
+        // 不知道长度的响应可能没有尽头，全靠总时限停住
+        if self.response.content_length().is_some() {
+            self.clock.paused += asked.elapsed();
+        }
         let chunk = tokio::select! {
             _ = cancel.cancelled() => return Err(Error::Cancelled),
             chunk = tokio::time::timeout(self.clock.remaining(), self.response.chunk()) => chunk
