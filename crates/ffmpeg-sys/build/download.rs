@@ -23,9 +23,8 @@ use std::time::Duration;
 use sha2::{Digest, Sha256};
 
 /// 预编译库对应的 FFmpeg 版本与构建修订号：Release 的标签为 `ffmpeg-<版本>-<修订号>`，须与
-/// third_party/ffmpeg/prebuilt.txt 一致（scripts/check_prebuilt_ffmpeg.py 核对）。换任一项时 crate 升次版本号：
-/// crates.io 上的依赖方按 SemVer 只自动升到同一次版本号（0.x 时为同一修订号以内），`cargo update` 不会悄悄换掉链接的
-/// FFmpeg。
+/// third_party/ffmpeg/prebuilt.txt 一致（scripts/check_prebuilt_ffmpeg.py 核对）。换任一项时本 crate 升次版本号（0.1 →
+/// 0.2）：依赖方的 `cargo update` 只在 0.1.x 以内升级，不会换掉链接的 FFmpeg。
 const VERSION: &str = "9.0.2";
 const REVISION: u32 = 1;
 

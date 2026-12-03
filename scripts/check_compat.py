@@ -48,9 +48,9 @@ def latest_release() -> tuple[str, int] | None:
 
 
 def current_version() -> tuple[int, int, int]:
-    """工作区版本（Cargo.toml 的 workspace.package.version，Python 包的版本由它而来）的主、次、修订号。"""
-    with (ROOT / "Cargo.toml").open("rb") as file:
-        version: str = tomllib.load(file)["workspace"]["package"]["version"]
+    """Python 包的版本（crates/py/Cargo.toml 的 package.version）的主、次、修订号。"""
+    with (ROOT / "crates/py/Cargo.toml").open("rb") as file:
+        version: str = tomllib.load(file)["package"]["version"]
     major, minor, patch = version.split("-", 1)[0].split(".")
     return int(major), int(minor), int(patch)
 

@@ -75,6 +75,11 @@ jobs:
         if: runner.os == 'Linux'
         run: make rs_check py_check py_cov compat
 
+      # 发布到 crates.io 的各包打包后能独立编译：漏了文件（如被 .gitignore 排除的）在这里失败
+      - name: 打包各 Rust 包（Linux）
+        if: runner.os == 'Linux'
+        run: cargo package --workspace --exclude hs-m3u8-py --locked
+
       # abi3 的 wheel 在更新的 Python 上也要能用
       - name: 最新版 Python 上的测试（Linux）
         if: runner.os == 'Linux'

@@ -118,42 +118,9 @@ options = OutputOptions(
 | 包本身是纯 Python，依赖 PyAV、curl_cffi 等二进制包，能装的平台以它们的 wheel 为准 | 预编译的 wheel 只覆盖「安装」一节列的平台（不含 Intel Mac 与 musl Linux），其他平台从源码构建 |
 | Python ≥ 3.10 | Python ≥ 3.12 |
 
-## 用法（Rust，API 未定型）
+## 用法（Rust）
 
-Rust 库没有发布到 crates.io，在自己的项目里用 git 依赖（`hs-m3u8-core`）。FFmpeg 静态链接：在 aarch64-apple-darwin、x86_64 与 aarch64 的 unknown-linux-gnu、x86_64-pc-windows-msvc 四个目标上，构建时从本仓库的 GitHub Release 下载预编译的 FFmpeg 并按写死的 SHA-256 校验，不用装别的。
-
-- 下载的文件缓存在用户缓存目录的 `hs-m3u8-ffmpeg` 下（macOS 的 `~/Library/Caches`、Linux 的 `$XDG_CACHE_HOME` 或 `~/.cache`、Windows 的 `%LOCALAPPDATA%`），`HS_M3U8_FFMPEG_CACHE_DIR` 可以换；`HS_M3U8_FFMPEG_MIRROR` 换掉地址里的 `https://github.com/x-haose/hs-m3u8/releases/download`（哈希照样校验）；代理读 `HTTPS_PROXY`、`ALL_PROXY` 等环境变量，支持 http 与 socks5。
-- 离线构建：cargo 不把 `--offline` 告诉构建脚本，要另设环境变量 `CARGO_NET_OFFLINE=true`，缓存里没有时直接失败。
-- 自己编译：按 `third_party/ffmpeg/build.sh` 编译 FFmpeg，把 `FFMPEG_DIR` 设为它的安装目录，就不再下载。`FFMPEG_DIR` 里 FFmpeg 的版本须与绑定的一致（用同一提交的 `build.sh` 编出的即可），不一致时编译失败。
-- 其他目标：既没有预编译的 FFmpeg，也没有预生成的绑定，要设 `FFMPEG_DIR`，并开 `hs-m3u8-core` 的 `bindgen` 特性（它转给 `hs-m3u8-ffmpeg-sys`）在构建时生成绑定，要装 libclang。
-
-```rust no_run
-use std::num::NonZeroUsize;
-
-use hs_m3u8_core::hls::Renditions;
-use hs_m3u8_core::remux::Container;
-use hs_m3u8_core::{Engine, JobRequest, MergedFile, OutputOptions, Source, Target, Url};
-
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let engine = Engine::new(NonZeroUsize::new(32).unwrap());
-    let url = Url::parse("https://example.com/master.m3u8")?;
-    // 最高清的变体，所选变体的音频组与字幕组里的全部，封进一个 MKV
-    let mut source = Source::new(url);
-    source.preference.audio = Renditions::All;
-    source.preference.subtitles = Renditions::All;
-    let output = OutputOptions::new(Target::File(MergedFile {
-        path: "downloads/video.mkv".into(),
-        container: Container::Matroska,
-    }));
-    let job = engine.start(JobRequest::new(source, output))?;
-    let output = job.wait().await?;
-    if let Some(merged) = output.merged {
-        println!("已保存到 {}", merged.path.display());
-    }
-    Ok(())
-}
-```
+下载引擎是 Rust 库 [`hs-m3u8-core`](https://github.com/x-haose/hs-m3u8/blob/main/crates/core/README.md)，接口未定型（0.x）。
 
 ## 许可证
 
@@ -199,8 +166,10 @@ make compat       # 对外契约与最近的发布比较：Python 接口（griff
 uv run --no-sync python examples/download.py   # 运行示例（先 make ffmpeg 与 make py_develop）
 ```
 
+发布 Rust 包到 crates.io：升 `Cargo.toml` 里 `workspace.package` 的版本与 `workspace.dependencies` 里各包的版本要求（`hs-m3u8-ffmpeg-sys` 的版本在它自己的 `Cargo.toml`），更新 `Cargo.lock` 与 `fuzz/Cargo.lock`，用 `cargo publish --workspace --dry-run` 试过后，在 main 上 `cargo publish --workspace`（按依赖顺序发布；版本没变的包用 `--exclude` 排除）。发布后不能删除，只能撤回（yank）。
+
 预编译的 FFmpeg 由 `.github/workflows/ffmpeg.yml` 编出：手动运行只把各目标的压缩包作为附件；推标签 `ffmpeg-<FFmpeg 版本>-<构建修订号>` 时发布成同名的 Release（连同源码包、`build.sh` 与 `SHA256SUMS`）。改了 `build.sh` 的版本或组件（注释与空行之外）后 `make check` 失败，要在同一个分支上发新的一版：推下一个修订号的标签，等 Release 发出后把版本、修订号与 `SHA256SUMS` 里各目标的哈希写进 `crates/ffmpeg-sys/build/download.rs`，把标签与 `scripts/check_prebuilt_ffmpeg.py --print` 的输出写进 `third_party/ffmpeg/prebuilt.txt`，升 `hs-m3u8-ffmpeg-sys` 的次版本号，再一起合入。Release 发出后不删除重建（打包不逐字节可复现，重编的哈希不同），要改就发下一个修订号。
 
 FFmpeg 的绑定（`crates/ffmpeg-sys/src/bindings`）以 CI 生成的为准：换了 FFmpeg 或改了 `crates/ffmpeg-sys/build/generate.rs` 里的清单后推上去，CI 在各目标上重新生成，与仓库里的不一致时失败，并把新文件作为附件 `ffmpeg-bindings-<目标>` 上传，照它提交。不同的 libclang 生成的文件会有细微差别（如指针的 const）；CI 用的是运行机镜像里的（manylinux 容器的 clang-devel、macOS 的 Xcode、Windows 预装的 LLVM，版本打印在这一步的日志里），镜像更新换了 libclang 时也可能要照附件重新提交。本地的 `scripts/ffmpeg_bindings.py`（要 libclang）只用于调试。
 
-换 Python 版本另给目录，如 `make py_test VENV=.venv-3.15 UV_PYTHON=3.15`。Windows：在已加载 MSVC 环境的 MSYS2 中运行 `third_party/ffmpeg/build.sh`，其余步骤见 `.github/workflows/rust.yml`。发布用的 sdist 与各平台 wheel 由 `.github/workflows/wheels.yml` 构建并测试；推送标签 `v<主>.<次>.<修订>`（与 `Cargo.toml` 的版本一致，提交已在 main 上）时，另对那个提交跑 `.github/workflows/rust.yml` 的全部检查，都通过后发布到 PyPI。升了 job.json 的格式版本（`crates/core/src/workdir/record.rs`）时，用 `cargo test -p hs-m3u8-core --test e2e -- --ignored --exact samples::write_samples` 生成新版本的任务目录样本；升了 outputs.json 的（`outputs.rs`）时，照 `tests/fixtures/workdir/outputs` 下已有的写法手写新版本各平台的记录与推出的保留名。没有当前版本的样本时测试失败。
+换 Python 版本另给目录，如 `make py_test VENV=.venv-3.15 UV_PYTHON=3.15`。Windows：在已加载 MSVC 环境的 MSYS2 中运行 `third_party/ffmpeg/build.sh`，其余步骤见 `.github/workflows/rust.yml`。发布用的 sdist 与各平台 wheel 由 `.github/workflows/wheels.yml` 构建并测试；推送标签 `v<主>.<次>.<修订>`（与 `crates/py/Cargo.toml` 的版本一致，提交已在 main 上）时，另对那个提交跑 `.github/workflows/rust.yml` 的全部检查，都通过后发布到 PyPI。升了 job.json 的格式版本（`crates/core/src/workdir/record.rs`）时，用 `cargo test -p hs-m3u8-core --test e2e -- --ignored --exact samples::write_samples` 生成新版本的任务目录样本；升了 outputs.json 的（`outputs.rs`）时，照 `tests/fixtures/workdir/outputs` 下已有的写法手写新版本各平台的记录与推出的保留名。没有当前版本的样本时测试失败。

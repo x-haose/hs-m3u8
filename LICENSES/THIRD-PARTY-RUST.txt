@@ -88,7 +88,7 @@ openssl-probe 0.2.1  MIT OR Apache-2.0  https://github.com/rustls/openssl-probe
 percent-encoding 2.3.2  MIT OR Apache-2.0  https://github.com/servo/rust-url/
 phf 0.11.3  MIT  https://github.com/rust-phf/rust-phf
 phf_shared 0.11.3  MIT  https://github.com/rust-phf/rust-phf
-pin-project-lite 0.2.17  Apache-2.0 OR MIT  https://github.com/taiki-e/pin-project-lite
+pin-project-lite 0.2.19  Apache-2.0 OR MIT  https://github.com/taiki-e/pin-project-lite
 potential_utf 0.1.6  Unicode-3.0  https://github.com/unicode-org/icu4x
 powerfmt 0.2.1  MIT OR Apache-2.0  https://github.com/jhpratt/powerfmt
 psl-types 2.0.11  MIT/Apache-2.0  https://github.com/addr-rs/psl-types
@@ -620,7 +620,7 @@ inventory 0.3.25：LICENSE-MIT
 itoa 1.0.18：LICENSE-MIT
 linux-raw-sys 0.12.1：LICENSE-MIT
 once_cell 1.21.4：LICENSE-MIT
-pin-project-lite 0.2.17：LICENSE-MIT
+pin-project-lite 0.2.19：LICENSE-MIT
 rustc-hash 1.1.0：LICENSE-MIT
 rustix 1.1.6：LICENSE-MIT
 serde 1.0.229：LICENSE-MIT
@@ -5359,7 +5359,7 @@ THE SOFTWARE.
 
 --------------------------------------------------------------------------------
 num-conv 0.2.2：LICENSE-Apache
-pin-project-lite 0.2.17：LICENSE-APACHE
+pin-project-lite 0.2.19：LICENSE-APACHE
 simdutf8 0.1.5：LICENSE-Apache
 sync_wrapper 1.0.2：LICENSE
 time 0.3.55：LICENSE-Apache

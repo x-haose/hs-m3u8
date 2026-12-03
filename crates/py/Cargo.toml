@@ -1,6 +1,7 @@
 [package]
 name = "hs-m3u8-py"
-version.workspace = true
+# Python 包的版本，maturin 按 PEP 440 换写（如 1.0.0-dev.0 即 1.0.0.dev0）
+version = "1.1.0"
 description = "Python bindings (PyO3) for the hs-m3u8 download engine"
 edition.workspace = true
 rust-version.workspace = true
@@ -26,7 +27,7 @@ test = false
 bindgen = ["hs-m3u8-core/bindgen"]
 
 [dependencies]
-hs-m3u8-core = { path = "../core" }
+hs-m3u8-core.workspace = true
 pyo3.workspace = true
 pyo3-stub-gen.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }

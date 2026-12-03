@@ -9,7 +9,6 @@ repository.workspace = true
 # 链接方式：同一个程序里只能有一份静态 FFmpeg，Cargo 不许两个声明了同名 links 的包同时出现在依赖图里
 links = "ffmpeg"
 build = "build/main.rs"
-publish = false
 
 [features]
 # 构建时用 bindgen 从 FFmpeg 目录（FFMPEG_DIR 或下载的预编译库）的头文件生成绑定，不用 src/bindings 下预生成的；

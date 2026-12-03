@@ -6,7 +6,8 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-publish = false
+# 测试要用仓库里 tests/fixtures 下的文件，不随包发布
+exclude = ["/tests"]
 
 [features]
 # 构建时用 bindgen 生成 FFmpeg 的绑定（见 hs-m3u8-ffmpeg-sys 的同名特性），用于没有预生成绑定的目标
@@ -17,10 +18,10 @@ aes.workspace = true
 cbc.workspace = true
 fs4.workspace = true
 futures-util.workspace = true
-hs-m3u8-hls = { path = "../hls" }
-hs-m3u8-remux = { path = "../remux" }
-hs-m3u8-subtitle = { path = "../subtitle" }
-hs-m3u8-sysproxy = { path = "../sysproxy" }
+hs-m3u8-hls.workspace = true
+hs-m3u8-remux.workspace = true
+hs-m3u8-subtitle.workspace = true
+hs-m3u8-sysproxy.workspace = true
 http.workspace = true
 httpdate.workspace = true
 reqwest.workspace = true

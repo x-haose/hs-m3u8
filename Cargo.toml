@@ -3,8 +3,9 @@ resolver = "3"
 members = ["crates/core", "crates/ffmpeg-sys", "crates/hls", "crates/py", "crates/remux", "crates/subtitle", "crates/sysproxy"]
 
 [workspace.package]
-# 发布的版本（SemVer）；Python 包的版本由 maturin 按 PEP 440 换写，如 1.0.0-dev.0 即 1.0.0.dev0
-version = "1.1.0"
+# 发布到 crates.io 的各 Rust 包共用的版本（SemVer，接口未定型，所以是 0.x）；hs-m3u8-ffmpeg-sys 随 FFmpeg 单独编号，
+# Python 包的版本在 crates/py/Cargo.toml
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
@@ -14,6 +15,14 @@ repository = "https://github.com/x-haose/hs-m3u8"
 unsafe_code = "forbid"
 
 [workspace.dependencies]
+# 工作区里的包：发布后按版本号依赖，仓库里按路径
+hs-m3u8-core = { path = "crates/core", version = "0.1.0" }
+hs-m3u8-ffmpeg-sys = { path = "crates/ffmpeg-sys", version = "0.1.0" }
+hs-m3u8-hls = { path = "crates/hls", version = "0.1.0" }
+hs-m3u8-remux = { path = "crates/remux", version = "0.1.0" }
+hs-m3u8-subtitle = { path = "crates/subtitle", version = "0.1.0" }
+hs-m3u8-sysproxy = { path = "crates/sysproxy", version = "0.1.0" }
+
 aes = "0.9.3"
 axum = "0.8.9"
 # 只在 hs-m3u8-ffmpeg-sys 开 bindgen 特性时用；runtime：运行时加载 libclang，不在构建时链接它

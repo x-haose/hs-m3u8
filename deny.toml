@@ -46,8 +46,6 @@ exceptions = [
 # 同一包的多个版本来自上游各自的版本约束，本项目无法消除，只影响体积与编译时间
 multiple-versions = "allow"
 wildcards = "deny"
-# 工作区内的 path 依赖不发布，不带版本号
-allow-wildcard-paths = true
 deny = [
     # TLS 用 rustls；系统 OpenSSL 会破坏静态分发
     { crate = "openssl", use-instead = "rustls" },
