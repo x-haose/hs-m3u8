@@ -32,33 +32,23 @@ fn main() {
         write(&out.join("ffmpeg_dir.rs"), "");
         return;
     }
-    let (dir, source) = match env::var_os("FFMPEG_DIR") {
-        Some(dir) => (PathBuf::from(dir), Source::FfmpegDir),
-        None => (download::prebuilt(&target, &out), Source::Prebuilt),
+    let dir = match env::var_os("FFMPEG_DIR") {
+        Some(dir) => {
+            let dir = PathBuf::from(dir);
+            // 静态库会被打包进本 crate 的 rlib：FFmpeg 重新编译后（如增减组件）构建脚本要重跑，否则链接的仍是旧库
+            for name in ["lib", "include"] {
+                println!("cargo:rerun-if-changed={}", dir.join(name).display());
+            }
+            dir
+        }
+        // 用哪份库由 download.rs 里写死的哈希决定，不监视文件：解压出的目录每次运行都是新的，监视它会每次都重跑
+        None => download::prebuilt(&target, &out),
     };
+    require_libs(&dir, &target);
     let pcs = LIBS.map(|name| PkgConfig::read(&dir, name));
-    if source == Source::FfmpegDir {
-        // 静态库会被打包进本 crate 的 rlib：FFmpeg 重新编译后（如增减组件）构建脚本要重跑，否则链接的仍是旧库。
-        // 下载的预编译库由 download.rs 里写死的哈希决定，不看文件（解压出的目录每次运行都是新的）
-        for path in [dir.join("lib"), dir.join("include")] {
-            println!("cargo:rerun-if-changed={}", path.display());
-        }
-        for pc in &pcs {
-            println!("cargo:rerun-if-changed={}", pc.path.display());
-        }
-    }
     use_bindings(&bindings(&target, &dir, &out));
     write(&out.join("ffmpeg_dir.rs"), &version_checks(&dir, &pcs));
-    link(&dir, &target, source, &pcs);
-}
-
-/// FFmpeg 目录的来源。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Source {
-    /// `FFMPEG_DIR`：自己编译安装的
-    FfmpegDir,
-    /// 下载并校验过的预编译库（见 [`download`]）
-    Prebuilt,
+    link(&dir, &pcs);
 }
 
 fn write(path: &Path, contents: &str) {
@@ -77,8 +67,8 @@ fn committed_bindings(target: &str) -> PathBuf {
     let path = manifest.join("src/bindings").join(format!("{target}.rs"));
     if !path.is_file() {
         panic!(
-            "没有目标 {target} 的预生成绑定（{}）。开 bindgen 特性在构建时生成，要 libclang 与 FFMPEG_DIR；依赖方与 \
-             Python 包怎样打开它见 hs-m3u8 仓库 README 的「从源码构建」",
+            "没有目标 {target} 的预生成绑定（{}）：开 hs-m3u8-core（或直接依赖的包）的 bindgen 特性在构建时生成，要 libclang；\
+             Python 包用 pip install . --config-settings=\"build-args=--features bindgen\"",
             path.display()
         );
     }
@@ -168,35 +158,29 @@ fn version_checks(dir: &Path, pcs: &[PkgConfig]) -> String {
     checks
 }
 
-/// 链接 FFmpeg 目录 `dir` 下的静态 FFmpeg 及其依赖的系统库。
-fn link(dir: &Path, target: &str, source: Source, pcs: &[PkgConfig]) {
-    let lib = dir.join("lib");
-    let msvc = target.ends_with("-msvc");
+/// FFmpeg 目录 `dir` 里须有三个静态库。
+fn require_libs(dir: &Path, target: &str) {
     for name in LIBS {
-        let file = lib.join(if msvc {
+        let file = dir.join("lib").join(if target.ends_with("-msvc") {
             format!("{name}.lib")
         } else {
             format!("lib{name}.a")
         });
-        if file.is_file() {
-            continue;
-        }
-        match source {
-            Source::FfmpegDir => panic!(
-                "FFMPEG_DIR（{}）里没有编译好的 FFmpeg 静态库 {}：用 hs-m3u8 仓库的 third_party/ffmpeg/build.sh 编译，\
-                 或把 FFMPEG_DIR 设为按它的参数编译安装的 FFmpeg 目录",
-                dir.display(),
+        if !file.is_file() {
+            panic!(
+                "没有 FFmpeg 静态库 {}：用 hs-m3u8 仓库的 third_party/ffmpeg/build.sh 编译，再把 FFMPEG_DIR 设为安装目录",
                 file.display()
-            ),
-            // 压缩包的哈希与写死的相符，内容却缺库：发布的那一版本身有误
-            Source::Prebuilt => panic!(
-                "预编译 FFmpeg 的压缩包里没有 {}：这一版的预编译库有误，请到 hs-m3u8 仓库报告；可先用 build.sh 编译后设 \
-                 FFMPEG_DIR",
-                file.display()
-            ),
+            );
         }
     }
-    println!("cargo:rustc-link-search=native={}", lib.display());
+}
+
+/// 链接 FFmpeg 目录 `dir` 下的静态 FFmpeg 及其依赖的系统库。
+fn link(dir: &Path, pcs: &[PkgConfig]) {
+    println!(
+        "cargo:rustc-link-search=native={}",
+        dir.join("lib").display()
+    );
     for name in LIBS {
         println!("cargo:rustc-link-lib=static={name}");
     }

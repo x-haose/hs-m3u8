@@ -11,8 +11,7 @@
 //! - 代理：读 `ALL_PROXY`、`HTTPS_PROXY`、`HTTP_PROXY`（含小写）与 `NO_PROXY`，支持 http 与 socks5 代理。
 //! - TLS：用系统的信任库核对证书（rustls-platform-verifier），公司网关做 TLS 拦截、自己装了根证书时照样能用。
 //!
-//! 简化：被中断的下载留下的 `<哈希>.tar.gz.<进程号>.part` 不清理（同时运行的构建可能正在写它），只占缓存目录的空间；
-//! 多到成问题时按修改时间清理。
+//! 被中断的下载留下的 `<哈希>.tar.gz.<进程号>.part` 不清理：同时运行的构建可能正在写它。
 
 use std::env;
 use std::fs::{self, File};
@@ -22,9 +21,7 @@ use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
-/// 预编译库对应的 FFmpeg 版本与构建修订号：Release 的标签为 `ffmpeg-<版本>-<修订号>`，须与
-/// third_party/ffmpeg/prebuilt.txt 一致（scripts/check_prebuilt_ffmpeg.py 核对）。换任一项时本 crate 升次版本号（0.1 →
-/// 0.2）：依赖方的 `cargo update` 只在 0.1.x 以内升级，不会换掉链接的 FFmpeg。
+/// 预编译库对应的 FFmpeg 版本与构建修订号：Release 的标签为 `ffmpeg-<版本>-<修订号>`。
 const VERSION: &str = "9.0.2";
 const REVISION: u32 = 1;
 

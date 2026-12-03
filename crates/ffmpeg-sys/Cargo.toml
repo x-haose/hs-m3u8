@@ -4,7 +4,8 @@ version = "0.1.0"
 description = "Raw FFI bindings to the parts of FFmpeg 9.0 (libavformat, libavcodec, libavutil) used by hs-m3u8, linked statically"
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+# 本 crate 的代码是 MIT，静态链接的 FFmpeg 是 LGPL
+license = "MIT AND LGPL-2.1-or-later"
 repository.workspace = true
 # 链接方式：同一个程序里只能有一份静态 FFmpeg，Cargo 不许两个声明了同名 links 的包同时出现在依赖图里
 links = "ffmpeg"

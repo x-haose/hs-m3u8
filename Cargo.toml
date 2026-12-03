@@ -15,13 +15,14 @@ repository = "https://github.com/x-haose/hs-m3u8"
 unsafe_code = "forbid"
 
 [workspace.dependencies]
-# 工作区里的包：发布后按版本号依赖，仓库里按路径
-hs-m3u8-core = { path = "crates/core", version = "0.1.0" }
-hs-m3u8-ffmpeg-sys = { path = "crates/ffmpeg-sys", version = "0.1.0" }
-hs-m3u8-hls = { path = "crates/hls", version = "0.1.0" }
-hs-m3u8-remux = { path = "crates/remux", version = "0.1.0" }
-hs-m3u8-subtitle = { path = "crates/subtitle", version = "0.1.0" }
-hs-m3u8-sysproxy = { path = "crates/sysproxy", version = "0.1.0" }
+# 工作区里的包：发布后按版本号依赖，仓库里按路径。各包一起发布、接口互相配套，所以要求精确的版本：升了包的版本而这里没
+# 跟着升时 cargo 报错，依赖方也不会混用不同的版本
+hs-m3u8-core = { path = "crates/core", version = "=0.1.0" }
+hs-m3u8-ffmpeg-sys = { path = "crates/ffmpeg-sys", version = "=0.1.0" }
+hs-m3u8-hls = { path = "crates/hls", version = "=0.1.0" }
+hs-m3u8-remux = { path = "crates/remux", version = "=0.1.0" }
+hs-m3u8-subtitle = { path = "crates/subtitle", version = "=0.1.0" }
+hs-m3u8-sysproxy = { path = "crates/sysproxy", version = "=0.1.0" }
 
 aes = "0.9.3"
 axum = "0.8.9"

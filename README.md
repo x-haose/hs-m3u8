@@ -147,7 +147,9 @@ Windows 上在已加载 MSVC 环境的 MSYS2 里运行 `build.sh`。已按同一
 | `crates/hls` | 播放列表解析、规范化、选轨 |
 | `crates/core` | 下载、解密与校验、续传、直播录制、合并（Rust 公开 API 未定型） |
 | `crates/remux` | 转封装为 MP4 或 Matroska（静态链接的精简 FFmpeg） |
+| `crates/ffmpeg-sys` | FFmpeg 的原始绑定与静态库的来源（下载预编译的，或自己编译的） |
 | `crates/subtitle` | WebVTT 与 X-TIMESTAMP-MAP 的解析，SRT、WebVTT、mov_text 的写出 |
+| `crates/sysproxy` | 读系统的代理设置 |
 | `crates/py` | Python 绑定（`hs_m3u8`） |
 
 桌面下载器在独立的仓库 [hs-dlx](https://github.com/x-haose/hs-dlx)，经 git 依赖使用这里的 `hs-m3u8-core`。
@@ -166,9 +168,15 @@ make compat       # 对外契约与最近的发布比较：Python 接口（griff
 uv run --no-sync python examples/download.py   # 运行示例（先 make ffmpeg 与 make py_develop）
 ```
 
-发布 Rust 包到 crates.io：升 `Cargo.toml` 里 `workspace.package` 的版本与 `workspace.dependencies` 里各包的版本要求（`hs-m3u8-ffmpeg-sys` 的版本在它自己的 `Cargo.toml`），更新 `Cargo.lock` 与 `fuzz/Cargo.lock`，用 `cargo publish --workspace --dry-run` 试过后，在 main 上 `cargo publish --workspace`（按依赖顺序发布；版本没变的包用 `--exclude` 排除）。发布后不能删除，只能撤回（yank）。
+发布 Rust 包到 crates.io：升 `Cargo.toml` 里 `workspace.package` 的版本与 `workspace.dependencies` 里各包要求的版本（`hs-m3u8-ffmpeg-sys` 的版本在它自己的 `Cargo.toml`），更新 `Cargo.lock` 与 `fuzz/Cargo.lock`，用 `cargo publish --workspace --dry-run` 试过后在 main 上 `cargo publish --workspace`。中途失败时（如 crates.io 对新包名限速：连发 5 个后每 10 分钟 1 个）用 `-p` 补发剩下的。发布后不能删除，只能撤回（yank）。
 
-预编译的 FFmpeg 由 `.github/workflows/ffmpeg.yml` 编出：手动运行只把各目标的压缩包作为附件；推标签 `ffmpeg-<FFmpeg 版本>-<构建修订号>` 时发布成同名的 Release（连同源码包、`build.sh` 与 `SHA256SUMS`）。改了 `build.sh` 的版本或组件（注释与空行之外）后 `make check` 失败，要在同一个分支上发新的一版：推下一个修订号的标签，等 Release 发出后把版本、修订号与 `SHA256SUMS` 里各目标的哈希写进 `crates/ffmpeg-sys/build/download.rs`，把标签与 `scripts/check_prebuilt_ffmpeg.py --print` 的输出写进 `third_party/ffmpeg/prebuilt.txt`，升 `hs-m3u8-ffmpeg-sys` 的次版本号，再一起合入。Release 发出后不删除重建（打包不逐字节可复现，重编的哈希不同），要改就发下一个修订号。
+预编译的 FFmpeg 由 `.github/workflows/ffmpeg.yml` 编出：手动运行只把各目标的压缩包作为附件，推标签 `ffmpeg-<FFmpeg 版本>-<构建修订号>` 时发布成同名的 Release。改了 `build.sh`（注释与空行之外）后 `make check` 失败，要在同一个分支上发新的一版再合入：
+
+1. 推新标签（同一 FFmpeg 版本的下一个修订号，换了版本从 1 起），等 Release 发出；
+2. 把版本、修订号与 `SHA256SUMS` 里各目标的哈希写进 `crates/ffmpeg-sys/build/download.rs`，`crates/core/README.md` 与 `crates/ffmpeg-sys/README.md` 里的 Release 链接换成新的；
+3. `hs-m3u8-ffmpeg-sys` 与工作区的版本都升次版本号：依赖方 `cargo update` 时不会换掉链接的 FFmpeg。
+
+Release 发出后不删除重建：打包不逐字节可复现，重编的哈希不同，写死旧哈希的版本就下载不了。
 
 FFmpeg 的绑定（`crates/ffmpeg-sys/src/bindings`）以 CI 生成的为准：换了 FFmpeg 或改了 `crates/ffmpeg-sys/build/generate.rs` 里的清单后推上去，CI 在各目标上重新生成，与仓库里的不一致时失败，并把新文件作为附件 `ffmpeg-bindings-<目标>` 上传，照它提交。不同的 libclang 生成的文件会有细微差别（如指针的 const）；CI 用的是运行机镜像里的（manylinux 容器的 clang-devel、macOS 的 Xcode、Windows 预装的 LLVM，版本打印在这一步的日志里），镜像更新换了 libclang 时也可能要照附件重新提交。本地的 `scripts/ffmpeg_bindings.py`（要 libclang）只用于调试。
 

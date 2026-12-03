@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# 依赖方下载的预编译 FFmpeg（crates/ffmpeg-sys/build/download.rs 的 VERSION 与 REVISION 对应的标签）须由当前的 build.sh
+# 编出：标签处的 build.sh 与现在的除注释行、空行外不同即失败。要仓库的标签（git fetch --tags）。
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+constant() { sed -n "s/^const $1: [^=]* = \"\{0,1\}\([^\";]*\)\"\{0,1\};\$/\1/p" crates/ffmpeg-sys/build/download.rs; }
+code() { sed -e '/^[[:space:]]*#/d' -e '/^[[:space:]]*$/d'; }
+
+tag="ffmpeg-$(constant VERSION)-$(constant REVISION)"
+published=$(git show "$tag:third_party/ffmpeg/build.sh")
+if ! diff <(code <<< "$published") <(code < third_party/ffmpeg/build.sh); then
+  echo "build.sh 与编出预编译库 $tag 的不同：发新的一版预编译库，步骤见 README「开发」" >&2
+  exit 1
+fi
