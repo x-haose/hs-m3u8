@@ -11,6 +11,13 @@ repository.workspace = true
 links = "ffmpeg"
 build = "build/main.rs"
 
+# 下载的预编译 FFmpeg：依赖方写随程序分发的声明时用 cargo metadata 读。source-sha256 是 ffmpeg-<version>.tar.xz 的，它与
+# build.sh 都在 release 这个标签的 GitHub Release 里，configure 的命令行在其中各压缩包的 configure.txt 里
+[package.metadata.ffmpeg]
+version = "9.0.2"
+source-sha256 = "8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e"
+release = "ffmpeg-9.0.2-1"
+
 [features]
 # 构建时用 bindgen 从 FFmpeg 目录（FFMPEG_DIR 或下载的预编译库）的头文件生成绑定，不用 src/bindings 下预生成的；
 # 要 libclang

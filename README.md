@@ -173,7 +173,7 @@ uv run --no-sync python examples/download.py   # 运行示例（先 make ffmpeg 
 预编译的 FFmpeg 由 `.github/workflows/ffmpeg.yml` 编出：手动运行只把各目标的压缩包作为附件，推标签 `ffmpeg-<FFmpeg 版本>-<构建修订号>` 时发布成同名的 Release。改了 `build.sh`（注释与空行之外）后 `make check` 失败，要在同一个分支上发新的一版再合入：
 
 1. 推新标签（同一 FFmpeg 版本的下一个修订号，换了版本从 1 起），等 Release 发出；
-2. 把版本、修订号与 `SHA256SUMS` 里各目标的哈希写进 `crates/ffmpeg-sys/build/download.rs`，`crates/core/README.md` 与 `crates/ffmpeg-sys/README.md` 里的 Release 链接换成新的；
+2. 把版本、修订号与 `SHA256SUMS` 里各目标的哈希写进 `crates/ffmpeg-sys/build/download.rs`，更新 `crates/ffmpeg-sys/Cargo.toml` 的 `package.metadata.ffmpeg`，`crates/core/README.md` 与 `crates/ffmpeg-sys/README.md` 里的 Release 链接换成新的；
 3. `hs-m3u8-ffmpeg-sys` 与工作区的版本都升次版本号：依赖方 `cargo update` 时不会换掉链接的 FFmpeg。
 
 Release 发出后不删除重建：打包不逐字节可复现，重编的哈希不同，写死旧哈希的版本就下载不了。
