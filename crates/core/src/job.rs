@@ -85,6 +85,7 @@ pub(crate) async fn run(
         &task.http,
         &request.source,
         selection,
+        request.audio_only,
         SubtitleScope::Selected,
         &task.cancel,
     )
@@ -156,6 +157,7 @@ async fn run_live(
         preference_digest,
         url_digest: url_digest(&task.request.source.url),
         selection: resolved.selection_record(),
+        audio_only: task.request.audio_only,
         kind: RecordKind::Live,
     };
     let dir = WorkDir::open(
@@ -206,6 +208,7 @@ async fn run_vod(
         preference_digest,
         url_digest: url_digest(&task.request.source.url),
         selection,
+        audio_only: task.request.audio_only,
         kind: RecordKind::Vod {
             plan_digest: planner(0)?.digest(),
         },
@@ -269,6 +272,9 @@ pub(crate) async fn merge_recorded(
             path: root,
             problem: WorkDirProblem::NotLiveRecording,
         });
+    }
+    if record.audio_only {
+        output.require_no_hls()?;
     }
     let dir = WorkDir::open(root, record, lock, SelectionCheck::SameTracks).await?;
     let streams = dir.record().streams();

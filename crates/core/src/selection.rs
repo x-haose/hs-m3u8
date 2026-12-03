@@ -97,7 +97,7 @@ impl SelectionRecord {
         })
     }
 
-    /// 第 0 条轨（变体）之后的各轨：音频在前、字幕在后，按轨号。
+    /// 变体那条轨之后的各轨：音频在前、字幕在后，按轨号。
     pub(crate) fn renditions(&self) -> impl Iterator<Item = &RenditionRecord> {
         self.audio.iter().chain(&self.subtitles)
     }
@@ -160,17 +160,21 @@ impl RenditionRecord {
 }
 
 /// 各轨的取流方式：第 0 条轨为变体，用混着的音频时全取、否则只取视频（变体里混着的音频不用，与播放器一致）；其后各条
-/// 独立音频只取音频，各条字幕为字幕轨。来源本身是媒体播放列表时 `selection` 为 None，只有一条轨，全取。
-pub(crate) fn track_streams(selection: Option<&SelectionRecord>) -> Vec<Streams> {
+/// 独立音频只取音频，各条字幕为字幕轨。来源本身是媒体播放列表时 `selection` 为 None，只有一条轨，全取。`audio_only`（见
+/// [`crate::JobRequest::audio_only`]）时变体只取混着的音频，不用它时没有变体这条轨。
+pub(crate) fn track_streams(selection: Option<&SelectionRecord>, audio_only: bool) -> Vec<Streams> {
+    let muxed_audio = selection.is_none_or(|s| s.muxed_audio);
+    let variant = match (muxed_audio, audio_only) {
+        (true, false) => Some(Streams::All),
+        (true, true) => Some(Streams::Audio),
+        (false, false) => Some(Streams::Video),
+        (false, true) => None,
+    };
     let Some(selection) = selection else {
-        return vec![Streams::All];
+        return variant.into_iter().collect();
     };
-    let first = if selection.muxed_audio {
-        Streams::All
-    } else {
-        Streams::Video
-    };
-    std::iter::once(first)
+    variant
+        .into_iter()
         .chain(selection.audio.iter().map(|_| Streams::Audio))
         .chain(selection.subtitles.iter().map(|_| Streams::Subtitles))
         .collect()
@@ -188,16 +192,16 @@ pub(crate) fn track_kinds(streams: &[Streams]) -> Vec<TrackKind> {
         .collect()
 }
 
-/// 各轨写进合并文件的标注，按轨号；第 0 条轨（变体）不带标注。
-pub(crate) fn track_labels(selection: Option<&SelectionRecord>) -> Vec<Label> {
-    std::iter::once(Label::default())
-        .chain(
-            selection
-                .into_iter()
-                .flat_map(SelectionRecord::renditions)
-                .map(RenditionRecord::label),
-        )
-        .collect()
+/// `tracks` 条轨写进合并文件的标注，按轨号；变体那条轨（见 [`track_streams`]）不带标注。
+pub(crate) fn track_labels(selection: Option<&SelectionRecord>, tracks: usize) -> Vec<Label> {
+    let renditions: Vec<Label> = selection
+        .into_iter()
+        .flat_map(SelectionRecord::renditions)
+        .map(RenditionRecord::label)
+        .collect();
+    let mut labels = vec![Label::default(); tracks - renditions.len()];
+    labels.extend(renditions);
+    labels
 }
 
 impl VariantRecord {

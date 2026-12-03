@@ -1107,6 +1107,7 @@ mod tests {
             preference_digest: "p".into(),
             url_digest: "u".into(),
             selection: None,
+            audio_only: false,
             kind: RecordKind::Live,
         };
         let job = encode_hls(&record, &[]);

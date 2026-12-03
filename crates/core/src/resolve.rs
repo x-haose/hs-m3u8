@@ -30,6 +30,8 @@ pub(crate) struct Resolved {
     pub tracks: Vec<ResolvedTrack>,
     /// 来源是主播放列表时为它与其中所选的轨；来源本身是媒体播放列表时为 None
     pub master: Option<Chosen>,
+    /// 见 [`crate::JobRequest::audio_only`]
+    audio_only: bool,
 }
 
 /// 主播放列表与其中所选的轨。
@@ -62,7 +64,7 @@ impl Resolved {
 
     /// 各轨的取流方式。
     pub(crate) fn streams(&self) -> Vec<Streams> {
-        track_streams(self.master.as_ref().map(|m| &m.record))
+        track_streams(self.master.as_ref().map(|m| &m.record), self.audio_only)
     }
 }
 
@@ -76,16 +78,17 @@ pub(crate) enum SubtitleScope {
 }
 
 /// 拉取来源并选轨。`recorded` 为任务目录记录的选轨：有记录时按它找回同一条轨，不按偏好重新选，记录原样沿用；
-/// 主播放列表里找不到它时为 `Ok(None)`。
+/// 主播放列表里找不到它时为 `Ok(None)`。`audio_only` 见 [`crate::JobRequest::audio_only`]。
 pub(crate) async fn resolve(
     http: &Http,
     source: &Source,
     recorded: Option<&SelectionRecord>,
+    audio_only: bool,
     scope: SubtitleScope,
     cancel: &CancellationToken,
 ) -> Result<Option<Resolved>, Error> {
     let first = load_playlist(http, &source.hooks, &source.url, Attempts::Retrying, cancel).await?;
-    resolve_playlist(http, source, first, recorded, scope, cancel).await
+    resolve_playlist(http, source, first, recorded, audio_only, scope, cancel).await
 }
 
 /// 同 [`resolve`]，来源的播放列表已拉到并解析为 `first`。
@@ -100,6 +103,7 @@ pub(crate) async fn resolve_playlist(
     source: &Source,
     first: Playlist,
     recorded: Option<&SelectionRecord>,
+    audio_only: bool,
     scope: SubtitleScope,
     cancel: &CancellationToken,
 ) -> Result<Option<Resolved>, Error> {
@@ -112,6 +116,7 @@ pub(crate) async fn resolve_playlist(
                     playlist,
                 }],
                 master: None,
+                audio_only,
             }));
         }
         Playlist::Master(master) => master,
@@ -127,7 +132,10 @@ pub(crate) async fn resolve_playlist(
         ),
     };
     let mut tracks = Vec::new();
-    for url in std::iter::once(&selection.variant.uri).chain(selection.audio.iter().map(|a| &a.uri))
+    let variant = (!audio_only || selection.muxed_audio).then_some(&selection.variant.uri);
+    for url in variant
+        .into_iter()
+        .chain(selection.audio.iter().map(|a| &a.uri))
     {
         let playlist = fetch_media(http, hooks, url, Attempts::Retrying, cancel).await?;
         tracks.push(ResolvedTrack {
@@ -179,6 +187,7 @@ pub(crate) async fn resolve_playlist(
             subtitle_support,
             skipped_subtitles,
         }),
+        audio_only,
     }))
 }
 

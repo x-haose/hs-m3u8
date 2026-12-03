@@ -174,14 +174,18 @@ pub struct JobRequest {
     /// [`crate::JobControl::set_speed_limit`] 改；引擎另有总上限，见 [`crate::Engine::set_speed_limit`]
     pub speed_limit: Option<NonZeroU64>,
     /// 点播只要这一段，时刻从播放列表开头算起（声明的时长累计）；None 要全部。只下与它重叠的分片，进度的总数与时长也只算它
-    /// 们；要合并文件、而开头没有够早的关键帧时往前多取几个。合并文件再裁到不晚于起点的最近一个关键帧，末尾可能多出几帧，实际的起止见
-    /// 合并报告的 [`crate::remux::MediaReport::clip`]；本地 HLS 按整个分片，不裁；只
-    /// 输出本地 HLS 时不往前多取，分片不以关键帧开头的来源开头几秒可能没有画面。
+    /// 们；要合并文件、而开头没有够早的关键帧时往前多取几个。合并文件再裁到不晚于起点的最近一个关键帧，末尾可能多出几帧，实
+    /// 际的起止见合并报告的 [`crate::remux::MediaReport::clip`]。本地 HLS 按整个分片，不裁；只输出本地 HLS 时不往前多取，
+    /// 分片不以关键帧开头的来源开头几秒可能没有画面。
     ///
     /// 终点不晚于起点时开始任务即报 [`Error::InvalidInput`]；起点在内容结束之后报 [`Error::ClipBeyondEnd`]，来源是直播报
     /// [`Error::ClipLive`]，都要拉了播放列表才知道，经 [`crate::Job::wait`] 返回。续传要给同一段，任务目录里有另一段已完成的
     /// 分片时报 [`crate::WorkDirProblem::PlanChanged`]
     pub clip: Option<Clip>,
+    /// 只要音频：有独立音频时只下它，不下视频分片；音频混在视频里时照样下那些分片，合并文件只写音频。只能输出合并文件，有
+    /// 本地 HLS 输出或选轨偏好不要音频时报 [`Error::InvalidInput`]。与任务目录记录的不同时报
+    /// [`crate::WorkDirProblem::TracksMismatch`]
+    pub audio_only: bool,
     /// 直播的录制方式；None 时拒绝直播（[`Error::LiveNotEnabled`]）
     pub live: Option<LiveOptions>,
     /// 任务目录里有已完成的分片时按这次的选轨偏好重新选轨，不按记录找回，选轨偏好与记录的不同也不报错。用于选的仍是同一
@@ -217,6 +221,7 @@ impl JobRequest {
             concurrency: Self::DEFAULT_CONCURRENCY,
             speed_limit: None,
             clip: None,
+            audio_only: false,
             live: Some(LiveOptions::default()),
             reselect: false,
         }
@@ -232,6 +237,14 @@ impl JobRequest {
             live.validate()?;
         }
         let output = self.output.resolve()?;
+        if self.audio_only {
+            output.require_no_hls()?;
+            if self.source.preference.audio == hls::Renditions::None {
+                return Err(Error::InvalidInput(
+                    "只要音频，选轨偏好却不要音频".to_owned(),
+                ));
+            }
+        }
         if self.source.preference.subtitles != hls::Renditions::None {
             output.require_subtitle_use()?;
         }

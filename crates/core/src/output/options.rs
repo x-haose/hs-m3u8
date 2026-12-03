@@ -334,6 +334,16 @@ impl ResolvedOutput {
         ))
     }
 
+    /// 只要音频时不能输出本地 HLS：它照搬来源的分片，去不掉混在里面的视频。
+    pub(crate) fn require_no_hls(&self) -> Result<(), Error> {
+        if self.get(OutputKind::Hls).is_none() {
+            return Ok(());
+        }
+        Err(Error::InvalidInput(
+            "只要音频时不能输出本地 HLS，只能输出合并文件".to_owned(),
+        ))
+    }
+
     /// 各另存的字幕文件，按字幕的轨号。
     pub(crate) fn subtitle_files(&self) -> impl Iterator<Item = &PendingOutput> {
         self.outputs

@@ -26,7 +26,7 @@ pub struct Probe {
 pub(crate) async fn probe(http: &Http, source: &Source) -> Result<Probe, Error> {
     let cancel = CancellationToken::new();
     let _cancel_on_drop = cancel.clone().drop_guard();
-    let resolved = resolve::resolve(http, source, None, SubtitleScope::Group, &cancel)
+    let resolved = resolve::resolve(http, source, None, false, SubtitleScope::Group, &cancel)
         .await?
         .expect("没有记录的选轨时按偏好选，选不出即报错，不会是找不到记录");
     Ok(Probe::of(&resolved))

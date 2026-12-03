@@ -41,6 +41,7 @@ pub(crate) async fn identify(http: &Http, source: &Source) -> Result<Resource, E
                 source,
                 first,
                 None,
+                false,
                 resolve::SubtitleScope::Group,
                 &cancel,
             )

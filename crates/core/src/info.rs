@@ -146,7 +146,8 @@ pub struct MasterInfo {
     pub selected: Selected,
 }
 
-/// 选中的轨，顺序即任务目录里的轨号：变体之后是各音频、各字幕。
+/// 选中的轨，顺序即任务目录里的轨号：变体之后是各音频、各字幕。只要音频（[`crate::JobRequest::audio_only`]）而有独立音频时
+/// 变体不下，不占轨号。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Selected {
     pub variant: VariantInfo,

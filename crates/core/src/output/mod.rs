@@ -411,7 +411,10 @@ fn write_merged(
     let tracks: Vec<Track> = content
         .streams
         .iter()
-        .zip(track_labels(content.selection.as_ref()))
+        .zip(track_labels(
+            content.selection.as_ref(),
+            content.streams.len(),
+        ))
         .map(|(&streams, label)| Track { streams, label })
         .collect();
     let groups: Vec<DiscontinuityGroup> = content.groups.iter().map(|g| remux_group(g)).collect();
