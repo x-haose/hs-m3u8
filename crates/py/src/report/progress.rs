@@ -105,9 +105,9 @@ impl Progress {
 variants! {
     /// 轨的种类。
     pub enum TrackKind {
-        /// 所选变体（或来源本身），可能混着音频
+        /// 所选变体（或来源本身）的视频，可能混着音频
         Video {},
-        /// 独立的音频 rendition
+        /// 独立的音频 rendition，或只要音频时变体（或来源本身）里混着的音频
         Audio {},
         /// 字幕 rendition
         Subtitle {},

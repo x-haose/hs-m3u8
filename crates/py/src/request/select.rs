@@ -28,6 +28,26 @@ variants! {
             /// 身份
             key: VariantKey,
         },
+        /// 按画质上限与取向选；纯音频的变体同 `Best`，在有别的变体时不考虑。分辨率高的总在前，同一分辨率的按 `order`；有没
+        /// 写 RESOLUTION 的（分辨率比不了）时都只比带宽；都相同时取靠后的
+        #[pyo3(constructor = (*, max_height = None, order = VariantOrder::Quality {}))]
+        Preferred {
+            /// 分辨率短边的上限，像素（如 1080；竖屏视频也按短边比）。写了 RESOLUTION 的都超过时取其中短边最小的；有写了
+            /// 的就不考虑没写的，都没写时不起作用。None 不限
+            max_height: Option<Count<u32>>,
+            /// 同一分辨率的变体怎样取舍，默认 `VariantOrder.Quality()`
+            order: VariantOrder,
+        },
+    }
+}
+
+variants! {
+    /// 同一分辨率的变体怎样取舍（`VariantChoice.Preferred`）。
+    pub enum VariantOrder {
+        /// 先帧率超过 30 的，再带宽高的；没写 FRAME-RATE 的当作不超过
+        Quality {},
+        /// 先 H.264 的，再 SDR 的，然后同 `Quality`
+        Compatibility {},
     }
 }
 
@@ -63,8 +83,8 @@ variants! {
 }
 
 variants! {
-    /// 取哪些音频。`Default`、`Language`、`All` 在变体没有引用音频组时不起作用（用变体里混着的音频）；变体引用的组在主
-    /// 播放列表里一条也没有时，`Default`、`All` 同样用混着的，点名的（`Language`、`Index`、`Matching`、`These`）报找不
+    /// 取哪些音频。`Default`、`Language`、`All`、`Languages`、`FirstLanguage` 在变体没有引用音频组时不起作用（用变体里混着的音频）；变体引用的组在主
+    /// 播放列表里一条也没有时，`Default`、`All`、`Languages`、`FirstLanguage` 同样用混着的，点名的（`Language`、`Index`、`Matching`、`These`）报找不
     /// 到。`Language(x)`、`Index(i)`、`Matching(k)` 与只有同一项的 `These((RenditionChoice 的同一项,))` 选出的音频相同
     /// ，任务目录记的选轨偏好也相同（同一个任务目录可以换着用），只是两者 `==` 不相等。
     pub enum AudioChoice {
@@ -90,6 +110,18 @@ variants! {
         Off {},
         /// 组里全部，按出现顺序各成一条音轨
         All {},
+        /// 组里语言是其中任一种的都要，按出现顺序各成一条音轨；一条也没有时同 `Default`。`zh` 也匹配 `zh-Hans`（反过来不匹
+        /// 配）与同一种语言的别的代码 `chi`、`zho`；不分大小写。至少一项
+        Languages {
+            /// 语言，如 `en`、`zh`
+            languages: Seq<String>,
+        },
+        /// 按次序取组里第一种有的语言，只要一条：同一语言里 DEFAULT=YES 的优先，再是靠前的；都没有时同 `Default`。语言的匹
+        /// 配同 `Languages`。至少一项
+        FirstLanguage {
+            /// 语言，最想要的在前
+            languages: Seq<String>,
+        },
         /// 逐个指定，按给出的顺序各成一条音轨；至少一项，两项选到同一条时抛 `SelectError`（`SelectFailure.Duplicate`）
         These {
             /// 各项
@@ -100,7 +132,7 @@ variants! {
 
 variants! {
     /// 取哪些字幕（WebVTT 分段字幕；fMP4 里的字幕与隐藏字幕不支持：自动选到的跳过并列在 `Selected.skipped_subtitles`，
-    /// 点名的报错）。变体没有引用字幕组时，`Default`、`All` 不选，`These` 抛 `SelectError`（按语言为
+    /// 点名的报错）。变体没有引用字幕组时，`Default`、`All`、`Languages`、`FirstLanguage` 不选，`These` 抛 `SelectError`（按语言为
     /// `SelectFailure.NoSubtitleGroup`，按下标为 `NotVariantSubtitle`，按身份为 `SubtitleNotFound`）。
     pub enum SubtitleChoice {
         /// 一个也不要
@@ -109,6 +141,18 @@ variants! {
         Default {},
         /// 组里全部，按出现顺序各成一条字幕轨
         All {},
+        /// 组里语言是其中任一种的都要，按出现顺序各成一条字幕轨；一条也没有时不选。语言的匹配同 `AudioChoice.Languages`。
+        /// 至少一项
+        Languages {
+            /// 语言，如 `en`、`zh`
+            languages: Seq<String>,
+        },
+        /// 按次序取组里第一种有的语言，只要一条：同一语言里不是强制字幕的优先，再是 DEFAULT=YES 的，再是靠前的；都没有时不
+        /// 选。语言的匹配同 `AudioChoice.Languages`。至少一项
+        FirstLanguage {
+            /// 语言，最想要的在前
+            languages: Seq<String>,
+        },
         /// 逐个指定，按给出的顺序各成一条字幕轨；至少一项，两项选到同一条时抛 `SelectError`（`SelectFailure.Duplicate`
         /// ）
         These {
@@ -215,7 +259,7 @@ record! {
 #[pymethods]
 impl Preference {
     /// `variant` 默认 `VariantChoice.Best()`，`audio` 默认 `AudioChoice.Default()`，`subtitles` 默认 `SubtitleChoice.Off()`
-    /// ；语言含换行、`These` 一项也没给时抛 `InvalidInputError`。
+    /// ；语言含换行，`These`、`Languages`、`FirstLanguage` 一项也没给时抛 `InvalidInputError`。
     #[new]
     #[pyo3(signature = (
         *,
@@ -280,6 +324,17 @@ impl Preference {
                 VariantChoice::Matching { key } => {
                     core::hls::VariantChoice::Matching(key.to_core())
                 }
+                VariantChoice::Preferred { max_height, order } => {
+                    core::hls::VariantChoice::Preferred(core::hls::VariantPreference {
+                        max_height: max_height.map(|height| height.0),
+                        order: match order {
+                            VariantOrder::Quality {} => core::hls::VariantOrder::Quality,
+                            VariantOrder::Compatibility {} => {
+                                core::hls::VariantOrder::Compatibility
+                            }
+                        },
+                    })
+                }
             },
             audio: match &self.audio {
                 AudioChoice::Default {} => core::hls::Renditions::Default,
@@ -298,6 +353,12 @@ impl Preference {
                 }
                 AudioChoice::Off {} => core::hls::Renditions::None,
                 AudioChoice::All {} => core::hls::Renditions::All,
+                AudioChoice::Languages { languages } => {
+                    core::hls::Renditions::Languages(languages.0.clone())
+                }
+                AudioChoice::FirstLanguage { languages } => {
+                    core::hls::Renditions::FirstLanguage(languages.0.clone())
+                }
                 AudioChoice::These { choices } => core::hls::Renditions::These(
                     choices.0.iter().map(RenditionChoice::to_core).collect(),
                 ),
@@ -306,6 +367,12 @@ impl Preference {
                 SubtitleChoice::Off {} => core::hls::Renditions::None,
                 SubtitleChoice::Default {} => core::hls::Renditions::Default,
                 SubtitleChoice::All {} => core::hls::Renditions::All,
+                SubtitleChoice::Languages { languages } => {
+                    core::hls::Renditions::Languages(languages.0.clone())
+                }
+                SubtitleChoice::FirstLanguage { languages } => {
+                    core::hls::Renditions::FirstLanguage(languages.0.clone())
+                }
                 SubtitleChoice::These { choices } => core::hls::Renditions::These(
                     choices.0.iter().map(RenditionChoice::to_core).collect(),
                 ),

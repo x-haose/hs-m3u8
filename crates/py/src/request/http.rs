@@ -19,9 +19,9 @@ record! {
     pub struct Timeouts {
         /// 连接超时，默认 15 秒
         pub connect: Duration,
-        /// 两次读到数据之间的最长间隔，默认 30 秒
+        /// 两次读到数据之间的最长间隔，等限速的时间不算，默认 30 秒
         pub read_idle: Duration,
-        /// 单次尝试从发出到读完的上限，默认 600 秒：几 MB 的分片在几十 KB/s 时仍能读完
+        /// 单次尝试从发出到读完的上限，等限速的时间不算（服务器没给响应体长度时算），默认 600 秒：几 MB 的分片在几十 KB/s 时仍能读完
         pub request: Duration,
     }
 }

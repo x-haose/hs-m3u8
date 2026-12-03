@@ -42,6 +42,10 @@ record! {
         pub key: VariantKey,
         /// 引用的字幕组（SUBTITLES 属性）；没有时为 None
         pub subtitle_group: Option<String> = None,
+        /// FRAME-RATE，千分之一帧每秒（如 29970）；来源没写或写得不是数时为 None
+        pub frame_rate: Option<u32> = None,
+        /// VIDEO-RANGE 原样，如 `SDR`、`HLG`、`PQ`；来源没写时为 None，即 SDR
+        pub video_range: Option<String> = None,
     }
 }
 
@@ -213,7 +217,8 @@ variants! {
 
 record! {
     @custom_new
-    /// 选中的轨，顺序即任务里的轨号：变体之后是各音频（`audios`）、各字幕（`subtitles`）。
+    /// 选中的轨，顺序即任务里的轨号：变体之后是各音频（`audios`）、各字幕（`subtitles`）。只要音频
+    /// （`JobRequest.audio_only`）而有独立音频时变体不下，不占轨号。
     pub struct Selected {
         /// 选中的变体
         pub variant: VariantInfo,
@@ -364,6 +369,8 @@ impl From<core::VariantInfo> for VariantInfo {
             audio_group: v.audio_group,
             key: v.key.into(),
             subtitle_group: v.subtitle_group,
+            frame_rate: v.frame_rate,
+            video_range: v.video_range,
         }
     }
 }

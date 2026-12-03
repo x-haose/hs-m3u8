@@ -10,7 +10,7 @@ use super::failure::{FetchErrorKind, Leftover, StallCause};
 use crate::convert::{PyPath, Seq};
 use crate::error::{StallReason, invalid_input};
 use crate::record::{record, variants};
-use crate::request::Container;
+use crate::request::{Clip, Container};
 
 variants! {
     /// 流的种类。
@@ -90,6 +90,8 @@ record! {
         /// 输入里没进输出的音视频流：一条轨里要取的那类流有几路时（如 TS 里带几种语言的音频），第一路之后的。同一条轨
         /// 各组里同一路只列第一次出现的；没要的那类流（如只要视频时变体里混着的音频）不列
         pub unused: Seq<UnusedStream>,
+        /// 只要一段时（`JobRequest.clip`）它实际的起止，`end` 有值；没要一段时为 None
+        pub clip: Option<Clip>,
     }
 }
 
@@ -98,11 +100,16 @@ record! {
 impl MediaReport {
     /// 各参数即同名属性；`unused` 为 None 时为空。
     #[new]
-    #[pyo3(signature = (*, streams, unused = None))]
-    fn new(streams: Seq<StreamReport>, unused: Option<Seq<UnusedStream>>) -> Self {
+    #[pyo3(signature = (*, streams, unused = None, clip = None))]
+    fn new(
+        streams: Seq<StreamReport>,
+        unused: Option<Seq<UnusedStream>>,
+        clip: Option<Clip>,
+    ) -> Self {
         MediaReport {
             streams,
             unused: unused.unwrap_or_default(),
+            clip,
         }
     }
 }
@@ -480,6 +487,7 @@ impl From<core::remux::MediaReport> for MediaReport {
     fn from(r: core::remux::MediaReport) -> Self {
         MediaReport {
             streams: r.streams.into_iter().map(StreamReport::from).collect(),
+            clip: r.clip.map(Clip::from),
             unused: r
                 .unused
                 .into_iter()

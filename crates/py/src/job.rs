@@ -1,6 +1,7 @@
 //! 运行中的任务：等结果、取消、停止、读进度。
 
 use std::any::Any;
+use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex, OnceLock, TryLockError};
 
 use hs_m3u8_core as core;
@@ -14,6 +15,7 @@ use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 
+use crate::convert::Positive;
 use crate::error::to_pyerr;
 use crate::hooks::Hooks;
 use crate::report::{Output, Progress};
@@ -203,6 +205,16 @@ impl Job {
     /// 写了一半的输出，已有的输出不受影响；换上输出的几步改名不中断，取消晚于它们时任务照常成功。
     fn cancel(&self) -> PyResult<()> {
         self.running.get("Job")?.control.cancel();
+        Ok(())
+    }
+
+    /// 改本任务的下载速度上限（见 `JobRequest.speed_limit`），字节每秒，至少 1；None 不限。对在途的请求立即生效；不联网的
+    /// 任务（`Engine.merge_recorded`）不受影响。
+    fn set_speed_limit(&self, limit: Option<Positive<NonZeroU64>>) -> PyResult<()> {
+        self.running
+            .get("Job")?
+            .control
+            .set_speed_limit(limit.map(|limit| limit.0));
         Ok(())
     }
 

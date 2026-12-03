@@ -1,7 +1,7 @@
-//! 任务：自定义 key、直播录制方式与一个下载任务的配置。
+//! 任务：自定义 key、直播录制方式、只要的一段与一个下载任务的配置。
 
 use std::hash::{Hash, Hasher};
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::time::Duration;
 
 use hs_m3u8_core as core;
@@ -84,7 +84,7 @@ record! {
     @custom_new
     /// 直播的录制方式。
     ///
-    /// 录制从当前播放列表里的全部分片开始，按 RFC 8216 6.3.4 的节奏刷新，直到所有轨出现 EXT-X-ENDLIST、调用
+    /// 录制从当前播放列表里的分片开始（从哪个起见 `from_end`），按 RFC 8216 6.3.4 的节奏刷新，直到所有轨出现 EXT-X-ENDLIST、调用
     /// `Job.stop`、各轨都录满 `max_duration`、任一轨停滞，或录的不止一条轨时某条轨的播放列表前后接不上（序号回退、
     /// 同一序号换了分片；只录一条轨时另起会话接着录，见 `NewSession`）。结束后把已拉到的播放列表处理完、已列出的分片
     /// 下完再合并，结束原因见 `LiveEnd`。
@@ -112,6 +112,10 @@ record! {
         pub max_duration: Option<Duration>,
         /// 停滞判定的时长，默认 60 秒，不能为 0；实际至少等三个目标时长
         pub stall_timeout: Duration,
+        /// 新开始的录制从当前播放列表的末尾往回这么久开始，取整到分片（往多了取）；至少录最新的一个分片，比播放列表长时从
+        /// 最早的录起。None 从最早的分片开始：服务器还保留着的都录。续录（任务目录里已有录到的分片）时不看：接着录，还没
+        /// 录到的轨从已录的轨当初的起点起
+        pub from_end: Option<Duration>,
     }
 }
 
@@ -128,8 +132,9 @@ pyo3_stub_gen::inventory::submit! {
                 *,
                 max_duration: typing.Optional[datetime.timedelta] = None,
                 stall_timeout: datetime.timedelta = ...,
+                from_end: typing.Optional[datetime.timedelta] = None,
             ) -> LiveOptions:
-                """各项的默认值见同名属性；为负或为 0 时抛 `InvalidInputError`。"""
+                """各项的默认值见同名属性；为负，或 `max_duration`、`stall_timeout` 为 0 时抛 `InvalidInputError`。"""
         "#
     }
 }
@@ -139,15 +144,73 @@ pyo3_stub_gen::inventory::submit! {
 impl LiveOptions {
     #[new]
     #[gen_stub(skip)]
-    #[pyo3(signature = (*, max_duration = None, stall_timeout = Span(core::LiveOptions::default().stall_timeout)))]
-    fn new(py: Python<'_>, max_duration: Option<Span>, stall_timeout: Span) -> PyResult<Self> {
-        let live = core::LiveOptions {
+    #[pyo3(signature = (
+        *,
+        max_duration = None,
+        stall_timeout = Span(core::LiveOptions::default().stall_timeout),
+        from_end = None,
+    ))]
+    fn new(
+        py: Python<'_>,
+        max_duration: Option<Span>,
+        stall_timeout: Span,
+        from_end: Option<Span>,
+    ) -> PyResult<Self> {
+        let live = LiveOptions {
             max_duration: max_duration.map(|span| span.0),
             stall_timeout: stall_timeout.0,
-            ..core::LiveOptions::default()
+            from_end: from_end.map(|span| span.0),
         };
-        live.validate().map_err(|error| to_pyerr(py, error))?;
-        Ok(live.into())
+        live.to_core()
+            .validate()
+            .map_err(|error| to_pyerr(py, error))?;
+        Ok(live)
+    }
+}
+
+impl LiveOptions {
+    fn to_core(&self) -> core::LiveOptions {
+        core::LiveOptions {
+            max_duration: self.max_duration,
+            stall_timeout: self.stall_timeout,
+            start: self
+                .from_end
+                .map_or(core::LiveStart::WindowStart, core::LiveStart::FromEnd),
+        }
+    }
+}
+
+record! {
+    @custom_new
+    /// 内容里的一段。时刻从内容开头算起。
+    pub struct Clip {
+        /// 起点
+        pub start: Duration,
+        /// 终点；None 为到结尾
+        pub end: Option<Duration>,
+    }
+}
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl Clip {
+    /// 各参数即同名属性；为负时抛 `InvalidInputError`。
+    #[new]
+    #[pyo3(signature = (*, start, end = None))]
+    fn new(start: Span, end: Option<Span>) -> Self {
+        Clip {
+            start: start.0,
+            end: end.map(|span| span.0),
+        }
+    }
+}
+
+impl From<core::Clip> for Clip {
+    fn from(clip: core::Clip) -> Self {
+        Clip {
+            start: clip.start,
+            end: clip.end,
+        }
     }
 }
 
@@ -165,6 +228,19 @@ pub struct JobRequest {
     pub concurrency: Positive<NonZeroUsize>,
     /// 直播的录制方式；None 时遇到直播抛 `LiveNotEnabledError`
     pub live: Option<LiveOptions>,
+    /// 本任务的下载速度上限，字节每秒，至少 1；None 不限。限的是分片，直播的也限：低于码率时分片会滑出窗口、永久缺失。运
+    /// 行中用 `Job.set_speed_limit` 改；引擎另有总上限，见 `Engine.set_speed_limit`
+    pub speed_limit: Option<Positive<NonZeroU64>>,
+    /// 点播只要这一段，时刻按播放列表声明的时长累计；None 要全部。只下与它重叠的分片，进度的总数与时长也只算它们；要合并
+    /// 文件、而开头没有够早的关键帧时往前多取几个。合并文件再裁到不晚于起点的最近一个关键帧，末尾可能多出几帧，实际的起止见
+    /// `MediaReport.clip`。本地 HLS 按整个分片，不裁；只输出本地 HLS 时不往前多取，分片不以关键帧开头的来源开头几秒可能没
+    /// 有画面。终点不晚于起点、起点在内容结束之后、来源是直播时抛 `InvalidInputError`，后两种要拉了播放列表才知道，经
+    /// `Job.wait` 抛出。续传要给同一段，任务目录里有另一段已完成的分片时抛 `WorkDirError`（`WorkDirProblem.PlanChanged`）
+    pub clip: Option<Clip>,
+    /// 只要音频：有独立音频时只下它，不下视频分片；音频混在视频里时照样下那些分片，合并文件只写音频（不改选纯音频的变体，
+    /// 它的音质通常更低，要它时点名选）。只能输出合并文件，有本地 HLS 输出或选轨偏好不要音频时抛 `InvalidInputError`。与任
+    /// 务目录记录的不同时抛 `WorkDirError`（`WorkDirProblem.TracksMismatch`）
+    pub audio_only: bool,
     /// 任务目录里有已完成的分片时按这次的选轨偏好重新选轨，不按记录找回，选轨偏好与记录的不同也不报错。用于选的仍是同一
     /// 内容而记录找不回、或偏好的写法变了（如重新探测后再选）；换清晰度另开任务目录。选出的轨与记录的身份不同时（含来源
     /// 从主播放列表换成某一档的媒体播放列表，或反过来），与地址变了一样先核对已下载的是同一份内容（见 `Source.url`、
@@ -181,6 +257,9 @@ impl PartialEq for JobRequest {
             && self.key == other.key
             && self.concurrency == other.concurrency
             && self.live == other.live
+            && self.speed_limit == other.speed_limit
+            && self.clip == other.clip
+            && self.audio_only == other.audio_only
             && self.reselect == other.reselect
     }
 }
@@ -194,6 +273,9 @@ impl Hash for JobRequest {
         self.key.hash(state);
         self.concurrency.hash(state);
         self.live.hash(state);
+        self.speed_limit.hash(state);
+        self.clip.hash(state);
+        self.audio_only.hash(state);
         self.reselect.hash(state);
     }
 }
@@ -215,8 +297,11 @@ pyo3_stub_gen::inventory::submit! {
                 concurrency: builtins.int = ...,
                 live: typing.Optional[LiveOptions] = ...,
                 reselect: builtins.bool = False,
+                speed_limit: typing.Optional[builtins.int] = None,
+                clip: typing.Optional[Clip] = None,
+                audio_only: builtins.bool = False,
             ) -> JobRequest:
-                """`concurrency` 默认 16，小于 1 时抛 `InvalidInputError`；`live` 默认 `LiveOptions()`。"""
+                """`concurrency` 默认 16，它与 `speed_limit` 小于 1 时抛 `InvalidInputError`；`live` 默认 `LiveOptions()`。"""
         "#
     }
 }
@@ -234,6 +319,9 @@ impl JobRequest {
         concurrency = Positive(core::JobRequest::DEFAULT_CONCURRENCY),
         live = Some(LiveOptions::from(core::LiveOptions::default())),
         reselect = false,
+        speed_limit = None,
+        clip = None,
+        audio_only = false,
     ))]
     fn new(
         source: Py<Source>,
@@ -242,6 +330,9 @@ impl JobRequest {
         concurrency: Positive<NonZeroUsize>,
         live: Option<LiveOptions>,
         reselect: bool,
+        speed_limit: Option<Positive<NonZeroU64>>,
+        clip: Option<Clip>,
+        audio_only: bool,
     ) -> Self {
         JobRequest {
             source,
@@ -249,6 +340,9 @@ impl JobRequest {
             key,
             concurrency,
             live,
+            speed_limit,
+            clip,
+            audio_only,
             reselect,
         }
     }
@@ -258,11 +352,15 @@ impl JobRequest {
         let output = Bound::new(py, self.output.clone())?.repr()?;
         let key = self.key.clone().into_pyobject(py)?.repr()?;
         let live = self.live.clone().into_pyobject(py)?.repr()?;
+        let speed_limit = self.speed_limit.into_pyobject(py)?.repr()?;
+        let clip = self.clip.clone().into_pyobject(py)?.repr()?;
+        let flag = |value| if value { "True" } else { "False" };
         Ok(format!(
             "JobRequest(source={source}, output={output}, key={key}, concurrency={}, live={live}, \
-             reselect={})",
+             speed_limit={speed_limit}, clip={clip}, audio_only={}, reselect={})",
             self.concurrency.0,
-            if self.reselect { "True" } else { "False" },
+            flag(self.audio_only),
+            flag(self.reselect),
         ))
     }
 
@@ -278,6 +376,9 @@ impl JobRequest {
                 key,
                 concurrency,
                 live,
+                speed_limit,
+                clip,
+                audio_only,
                 reselect,
             }),
         )
@@ -300,11 +401,13 @@ impl JobRequest {
             iv: key.iv,
         });
         request.concurrency = self.concurrency.0;
-        request.live = self.live.as_ref().map(|live| core::LiveOptions {
-            max_duration: live.max_duration,
-            stall_timeout: live.stall_timeout,
-            ..core::LiveOptions::default()
+        request.live = self.live.as_ref().map(LiveOptions::to_core);
+        request.speed_limit = self.speed_limit.map(|limit| limit.0);
+        request.clip = self.clip.as_ref().map(|clip| core::Clip {
+            start: clip.start,
+            end: clip.end,
         });
+        request.audio_only = self.audio_only;
         request.reselect = self.reselect;
         Ok(request)
     }
@@ -315,6 +418,10 @@ impl From<core::LiveOptions> for LiveOptions {
         LiveOptions {
             max_duration: live.max_duration,
             stall_timeout: live.stall_timeout,
+            from_end: match live.start {
+                core::LiveStart::WindowStart => None,
+                core::LiveStart::FromEnd(back) => Some(back),
+            },
         }
     }
 }
