@@ -1,9 +1,10 @@
 //! 字幕轨：WebVTT 分片按 X-TIMESTAMP-MAP 对齐到画面，封进 Matroska（SubRip）或 MP4（mov_text），轨道写上标注。
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use hs_m3u8_remux::{
-    Container, Control, DiscontinuityGroup, Label, Segment, Shape, StreamKind, Streams,
+    Clip, Container, Control, DiscontinuityGroup, Label, Segment, Shape, StreamKind, Streams,
     SubtitleMode, Track, TrackSegments,
 };
 
@@ -464,4 +465,40 @@ fn labels_in_mp4_and_forced_subtitles_in_matroska() {
     .unwrap();
     let file = MediaFile::open(&mkv).unwrap();
     assert!(file.first(StreamKind::Subtitle).unwrap().forced);
+}
+
+/// 只要的一段里没有台词，或连字幕分片也没有：照常合并，字幕轨是空的。
+#[test]
+fn clips_without_cues_are_merged() {
+    let control = Control {
+        clip: Some(Clip {
+            start: Duration::ZERO,
+            end: Some(Duration::from_millis(400)),
+        }),
+        ..Control::default()
+    };
+    for (container, name) in [
+        (Container::Mp4, "clip_no_cues.mp4"),
+        (Container::Matroska, "clip_no_cues.mkv"),
+    ] {
+        let dir = work_dir(name);
+        let silent = vtt_track(&dir);
+        let missing = TrackSegments {
+            segments: Vec::new(),
+            ..silent.clone()
+        };
+        for subtitles in [silent, missing] {
+            let merged = hs_m3u8_remux::remux(
+                &tracks(),
+                &[group([track("ts_a"), subtitles])],
+                &dir.join(name),
+                container,
+                SubtitleMode::Embed,
+                &control,
+            )
+            .unwrap();
+            assert!(merged.subtitles[0].cues.is_empty(), "{name}");
+            assert!(merged.report.streams[0].packets > 0, "{name}");
+        }
+    }
 }
