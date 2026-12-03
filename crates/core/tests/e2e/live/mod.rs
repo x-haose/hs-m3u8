@@ -26,7 +26,7 @@ use crate::server::Server;
 use crate::{engine, expected, fixture, request, run, track};
 
 /// 序号即 ts_long 分片编号的直播播放列表；`indices` 须连续。
-fn playlist(indices: &[u64], end: bool) -> String {
+pub(crate) fn playlist(indices: &[u64], end: bool) -> String {
     media_playlist("0.1", "", indices, end)
 }
 
@@ -64,7 +64,7 @@ fn media_playlist(target: &str, dir: &str, indices: &[u64], end: bool) -> String
 }
 
 /// 在 `dir` 下放 ts_long 的分片 `indices`（路径 `<dir>seg<i>.ts`）。
-fn put_long(server: &Server, dir: &str, indices: &[u64]) {
+pub(crate) fn put_long(server: &Server, dir: &str, indices: &[u64]) {
     for i in indices {
         server.put(
             &format!("{dir}seg{i}.ts"),
@@ -78,6 +78,7 @@ pub(crate) fn live_request(url: Url, dir: &Path, stall_timeout: Duration) -> Job
     req.live = Some(LiveOptions {
         max_duration: None,
         stall_timeout,
+        ..LiveOptions::default()
     });
     req
 }

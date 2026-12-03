@@ -5,7 +5,7 @@
 use hs_m3u8_hls::MediaPlaylist;
 use tokio::time::Instant;
 
-use super::session::{Decision, Undecided, Verdict, Verdicts};
+use super::session::{Decision, Undecided, Verdict, Verdicts, session_start};
 use super::track::Fetched;
 use super::window::overlaps;
 use super::{Phase, Recorder};
@@ -18,11 +18,15 @@ impl Recorder<'_> {
     /// 已录满的轨这次不录，拿它核对作证据，其余以 `first` 作为判定期间拉到的第一份。
     pub(super) async fn start(&mut self, first: Vec<Fetched>) -> Result<(), Error> {
         if matches!(self.phase, Phase::Decided { .. }) {
-            let tracks = first.len();
+            let start = self.options.start;
+            let starts = first
+                .iter()
+                .map(|fetched| session_start(start, &fetched.playlist.segments))
+                .collect();
             for (track, fetched) in first.into_iter().enumerate() {
                 self.tracks[track].hold(fetched);
             }
-            return self.enter_session(Decision::first(tracks)).await;
+            return self.enter_session(Decision::first(starts)).await;
         }
         let max_us = self.max_us();
         for (track, fetched) in first.into_iter().enumerate() {

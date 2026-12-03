@@ -6,14 +6,14 @@ use std::time::Duration;
 use axum::http::StatusCode;
 use hs_m3u8_core::hls::SyntaxError;
 use hs_m3u8_core::{
-    Engine, Error, FetchErrorKind, HttpErrorKind, HttpFailure, LiveEnd, LiveOptions,
+    Engine, Error, FetchErrorKind, HttpErrorKind, HttpFailure, LiveEnd, LiveOptions, LiveStart,
     MergeUnsupported, MissReason, Missed, RefreshReason, Stage, Unsupported,
 };
 use hs_m3u8_remux::DiscontinuityGroup;
 
 use super::{
-    STALL, expected_split, live_request, missed, outcome, playlist, playlist_in, put_long, report,
-    signed_fmp4_playlist, split_source,
+    STALL, expected_split, interrupt, live_request, missed, outcome, playlist, playlist_in,
+    put_long, report, signed_fmp4_playlist, split_source,
 };
 use crate::server::Server;
 use crate::{
@@ -369,6 +369,7 @@ async fn max_duration_limits_recording() {
     req.live = Some(LiveOptions {
         max_duration: Some(Duration::from_secs(2)),
         stall_timeout: STALL,
+        ..LiveOptions::default()
     });
 
     let output = run(req).await.unwrap();
@@ -414,6 +415,7 @@ async fn max_duration_applies_to_every_track() {
     req.live = Some(LiveOptions {
         max_duration: Some(Duration::from_secs(1)),
         stall_timeout: STALL,
+        ..LiveOptions::default()
     });
 
     let output = run(req).await.unwrap();
@@ -676,4 +678,47 @@ async fn live_segments_do_not_wait_for_permits_held_by_vod_downloads() {
 
     server.ungate("vod/seg0.ts");
     vod.wait().await.unwrap();
+}
+
+/// 从末尾往回录：取整到分片，至少录最新的一个，比播放列表长时从最早的录起；更早的分片不取、也不算缺失。
+#[tokio::test(flavor = "multi_thread")]
+async fn recording_can_start_near_the_end() {
+    let server = Server::start().await;
+    put_long(&server, "", &[0, 1, 2, 3]);
+    server.put("live.m3u8", playlist(&[0, 1, 2, 3], false));
+    for (millis, recorded) in [
+        (0, &[3][..]),
+        (1000, &[3]),
+        (1500, &[2, 3]),
+        (60_000, &[0, 1, 2, 3]),
+    ] {
+        let dir = test_dir(&format!("live_start_{millis}"));
+        let mut req = live_request(server.url("live.m3u8"), &dir, STALL);
+        req.live.as_mut().unwrap().start = LiveStart::FromEnd(Duration::from_millis(millis));
+        let job = engine().start(req).unwrap();
+        job.control().stop();
+        let output = job.wait().await.unwrap();
+        assert_output(&output, &expected_long(&dir, recorded, &[recorded.len()]));
+        assert_eq!(outcome(&output), report(LiveEnd::Stopped, 1, vec![]));
+    }
+    assert_eq!(server.hits("seg0.ts"), 1);
+}
+
+/// 从末尾录起的中断后续录：接着录，不回头补起点之前的。
+#[tokio::test(flavor = "multi_thread")]
+async fn resuming_does_not_go_back_before_the_start() {
+    let dir = test_dir("live_start_resume");
+    let server = Server::start().await;
+    put_long(&server, "", &[0, 1, 2, 3]);
+    server.put("live.m3u8", playlist(&[0, 1, 2], false));
+    let mut req = live_request(server.url("live.m3u8"), &dir, STALL);
+    req.live.as_mut().unwrap().start = LiveStart::FromEnd(Duration::from_secs(1));
+    interrupt(&req, |p| p.segments.done == 1).await;
+
+    server.put("live.m3u8", playlist(&[0, 1, 2, 3], true));
+    let output = run(req).await.unwrap();
+
+    assert_output(&output, &expected_long(&dir, &[2, 3], &[2]));
+    assert_eq!(outcome(&output), report(LiveEnd::EndList, 1, vec![]));
+    assert_eq!(server.hits("seg1.ts"), 0);
 }

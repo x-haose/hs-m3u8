@@ -3,6 +3,7 @@
 mod browser;
 mod classify;
 mod client;
+mod speed;
 
 use std::hash::BuildHasher;
 use std::sync::Arc;
@@ -15,19 +16,24 @@ use reqwest::header::{
     ACCEPT_ENCODING, CONTENT_RANGE, CONTENT_TYPE, HeaderMap, IF_RANGE, RANGE, RETRY_AFTER,
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use self::classify::classify;
 use self::client::{Clients, Cookies};
+use self::speed::{Pace, Transfer};
+pub(crate) use self::speed::{SpeedLimit, Throttle};
 use crate::cookies::Provider;
 use crate::hooks::{HookKind, Hooks, Purpose, RequestParts, run_hook};
 use crate::request::{
-    Body, Method, RetryPolicy, Source, check_header, check_scheme, cookie_pairs, is_content_type,
+    Body, Method, RetryPolicy, Source, Timeouts, check_header, check_scheme, cookie_pairs,
+    is_content_type,
 };
 use crate::{Error, FetchFailure, HttpErrorKind, IntegrityFailure};
 
-/// 一次尝试的时限，见 [`crate::Timeouts`]：都有连接超时与读空闲超时，`Request` 另限整次尝试的时长。
+/// 一次尝试的时限，见 [`crate::Timeouts`]：都有连接超时与读空闲超时，`Request` 另限整次尝试的时长。等限速（见
+/// [`Throttle`]）的时间都不算。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Deadline {
     /// 从发出到读完不超过 [`crate::Timeouts::request`]：播放列表、key、init 段、分片、认出地址与取回小资源的请求
@@ -85,6 +91,9 @@ pub(crate) struct Http {
     hooks: Arc<dyn Hooks>,
     /// 引擎内所有任务共享；占名额的每次尝试从调用 `on_request` 回调到读完响应体占用一个
     requests: Arc<Permits>,
+    throttle: Throttle,
+    timeouts: Timeouts,
+    deadline: Deadline,
     /// 请求的进展报给它（任务的进度）；探测、认出地址、取回小资源与调用接口时为 None
     observer: Option<Arc<dyn Observer>>,
     /// 文件用途（[`Purpose::File`]）的请求按在地址栏打开发（见 [`browser`]）
@@ -150,6 +159,7 @@ impl Http {
     pub(crate) fn new(
         source: &Source,
         requests: Arc<Permits>,
+        throttle: Throttle,
         observer: Option<Arc<dyn Observer>>,
         deadline: Deadline,
         redirects: Redirects,
@@ -173,7 +183,7 @@ impl Http {
                 Box::new(jar)
             }
         };
-        let clients = Clients::new(options, Cookies(cookies), deadline, redirects)?;
+        let clients = Clients::new(options, Cookies(cookies), redirects)?;
         let (credentials, headers) = options
             .headers
             .iter()
@@ -188,6 +198,9 @@ impl Http {
             retry: options.retry,
             hooks: source.hooks.clone(),
             requests,
+            throttle,
+            timeouts: options.timeouts,
+            deadline,
             observer,
             navigate: false,
             next_wait: AtomicU64::new(0),
@@ -293,7 +306,7 @@ impl Http {
         permit: Permit,
         cancel: &CancellationToken,
     ) -> Result<Response, Error> {
-        let held = self.acquire(permit, cancel).await?;
+        let held = self.acquire(purpose, permit, cancel).await?;
         let parts = self.prepare(purpose, url).await?;
         let request = RangeRequest {
             // hls 保证 offset + length 不溢出且 length ≥ 1
@@ -303,9 +316,9 @@ impl Http {
             }),
             if_range: None,
         };
-        let response = self.send(purpose, &parts, &request, cancel).await?;
+        let (response, clock) = self.send(purpose, &parts, &request, cancel).await?;
         check_status(&response, &parts.url, range)?;
-        self.streaming(parts.url, response, held)
+        self.streaming(parts.url, response, clock, held)
             .read_to_end(Vec::new(), body_limit(purpose), purpose, range, cancel)
             .await
     }
@@ -322,11 +335,11 @@ impl Http {
         permit: Permit,
         cancel: &CancellationToken,
     ) -> Result<Streaming, Error> {
-        let held = self.acquire(permit, cancel).await?;
+        let held = self.acquire(purpose, permit, cancel).await?;
         let parts = self.prepare(purpose, url).await?;
-        let response = self.send(purpose, &parts, request, cancel).await?;
+        let (response, clock) = self.send(purpose, &parts, request, cancel).await?;
         check_status(&response, &parts.url, None)?;
-        Ok(self.streaming(parts.url, response, held))
+        Ok(self.streaming(parts.url, response, clock, held))
     }
 
     /// 发出 `method` 的 `url`、带上请求体 `body`，收到响应头即返回，响应体由调用方读（见 [`Streaming`]）；用于调用接
@@ -363,38 +376,62 @@ impl Http {
                 .header(CONTENT_TYPE, &body.content_type)
                 .body(body.data.clone());
         }
-        let response = dispatch(builder, &parts.url, cancel).await?;
-        Ok(self.streaming(parts.url, response, None))
+        let (response, clock) = self.dispatch(builder, &parts.url, cancel).await?;
+        let held = Held {
+            transfer: self.throttle.admit(Pace::Free).await,
+            _permit: None,
+        };
+        Ok(self.streaming(parts.url, response, clock, held))
     }
 
     fn streaming(
         &self,
         url: Url,
         response: reqwest::Response,
-        held: Option<OwnedSemaphorePermit>,
+        clock: Clock,
+        held: Held,
     ) -> Streaming {
         Streaming {
             url,
             response,
+            clock,
             observer: self.observer.clone(),
-            _held: held,
+            held,
         }
     }
 
-    /// 等到 `permit` 那一份引擎名额；不占名额时为 None。
+    /// 等到限速容许多传一个，再等到 `permit` 那一份引擎名额：等限速时不占着名额。
     async fn acquire(
         &self,
+        purpose: Purpose,
         permit: Permit,
         cancel: &CancellationToken,
-    ) -> Result<Option<OwnedSemaphorePermit>, Error> {
-        let semaphore = match permit {
-            Permit::Exempt => return Ok(None),
-            Permit::Vod => &self.requests.vod,
-            Permit::Live => &self.requests.live,
+    ) -> Result<Held, Error> {
+        let data = matches!(purpose, Purpose::Segment | Purpose::File);
+        let (semaphore, pace) = match permit {
+            Permit::Exempt => (None, Pace::Free),
+            Permit::Vod if data => (Some(&self.requests.vod), Pace::Both),
+            Permit::Live if data => (Some(&self.requests.live), Pace::Job),
+            Permit::Vod => (Some(&self.requests.vod), Pace::Free),
+            Permit::Live => (Some(&self.requests.live), Pace::Free),
+        };
+        let held = async {
+            let transfer = self.throttle.admit(pace).await;
+            let permit = match semaphore {
+                Some(semaphore) => {
+                    let permit = semaphore.clone().acquire_owned().await;
+                    Some(permit.expect("引擎的信号量从不关闭"))
+                }
+                None => None,
+            };
+            Held {
+                transfer,
+                _permit: permit,
+            }
         };
         tokio::select! {
             _ = cancel.cancelled() => Err(Error::Cancelled),
-            held = semaphore.clone().acquire_owned() => Ok(Some(held.expect("引擎的信号量从不关闭"))),
+            held = held => Ok(held),
         }
     }
 
@@ -431,7 +468,7 @@ impl Http {
         parts: &RequestParts,
         request: &RangeRequest,
         cancel: &CancellationToken,
-    ) -> Result<reqwest::Response, Error> {
+    ) -> Result<(reqwest::Response, Clock), Error> {
         let mut builder = self.request(reqwest::Method::GET, purpose, parts)?;
         if let Some(Span { start, end }) = request.span {
             let range = match end {
@@ -443,9 +480,46 @@ impl Http {
         if let Some(validator) = &request.if_range {
             builder = builder.header(IF_RANGE, validator);
         }
-        dispatch(builder, &parts.url, cancel)
+        self.dispatch(builder, &parts.url, cancel)
             .await
             .map_err(|failure| failure.error)
+    }
+
+    /// 发出请求 `builder`（发往 `url`，用于错误信息），收到响应头即返回；读空闲超时从发出时算起。
+    async fn dispatch(
+        &self,
+        builder: reqwest::RequestBuilder,
+        url: &Url,
+        cancel: &CancellationToken,
+    ) -> Result<(reqwest::Response, Clock), SendFailure> {
+        let clock = Clock {
+            idle: self.timeouts.read_idle,
+            total: match self.deadline {
+                Deadline::Request => Some(self.timeouts.request),
+                Deadline::Idle => None,
+            },
+            started: Instant::now(),
+            paused: Duration::ZERO,
+        };
+        let sent = tokio::select! {
+            _ = cancel.cancelled() => return Err(SendFailure {
+                error: Error::Cancelled,
+                unsent: false,
+            }),
+            sent = tokio::time::timeout(clock.remaining(), builder.send()) => sent,
+        };
+        match sent {
+            Ok(Ok(response)) => Ok((response, clock)),
+            Ok(Err(e)) => Err(SendFailure {
+                // 连接（含 TLS 握手、经代理的隧道）没建成：请求还没写出
+                unsent: e.is_connect(),
+                error: http_error(url, classify(e)),
+            }),
+            Err(_) => Err(SendFailure {
+                unsent: false,
+                error: http_error(url, HttpErrorKind::Timeout),
+            }),
+        }
     }
 
     /// 用途为 `purpose`、`method` 的 `parts` 请求，带上它的请求头、按浏览器补的请求头（见 [`browser`]）与
@@ -474,23 +548,29 @@ impl Http {
     }
 }
 
-/// 发出请求 `builder`（发往 `url`，用于错误信息），收到响应头即返回。
-async fn dispatch(
-    builder: reqwest::RequestBuilder,
-    url: &Url,
-    cancel: &CancellationToken,
-) -> Result<reqwest::Response, SendFailure> {
-    tokio::select! {
-        _ = cancel.cancelled() => Err(SendFailure {
-            error: Error::Cancelled,
-            unsent: false,
-        }),
-        sent = builder.send() => sent.map_err(|e| SendFailure {
-            // 连接（含 TLS 握手、经代理的隧道）没建成：请求还没写出
-            unsent: e.is_connect(),
-            error: http_error(url, classify(e)),
-        }),
+/// 一次尝试的计时，见 [`Deadline`]。不用 HTTP 库的读超时与总时限：它们在等限速时照走。
+struct Clock {
+    idle: Duration,
+    total: Option<Duration>,
+    started: Instant,
+    /// 等限速的时间，不算进 `total`
+    paused: Duration,
+}
+
+impl Clock {
+    /// 等下一块数据（或响应头）最多等多久。
+    fn remaining(&self) -> Duration {
+        let spent = self.started.elapsed().saturating_sub(self.paused);
+        self.total.map_or(self.idle, |total| {
+            self.idle.min(total.saturating_sub(spent))
+        })
     }
+}
+
+/// 一个请求占着的：限速里的位置与引擎名额。
+struct Held {
+    transfer: Transfer,
+    _permit: Option<OwnedSemaphorePermit>,
 }
 
 /// 没收到响应的一次请求。
@@ -540,8 +620,9 @@ pub(crate) struct Streaming {
     /// 发出请求的地址（`on_request` 改写之后），用于错误信息
     url: Url,
     response: reqwest::Response,
+    clock: Clock,
     observer: Option<Arc<dyn Observer>>,
-    _held: Option<OwnedSemaphorePermit>,
+    held: Held,
 }
 
 impl Streaming {
@@ -615,17 +696,27 @@ impl Streaming {
         })
     }
 
-    /// 读下一块响应体追加到 `buf`，返回读到的字节数，读完时为 0；读到的计入进度（见 [`Observer::received`]）。
+    /// 读下一块响应体追加到 `buf`，返回读到的字节数，读完时为 0；先按限速等，读到的计入限速与进度（见
+    /// [`Observer::received`]）。
     pub(crate) async fn read_into(
         &mut self,
         buf: &mut Vec<u8>,
         cancel: &CancellationToken,
     ) -> Result<usize, Error> {
+        let asked = Instant::now();
+        tokio::select! {
+            _ = cancel.cancelled() => return Err(Error::Cancelled),
+            _ = self.held.transfer.ready() => {}
+        }
+        self.clock.paused += asked.elapsed();
         let chunk = tokio::select! {
             _ = cancel.cancelled() => return Err(Error::Cancelled),
-            chunk = self.response.chunk() => chunk.map_err(|e| http_error(&self.url, classify(e)))?,
+            chunk = tokio::time::timeout(self.clock.remaining(), self.response.chunk()) => chunk
+                .map_err(|_| http_error(&self.url, HttpErrorKind::Timeout))?
+                .map_err(|e| http_error(&self.url, classify(e)))?,
         };
         let Some(chunk) = chunk else { return Ok(0) };
+        self.held.transfer.charge(chunk.len());
         if let Some(observer) = &self.observer {
             observer.received(chunk.len() as u64);
         }

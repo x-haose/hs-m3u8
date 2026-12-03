@@ -59,7 +59,7 @@ mod vod;
 mod volume;
 mod workdir;
 
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -95,8 +95,8 @@ pub use report::{
     Throttled, TrackKind, TrackProgress, TrackSaved, UnrecordedTail, Writing,
 };
 pub use request::{
-    Body, Call, HttpOptions, JobRequest, KeyOverride, LiveOptions, Method, Proxy, RetryPolicy,
-    Source, Timeouts, check_option_header,
+    Body, Call, HttpOptions, JobRequest, KeyOverride, LiveOptions, LiveStart, Method, Proxy,
+    RetryPolicy, Source, Timeouts, check_option_header,
 };
 pub use tokio_util::sync::CancellationToken;
 pub use url::Url;
@@ -144,12 +144,15 @@ pub mod hls {
 
 pub(crate) use blocking::blocking;
 
-use crate::http::{Deadline, Http, Observer, Permits, Redirects, RetryWaiting};
+use crate::http::{
+    Deadline, Http, Observer, Permits, Redirects, RetryWaiting, SpeedLimit, Throttle,
+};
 
-/// 下载引擎；持有跨任务共享的在途请求上限。
+/// 下载引擎；持有跨任务共享的在途请求上限与总限速。
 #[derive(Clone)]
 pub struct Engine {
     requests: Arc<Permits>,
+    speed: Arc<SpeedLimit>,
 }
 
 impl Engine {
@@ -166,20 +169,40 @@ impl Engine {
     pub fn new(max_requests: NonZeroUsize) -> Self {
         Engine {
             requests: Permits::new(max_requests.get()),
+            speed: SpeedLimit::new(None),
         }
+    }
+
+    /// 所有任务合计的下载速度上限，字节每秒；None（默认）不限。随时可改，对在途的请求立即生效，已欠的额度照旧：每秒改
+    /// 一次也不会多下。克隆的引擎共用同一个上限；任务另有自己的上限时（[`JobRequest::speed_limit`]、
+    /// [`FileRequest::speed_limit`]）两个都满足。
+    ///
+    /// 限的是点播的分片与文件内容。播放列表、key 与 init 段，以及不属于下载的请求（[`Engine::probe`]、
+    /// [`Engine::identify`]、[`Engine::fetch`]、[`Engine::call`]）计入速度但不等。直播的分片也不等，由其他任务让出速度：
+    /// 等久了会滑出窗口、永久缺失。直播的码率超过上限时其他任务几乎停下。
+    ///
+    /// 限得低时同时传的连接会少于任务的并发数，让每个连接的速度不低到被服务器断开；每个任务至少有一个。
+    pub fn set_speed_limit(&self, limit: Option<NonZeroU64>) {
+        self.speed.set(limit);
+    }
+
+    /// 不属于下载任务的请求用的客户端。
+    fn http(&self, source: &Source, redirects: Redirects) -> Result<Http, Error> {
+        Http::new(
+            source,
+            self.requests.clone(),
+            Throttle::new(self.speed.clone(), SpeedLimit::new(None)),
+            None,
+            Deadline::Request,
+            redirects,
+        )
     }
 
     /// 拉取来源并按偏好选轨，不下载分片、不碰任务目录；请求与回调同下载。用于开始下载前列出可选的清晰度与
     /// 音轨、查看时长与是否直播。参数错误时立即返回错误；不在 tokio 运行时内调用会 panic。
     pub async fn probe(&self, source: &Source) -> Result<Probe, Error> {
         source.validate()?;
-        let http = Http::new(
-            source,
-            self.requests.clone(),
-            None,
-            Deadline::Request,
-            Redirects::Follow,
-        )?;
+        let http = self.http(source, Redirects::Follow)?;
         probe::probe(&http, source).await
     }
 
@@ -191,15 +214,7 @@ impl Engine {
     /// 从头再认一次，结果以这一次为准。参数错误时立即返回错误；不在 tokio 运行时内调用会 panic。
     pub async fn identify(&self, source: &Source) -> Result<Resource, Error> {
         source.validate()?;
-        let http = || {
-            Http::new(
-                source,
-                self.requests.clone(),
-                None,
-                Deadline::Request,
-                Redirects::Follow,
-            )
-        };
+        let http = || self.http(source, Redirects::Follow);
         match file::identify(&http()?, source).await {
             Err(Error::Http {
                 kind: HttpErrorKind::Status(406),
@@ -218,13 +233,7 @@ impl Engine {
     pub async fn fetch(&self, source: &Source, limit: u64) -> Result<Fetched, Error> {
         Source::check_url(&source.url)?;
         source.http.validate()?;
-        let http = Http::new(
-            source,
-            self.requests.clone(),
-            None,
-            Deadline::Request,
-            Redirects::Follow,
-        )?;
+        let http = self.http(source, Redirects::Follow)?;
         fetched::fetch(&http, source, limit).await
     }
 
@@ -253,13 +262,7 @@ impl Engine {
             Redirects::Return
         };
         // 简化：每次调用新建客户端，不复用连接；调用频繁到握手成为瓶颈时改为按来源建一次、可反复调用的对象
-        let http = Http::new(
-            source,
-            self.requests.clone(),
-            None,
-            Deadline::Request,
-            redirects,
-        )?;
+        let http = self.http(source, redirects)?;
         call::call(&http, source, request).await
     }
 
@@ -268,9 +271,11 @@ impl Engine {
     pub fn start_file(&self, request: FileRequest) -> Result<Job<FileOutput, FileProgress>, Error> {
         let output = request.validate()?;
         let (progress_tx, progress) = watch::channel(FileProgress::default());
+        let speed = SpeedLimit::new(request.speed_limit);
         let http = Http::new(
             &request.source,
             self.requests.clone(),
+            Throttle::new(self.speed.clone(), speed.clone()),
             Some(Arc::new(ProgressObserver::new(progress_tx.clone()))),
             Deadline::Idle,
             Redirects::Follow,
@@ -283,7 +288,7 @@ impl Engine {
             cancel.clone(),
             progress_tx,
         ));
-        Ok(Job::new(task, cancel, None, progress))
+        Ok(Job::new(task, cancel, None, speed, progress))
     }
 
     /// 校验请求并在当前 tokio 运行时上启动任务；不在 tokio 运行时内调用会 panic。参数错误时立即返回错误，
@@ -292,9 +297,11 @@ impl Engine {
     pub fn start(&self, request: JobRequest) -> Result<Job, Error> {
         let output = request.validate()?;
         let (progress_tx, progress) = watch::channel(Progress::default());
+        let speed = SpeedLimit::new(request.speed_limit);
         let http = Http::new(
             &request.source,
             self.requests.clone(),
+            Throttle::new(self.speed.clone(), speed.clone()),
             Some(Arc::new(ProgressObserver::new(progress_tx.clone()))),
             Deadline::Request,
             Redirects::Follow,
@@ -309,7 +316,7 @@ impl Engine {
             stop.clone(),
             progress_tx,
         ));
-        Ok(Job::new(task, cancel, Some(stop), progress))
+        Ok(Job::new(task, cancel, Some(stop), speed, progress))
     }
 
     /// 不联网，只把任务目录中已录到的直播分片写成输出；用于中断后不再续录、或来源已取不到的录制。与 [`Engine::start`]
@@ -325,7 +332,13 @@ impl Engine {
         let (progress_tx, progress) = watch::channel(Progress::default());
         let cancel = CancellationToken::new();
         let task = tokio::spawn(job::merge_recorded(output, cancel.clone(), progress_tx));
-        Ok(Job::new(task, cancel, None, progress))
+        Ok(Job::new(
+            task,
+            cancel,
+            None,
+            SpeedLimit::new(None),
+            progress,
+        ))
     }
 
     /// 查看任务目录 `work_dir`（相对路径按当前目录补全）里已完成的内容，按目录里记录的任务种类给出（HLS 任务或文件任
@@ -479,12 +492,14 @@ impl<O, P> Job<O, P> {
         task: JoinHandle<Result<O, Error>>,
         cancel: CancellationToken,
         stop: Option<CancellationToken>,
+        speed: Arc<SpeedLimit>,
         progress: watch::Receiver<P>,
     ) -> Self {
         Job {
             control: JobControl {
                 cancel: cancel.clone(),
                 stop,
+                speed,
                 progress,
             },
             task,
@@ -512,6 +527,7 @@ pub struct JobControl<P = Progress> {
     cancel: CancellationToken,
     /// 直播的停止；没有停止的任务（只合并、文件任务）为 None
     stop: Option<CancellationToken>,
+    speed: Arc<SpeedLimit>,
     progress: watch::Receiver<P>,
 }
 
@@ -520,6 +536,7 @@ impl<P> Clone for JobControl<P> {
         JobControl {
             cancel: self.cancel.clone(),
             stop: self.stop.clone(),
+            speed: self.speed.clone(),
             progress: self.progress.clone(),
         }
     }
@@ -538,6 +555,12 @@ impl<P> JobControl<P> {
     /// 时任务照常成功。
     pub fn cancel(&self) {
         self.cancel.cancel();
+    }
+
+    /// 改本任务的下载速度上限，见 [`JobRequest::speed_limit`]；改法同 [`Engine::set_speed_limit`]。不联网的任务
+    /// （[`Engine::merge_recorded`]）不受影响。
+    pub fn set_speed_limit(&self, limit: Option<NonZeroU64>) {
+        self.speed.set(limit);
     }
 }
 

@@ -11,9 +11,9 @@ use super::classify::chain_text;
 use crate::Error;
 use crate::ident::bare_url;
 use crate::proxy::{self, SystemProxy};
-use crate::request::{HttpOptions, Proxy, Timeouts};
+use crate::request::{HttpOptions, Proxy};
 
-use super::{Deadline, Redirects};
+use super::Redirects;
 
 /// 系统代理多久重读一次：设置改了（如代理软件换了端口）几秒内新的请求就照新设置走，又不必每个请求都读。
 const SYSTEM_PROXY_TTL: Duration = Duration::from_secs(5);
@@ -37,8 +37,8 @@ impl reqwest::cookie::CookieStore for Cookies {
 
 /// 建客户端要的设置（代理除外）。
 struct Config {
-    timeouts: Timeouts,
-    deadline: Deadline,
+    /// 建立连接的时限；读空闲与整次尝试的由 [`super::Clock`] 计
+    connect_timeout: Duration,
     redirects: Redirects,
     insecure: bool,
     cookies: Arc<Cookies>,
@@ -80,12 +80,10 @@ impl Clients {
     pub(super) fn new(
         options: &HttpOptions,
         cookies: Cookies,
-        deadline: Deadline,
         redirects: Redirects,
     ) -> Result<Self, Error> {
         let config = Config {
-            timeouts: options.timeouts,
-            deadline,
+            connect_timeout: options.timeouts.connect,
             redirects,
             insecure: options.insecure,
             cookies: Arc::new(cookies),
@@ -138,14 +136,12 @@ fn system_route(proxy: Option<&SystemProxy>) -> Route<'_> {
 }
 
 fn build(config: &Config, route: Route<'_>) -> Result<reqwest::Client, Error> {
-    let t = config.timeouts;
     // 不自动写 Referer：开着时 reqwest 跟随重定向会把它换成上一跳的地址，盖掉调用方给的
     // User-Agent 按请求补（见 browser.rs），这里不设默认的
     let builder = reqwest::Client::builder()
         .referer(false)
         .cookie_provider(config.cookies.clone())
-        .connect_timeout(t.connect)
-        .read_timeout(t.read_idle)
+        .connect_timeout(config.connect_timeout)
         // 本库要原样的字节：别的依赖打开 reqwest 的压缩特性时也不自动解压
         .no_gzip()
         .no_brotli()
@@ -153,10 +149,6 @@ fn build(config: &Config, route: Route<'_>) -> Result<reqwest::Client, Error> {
         .no_deflate()
         .http2_max_header_list_size(MAX_RESPONSE_HEADER_LIST)
         .tls_danger_accept_invalid_certs(config.insecure);
-    let builder = match config.deadline {
-        Deadline::Request => builder.timeout(t.request),
-        Deadline::Idle => builder,
-    };
     let builder = match config.redirects {
         Redirects::Follow => builder,
         Redirects::Return => builder.redirect(reqwest::redirect::Policy::none()),

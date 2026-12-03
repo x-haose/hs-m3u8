@@ -144,6 +144,7 @@ impl LiveOptions {
         let live = core::LiveOptions {
             max_duration: max_duration.map(|span| span.0),
             stall_timeout: stall_timeout.0,
+            ..core::LiveOptions::default()
         };
         live.validate().map_err(|error| to_pyerr(py, error))?;
         Ok(live.into())
@@ -302,6 +303,7 @@ impl JobRequest {
         request.live = self.live.as_ref().map(|live| core::LiveOptions {
             max_duration: live.max_duration,
             stall_timeout: live.stall_timeout,
+            ..core::LiveOptions::default()
         });
         request.reselect = self.reselect;
         Ok(request)

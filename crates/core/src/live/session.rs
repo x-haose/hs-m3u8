@@ -16,7 +16,11 @@
 //! 有要录的轨而地址变了时不改记，照常合并。
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
+use hs_m3u8_hls::Segment;
+
+use crate::LiveStart;
 use crate::workdir::{SegmentFile, SegmentName, SessionStart, SourceChange, Stored};
 
 /// 一条轨在会话开始时的状况。
@@ -128,16 +132,29 @@ pub(super) struct Decision {
 }
 
 impl Decision {
-    /// 目录里没有录过的分片：第 0 个会话，`tracks` 条轨都从窗口起点录。
-    pub(super) fn first(tracks: usize) -> Self {
+    /// 目录里没有录过的分片：第 0 个会话，各轨的起点为 `starts`。
+    pub(super) fn first(starts: Vec<SessionStart>) -> Self {
         Decision {
             session: 0,
             adopt: true,
-            tracks: (0..tracks)
-                .map(|_| Some(Start::New(SessionStart::Fresh)))
-                .collect(),
+            tracks: starts.into_iter().map(|s| Some(Start::New(s))).collect(),
         }
     }
+}
+
+/// 新开始的录制里一条轨的起点，`segments` 为首次拉到的播放列表的分片（规则见 [`LiveStart`]）。
+pub(super) fn session_start(start: LiveStart, segments: &[Segment]) -> SessionStart {
+    let LiveStart::FromEnd(back) = start else {
+        return SessionStart::Fresh;
+    };
+    let mut covered = Duration::ZERO;
+    for pair in segments.windows(2).rev() {
+        covered += Duration::from_micros(pair[1].duration_us);
+        if covered >= back {
+            return SessionStart::After(pair[0].sequence);
+        }
+    }
+    SessionStart::Fresh
 }
 
 /// 正在判定的会话：各轨最近的会话与收集到的结论。

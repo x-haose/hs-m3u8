@@ -226,6 +226,7 @@ async fn max_duration_counts_earlier_sessions() {
     req.live = Some(LiveOptions {
         max_duration: Some(Duration::from_secs(2)),
         stall_timeout: STALL,
+        ..LiveOptions::default()
     });
     interrupt(&req, |p| p.segments.done == 1).await;
 
@@ -374,6 +375,7 @@ async fn reselecting_a_full_track_needs_its_own_proof() {
     req.live = Some(LiveOptions {
         max_duration: Some(Duration::from_secs(2)),
         stall_timeout: STALL,
+        ..LiveOptions::default()
     });
     interrupt(&req, |p| p.segments.done == 3).await;
     let job_json = dir.join("out.hsdl/job.json");

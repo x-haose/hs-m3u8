@@ -10,6 +10,7 @@ mod merge;
 mod output;
 mod samples;
 mod server;
+mod speed;
 mod vod;
 
 use std::num::{NonZeroU32, NonZeroUsize};

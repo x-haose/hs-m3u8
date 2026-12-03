@@ -126,6 +126,9 @@ pub struct FileRequest {
     /// 本任务同时的连接数上限，每个连接占引擎的一个点播名额（见 [`crate::Engine::new`]）；不支持范围请求或不知道总长度
     /// 时只用一个
     pub connections: NonZeroUsize,
+    /// 本任务的下载速度上限，字节每秒；None 不限。运行中用 [`crate::JobControl::set_speed_limit`] 改，与引擎的总上限
+    /// （[`crate::Engine::set_speed_limit`]）都满足
+    pub speed_limit: Option<NonZeroU64>,
     /// 每个请求至多取这么多字节；None 时一个请求取到它那一段的终点。用于限制单个请求大小的站点；不支持范围请求或不知道
     /// 总长度时不起作用
     pub chunk_size: Option<NonZeroU64>,
@@ -150,6 +153,7 @@ impl FileRequest {
             source,
             output,
             connections: Self::DEFAULT_CONNECTIONS,
+            speed_limit: None,
             chunk_size: None,
             expected: None,
             identity: None,

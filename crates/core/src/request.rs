@@ -1,6 +1,6 @@
 //! 请求配置与校验：来源与访问它的方式、下载任务、调用接口。
 
-use std::num::{NonZeroU32, NonZeroUsize};
+use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -162,6 +162,9 @@ pub struct JobRequest {
     pub key: Option<KeyOverride>,
     /// 本任务同时下载的分片数
     pub concurrency: NonZeroUsize,
+    /// 本任务的下载速度上限，字节每秒；None 不限。限的是分片，直播的也限：低于码率时分片会滑出窗口、永久缺失。运行中用
+    /// [`crate::JobControl::set_speed_limit`] 改，与引擎的总上限（[`crate::Engine::set_speed_limit`]）都满足
+    pub speed_limit: Option<NonZeroU64>,
     /// 直播的录制方式；None 时拒绝直播（[`Error::LiveNotEnabled`]）
     pub live: Option<LiveOptions>,
     /// 任务目录里有已完成的分片时按这次的选轨偏好重新选轨，不按记录找回，选轨偏好与记录的不同也不报错。用于选的仍是同一
@@ -195,6 +198,7 @@ impl JobRequest {
             output,
             key: None,
             concurrency: Self::DEFAULT_CONCURRENCY,
+            speed_limit: None,
             live: Some(LiveOptions::default()),
             reselect: false,
         }
@@ -337,7 +341,7 @@ pub fn check_option_header(name: &str, value: &str) -> Result<(), String> {
 
 /// 直播录制方式。
 ///
-/// 录制从当前播放列表里的全部分片开始，按 RFC 8216 6.3.4 的节奏刷新，直到所有轨出现 EXT-X-ENDLIST、调用
+/// 录制从当前播放列表里的分片开始（从哪个起见 [`LiveStart`]），按 RFC 8216 6.3.4 的节奏刷新，直到所有轨出现 EXT-X-ENDLIST、调用
 /// [`crate::JobControl::stop`]、各轨都录满 `max_duration`、任一轨停滞，或音视频轨不止一条时其中一条的播放列表前后接
 /// 不上（序号回退、同一序号换了分片；只有一条音视频轨时另起会话接着录，字幕轨跟着进新会话，见
 /// [`crate::NewSession`]）。结束后把已拉到的播放列表处理完、已列出的分片下完再合并，结束原因见 [`crate::LiveEnd`]。
@@ -377,6 +381,21 @@ pub struct LiveOptions {
     /// 停滞判定的时长，不能为 0；实际至少等三个目标时长（目标时长比它还长时，正常的直播两次出新分片之间
     /// 也会超过它）。大到无法表示的时长视为不限
     pub stall_timeout: Duration,
+    /// 新开始的录制从哪里起；任务目录里已有录到的分片时（续录）不看
+    pub start: LiveStart,
+}
+
+/// 直播从当前播放列表的哪里开始录。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LiveStart {
+    /// 最早的分片：服务器还保留着的都录
+    #[default]
+    WindowStart,
+    /// 从末尾往回这么久，取整到分片（往多了取）；至少录最新的一个分片，比播放列表长时同 `WindowStart`。
+    ///
+    /// 简化：各轨（含字幕）从各自播放列表的末尾算，服务器更新各轨的时刻不同时起点会差一个分片左右（音画仍按时间戳对
+    /// 齐）；要起点也对齐时按 EXT-X-PROGRAM-DATE-TIME 算
+    FromEnd(Duration),
 }
 
 /// 默认 stall_timeout：直播结束时播放列表多半直接 404 或不再更新，等一分钟足以排除临时故障。
@@ -400,6 +419,7 @@ impl Default for LiveOptions {
         LiveOptions {
             max_duration: None,
             stall_timeout: DEFAULT_STALL_TIMEOUT,
+            start: LiveStart::default(),
         }
     }
 }
@@ -435,7 +455,7 @@ pub struct Timeouts {
     pub connect: Duration,
     /// 两次读到数据之间的最长间隔
     pub read_idle: Duration,
-    /// 单次尝试从发出到读完的上限；默认 600 秒，几 MB 的分片在几十 KB/s 时仍能读完
+    /// 单次尝试从发出到读完的上限，等限速的时间不算；默认 600 秒，几 MB 的分片在几十 KB/s 时仍能读完
     pub request: Duration,
 }
 
