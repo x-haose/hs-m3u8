@@ -247,7 +247,11 @@ impl Source {
                 }
                 continue;
             }
-            if (!video || packet.is_key()) && (start.is_none() || at <= latest_us) {
+            // 已有离目标够近的帧时不再换成晚于目标的
+            let closer = start.is_none_or(|start| {
+                at <= target_us || (at <= latest_us && start < target_us - TOLERANCE_US)
+            });
+            if (!video || packet.is_key()) && closer {
                 start = Some(at);
                 self.queue.retain(|(_, m)| m.kind != leading);
                 self.start_from(at.min(target_us));
