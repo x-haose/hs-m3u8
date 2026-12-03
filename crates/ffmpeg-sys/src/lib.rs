@@ -1,4 +1,4 @@
-//! hs-m3u8 用到的那部分 FFmpeg 9.0（libavformat、libavcodec、libavutil）的原始绑定，静态链接。
+//! hs-m3u8 用到的那部分 FFmpeg 9.1（libavformat、libavcodec、libavutil）的原始绑定，静态链接。
 //!
 //! 绑定由 bindgen 按 build/generate.rs 里的清单生成，每个目标一份（`src/bindings/<目标>.rs`）；其中各结构体大小与
 //! 字段偏移的编译期断言核对的是生成时的布局与本目标上 Rust 的布局。C 的枚举生成为整数常量（如 `AV_CODEC_ID_H264`），不生成 Rust 的

@@ -74,7 +74,7 @@ dependencies = [
 
 [[package]]
 name = "hs-m3u8-hls"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "thiserror",
  "url",
@@ -82,7 +82,7 @@ dependencies = [
 
 [[package]]
 name = "hs-m3u8-subtitle"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "thiserror",
 ]

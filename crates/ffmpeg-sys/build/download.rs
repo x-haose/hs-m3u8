@@ -22,26 +22,26 @@ use std::time::Duration;
 use sha2::{Digest, Sha256};
 
 /// 预编译库对应的 FFmpeg 版本与构建修订号：Release 的标签为 `ffmpeg-<版本>-<修订号>`。
-const VERSION: &str = "9.0.2";
+const VERSION: &str = "9.1";
 const REVISION: u32 = 1;
 
 /// 各目标压缩包 `<目标>.tar.gz` 的 SHA-256（小写十六进制），取自 Release 的 SHA256SUMS。
 const PREBUILT: [(&str, &str); 4] = [
     (
         "aarch64-apple-darwin",
-        "0b29a0be77aad053ebebf6d02a2acf3f96206639d5b71a3dd4b2b7fef7787a2d",
+        "088fd9d718856856afd8d40c0e6c9af90c6189ee3c4a8ad47f4d39631883ba0f",
     ),
     (
         "aarch64-unknown-linux-gnu",
-        "0c49ce6ddf41e7b000c23fc02c2eb7aff8ec1b2c44330d5a2b99b7ac1dc6b230",
+        "d6c29d60b3986290c21b4fcbc9be4ad18ec81a31296257dc520841cc5865761f",
     ),
     (
         "x86_64-pc-windows-msvc",
-        "b6fa7786c28f54faec4e4b7f587debb1a805260753f6cd7c67c872fdbb8ce07b",
+        "d28abb8831e40904c26f85e53fc8ddf679fc2f84b5322bb84c006c053498be14",
     ),
     (
         "x86_64-unknown-linux-gnu",
-        "baf42c008bb08bc705e2c3c673d9aa92ec76230227e30b5a020d23c5b78c6238",
+        "62fe7f6b8359c781d1e6cfaefc017fd89db7604995f2458cc4a7c0dd7a7e974e",
     ),
 ];
 
