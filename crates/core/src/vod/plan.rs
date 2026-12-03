@@ -1,12 +1,13 @@
 //! 点播计划与摘要（纯计算）：每条轨要下载的分片与 init 段、不连续段组，以及不下载的分片。
 
 use std::ops::Range;
+use std::time::Duration;
 
 use hs_m3u8_hls::{InitSection, Segment};
 use sha2::{Digest, Sha256};
 
 use crate::ident::{Fingerprint, hex};
-use hs_m3u8_remux::Streams;
+use hs_m3u8_remux::{Clip, Streams};
 
 use crate::resolve::{self, ResolvedTrack};
 use crate::{Error, MissReason, Missed, Unsupported};
@@ -94,6 +95,50 @@ pub(crate) struct Plan {
     pub groups: Vec<Vec<Range<usize>>>,
     /// 见 [`Plan::digest`]
     digest: String,
+    /// 只要一段时
+    clip: Option<Clipping>,
+}
+
+/// 只要的一段（见 [`crate::JobRequest::clip`]）在播放列表时间线与输出时间线之间的换算。
+#[derive(Debug, Clone)]
+pub(crate) struct Clipping {
+    clip: Clip,
+    /// 可合并的各组下载的部分在播放列表时间线上的起止，微秒；输出里首尾相接
+    spans: Vec<Range<u64>>,
+}
+
+impl Clipping {
+    /// 输出（不裁时）时间线上的这一段。
+    pub(crate) fn wanted(&self) -> Clip {
+        let place = |time: Duration| {
+            let time = micros(time);
+            let before = |s: &Range<u64>| time.clamp(s.start, s.end) - s.start;
+            Duration::from_micros(self.spans.iter().map(before).sum())
+        };
+        Clip {
+            start: place(self.clip.start),
+            end: self.clip.end.map(place),
+        }
+    }
+
+    /// 输出（不裁时）时间线上的时刻 `time` 在播放列表时间线上的位置。
+    pub(crate) fn source_time(&self, time: Duration) -> Duration {
+        let mut left = micros(time);
+        let (last, earlier) = self.spans.split_last().expect("至少一组可合并");
+        for span in earlier {
+            let length = span.end - span.start;
+            if left < length {
+                return Duration::from_micros(span.start + left);
+            }
+            left -= length;
+        }
+        Duration::from_micros(last.start + left)
+    }
+}
+
+/// 微秒；大到无法表示的按最大值。
+fn micros(time: Duration) -> u64 {
+    u64::try_from(time.as_micros()).unwrap_or(u64::MAX)
 }
 
 impl Plan {
@@ -103,13 +148,21 @@ impl Plan {
     /// 分片时报 [`Unsupported::EmptyPlaylist`]。字幕轨的分片按不连续段序号落进同号的组：同号的段合并不了的不下载
     /// （[`MissReason::Unmergeable`]），音视频轨里没有这个序号的不下载（[`MissReason::NoMatchingDiscontinuity`]）；一组里
     /// 没有字幕分片的这一组就没有字幕，字幕播放列表为空也可以。要下载的分片取不到
-    /// key（见 [`resolve::require_key_uris`]，`custom_key` 为请求给了自定义 key）时报 [`Unsupported::KeyWithoutUri`]。
+    /// key（见 [`resolve::require_key_uris`]，`custom_key` 为请求给了自定义 key）时报 [`Unsupported::KeyWithoutUri`]。`clip`
+    /// 有值时只计划这一段的分片（见 [`keep_clip`]）。
     pub(crate) fn new(
-        tracks: Vec<ResolvedTrack>,
+        mut tracks: Vec<ResolvedTrack>,
         streams: &[Streams],
         custom_key: bool,
+        clip: Option<Clip>,
     ) -> Result<Self, Error> {
         assert_eq!(tracks.len(), streams.len(), "每条轨一种取流方式");
+        let digest = digest(
+            &tracks
+                .iter()
+                .map(|t| &t.playlist.segments[..])
+                .collect::<Vec<_>>(),
+        );
         let is_media = |track: usize| streams[track] != Streams::Subtitles;
         let media: Vec<usize> = (0..tracks.len()).filter(|&t| is_media(t)).collect();
         if let Some(&t) = media
@@ -120,12 +173,21 @@ impl Plan {
                 tracks[t].url.clone(),
             ))));
         }
-        let all: Vec<&[Segment]> = tracks.iter().map(|t| &t.playlist.segments[..]).collect();
-        let runs: Vec<Vec<(u64, Range<usize>)>> = all.iter().map(|s| runs(s)).collect();
+        let split = |tracks: &[ResolvedTrack]| -> Vec<Vec<(u64, Range<usize>)>> {
+            tracks.iter().map(|t| runs(&t.playlist.segments)).collect()
+        };
+        let mut runs = split(&tracks);
         check_discontinuities(&runs, &media)?;
+        let mut spans = Vec::new();
+        if let Some(clip) = clip {
+            spans = keep_clip(&mut tracks, &runs, media[0], clip)?;
+            runs = split(&tracks);
+        }
         let media_runs: Vec<&[(u64, Range<usize>)]> = media.iter().map(|&t| &runs[t][..]).collect();
         let media_tracks: Vec<&ResolvedTrack> = media.iter().map(|&t| &tracks[t]).collect();
         let mergeable = mergeable(&media_tracks, &media_runs)?;
+        let mut kept = mergeable.iter();
+        spans.retain(|_| *kept.next().expect("留下的各段与 mergeable 一一对应"));
         // 音视频轨的第 i 段（序号 numbers[i]）可合并时进第 groups_of[i] 个组
         let numbers: Vec<u64> = media_runs[0].iter().map(|(d, _)| *d).collect();
         let mut groups = 0;
@@ -163,10 +225,16 @@ impl Plan {
             .map(|group| ranges.iter().map(|r| r[group].clone()).collect())
             .collect();
         Ok(Plan {
-            digest: digest(&all),
+            digest,
             tracks: planned,
             groups,
+            clip: clip.map(|clip| Clipping { clip, spans }),
         })
+    }
+
+    /// 要全部时为 None。
+    pub(crate) fn clip(&self) -> Option<Clipping> {
+        self.clip.clone()
     }
 
     /// 各轨要下载的分片数与来源标了 EXT-X-GAP 的分片数，按轨号。
@@ -239,6 +307,71 @@ impl Plan {
         }
         missed
     }
+}
+
+/// 各轨的播放列表只留 `clip` 要的分片，返回各不连续段留下的部分在播放列表时间线上的起止，微秒（没有留下的段不列）。第
+/// `lead` 条轨（第一条音视频轨）留与它重叠的；其余各轨在同号的不连续段（`runs`）里留与这条轨留下的重叠的。起点在这条轨
+/// 结束之后报 [`Error::ClipBeyondEnd`]。
+fn keep_clip(
+    tracks: &mut [ResolvedTrack],
+    runs: &[Vec<(u64, Range<usize>)>],
+    lead: usize,
+    clip: Clip,
+) -> Result<Vec<Range<u64>>, Error> {
+    let wanted = micros(clip.start)..clip.end.map_or(u64::MAX, micros);
+    // 不连续段序号、这一段的开头、留下的起止
+    let mut kept: Vec<(u64, u64, Range<u64>)> = Vec::new();
+    let mut at = 0;
+    for (number, run) in &runs[lead] {
+        let begin = at;
+        for s in timed(&tracks[lead].playlist.segments[run.clone()], begin) {
+            at = s.end;
+            if overlaps(&s, &wanted) {
+                match kept.last_mut() {
+                    Some((n, _, span)) if n == number => span.end = s.end,
+                    _ => kept.push((*number, begin, s)),
+                }
+            }
+        }
+    }
+    if kept.is_empty() {
+        return Err(Error::ClipBeyondEnd {
+            duration: Duration::from_micros(at),
+        });
+    }
+    for (track, runs) in tracks.iter_mut().zip(runs) {
+        let segments = std::mem::take(&mut track.playlist.segments);
+        for (number, run) in runs {
+            let Some((_, begin, span)) = kept.iter().find(|(n, ..)| n == number) else {
+                continue;
+            };
+            let run = &segments[run.clone()];
+            let chosen = run.iter().zip(timed(run, *begin));
+            let chosen = chosen.filter(|(_, at)| overlaps(at, span));
+            track
+                .playlist
+                .segments
+                .extend(chosen.map(|(s, _)| s.clone()));
+        }
+    }
+    Ok(kept.into_iter().map(|(_, _, span)| span).collect())
+}
+
+/// `segments` 从 `begin` 起首尾相接时各自的起止，微秒。
+fn timed(segments: &[Segment], begin: u64) -> Vec<Range<u64>> {
+    let mut at = begin;
+    segments
+        .iter()
+        .map(|s| {
+            let start = at;
+            at = at.saturating_add(s.duration_us);
+            start..at
+        })
+        .collect()
+}
+
+fn overlaps(a: &Range<u64>, b: &Range<u64>) -> bool {
+    a.start < b.end && b.start < a.end
 }
 
 /// 各段（`runs` 为音视频各轨各段的不连续段序号与分片下标范围）合并得了：每条轨在这段里都有没标 EXT-X-GAP 的分片。
@@ -345,6 +478,7 @@ mod tests {
             }],
             &[Streams::All],
             false,
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -361,7 +495,7 @@ mod tests {
                 url: url.clone(),
                 playlist,
             };
-            Plan::new(vec![track], &[Streams::All], false)
+            Plan::new(vec![track], &[Streams::All], false, None)
                 .unwrap()
                 .digest()
         };

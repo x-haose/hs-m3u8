@@ -458,6 +458,7 @@ fn progress_counts_input_bytes_and_cancel_stops() {
         progress: WriteProgress::new(move |bytes| {
             counted.fetch_add(bytes, Ordering::Relaxed);
         }),
+        ..Control::default()
     };
     let err = merge_files(
         &inputs,

@@ -4,6 +4,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::chain::ffmpeg_path;
+use crate::clip::{self, check_clip};
 use crate::group::{OpenTrack, add_unused, layout_of, sources};
 use crate::input::Input;
 use crate::source::Source;
@@ -37,6 +38,7 @@ pub struct FileInput {
 ///   做法）。起始时刻取所取各路流里 FFmpeg 给的最早的（第一个包的 PTS，已按容器的编辑列表、MP3 的 Info 帧等去掉编码器
 ///   的起始延迟）；延迟里的包落在 0 之前，由输出的编辑列表（MP4）或 CodecDelay（Matroska）跳过。不核对时间戳的推进，
 ///   DTS 的递增照样核对。
+/// - 只要一段时（[`Control::clip`]），时刻从平移之后的 0 算起。
 /// - 报错以 [`Origin::Input`] 指出是第几个输入；进度的单位为字节（见 [`crate::WriteProgress`]）。
 pub fn merge_files(
     inputs: &[FileInput],
@@ -45,6 +47,7 @@ pub fn merge_files(
     control: &Control,
 ) -> Result<MediaReport, Error> {
     init();
+    check_clip(control.clip)?;
     if inputs.is_empty() {
         return Err(Error::NoInputs);
     }
@@ -170,6 +173,14 @@ fn write(
     let mut sources = sources(opened, &layout, &[]);
     for source in &mut sources {
         start(source)?;
+    }
+    if let Some(clip) = control.clip {
+        let origins: Vec<i64> = sources.iter().map(|s| -s.offset_us).collect();
+        let start = clip::start(&mut sources, &origins, clip)?;
+        for source in &mut sources {
+            source.offset_us -= start;
+        }
+        muxer.clip(clip, start);
     }
     // 各输入已报为写完的字节数（见 WriteProgress）
     let mut written = vec![0u64; inputs.len()];

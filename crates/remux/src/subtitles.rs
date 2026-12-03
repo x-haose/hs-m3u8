@@ -184,7 +184,11 @@ impl Lane {
     }
 
     /// 各组对齐后的 cue，按起点排列（起点相同的保持原来的先后）：前一组里起点晚于画面结尾的 cue 可以晚于后一组开头的。
-    pub(crate) fn into_cues(mut self) -> Vec<Cue> {
+    pub(crate) fn into_cues(mut self, end_us: i64) -> Vec<Cue> {
+        self.cues.retain(|c| c.start_us < end_us);
+        for cue in &mut self.cues {
+            cue.end_us = cue.end_us.min(end_us);
+        }
         self.cues.sort_by_key(|c| c.start_us);
         self.cues
     }

@@ -3,6 +3,7 @@
 use std::fmt;
 use std::io;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use crate::codecs::{MP3_MIN_SAMPLE_RATE, supported_codecs};
 use crate::{Container, Shape, StreamKind, fmp4};
@@ -85,6 +86,12 @@ pub enum Error {
     EmptyInput { at: Origin, kind: StreamKind },
     #[error("第 {group} 组读不出任何视频或音频包")]
     EmptyGroup { group: usize },
+    /// 只要的一段（见 [`crate::Control::clip`]）为空：终点不晚于起点
+    #[error("只要的一段终点不晚于起点")]
+    EmptyClip,
+    /// 只要的一段（见 [`crate::Control::clip`]）从内容结束之后才开始；`duration` 为内容的时长
+    #[error("只要的一段从内容结束（{duration:?}）之后才开始")]
+    ClipBeyondEnd { duration: Duration },
     #[error("输出路径无法交给 FFmpeg（不是有效的 UTF-8 或含 NUL 字符）：{}", .0.display())]
     NonUtf8Path(PathBuf),
     /// 没有 init 段的分片开头认不出格式（见 [`crate::standalone::read_head`]）

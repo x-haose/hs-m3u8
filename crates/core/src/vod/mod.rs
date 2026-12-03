@@ -11,7 +11,7 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
-pub(crate) use self::plan::Plan;
+pub(crate) use self::plan::{Clipping, Plan};
 use crate::fetch::{Direct, Fetcher, Item, ItemInfo, count_done};
 use crate::http::Permit;
 use crate::ident::Fingerprint;

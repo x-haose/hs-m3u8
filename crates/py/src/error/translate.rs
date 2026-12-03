@@ -92,7 +92,9 @@ fn exception(
             }
             return Ok(error);
         }
-        E::InvalidInput(_) => instance(py, RequestError::chain(base, InvalidInputError {}))?,
+        E::InvalidInput(_) | E::ClipBeyondEnd { .. } | E::ClipLive => {
+            instance(py, RequestError::chain(base, InvalidInputError {}))?
+        }
         E::OutputExists(path) => instance(
             py,
             RequestError::chain(base, OutputExistsError { path: path.into() }),

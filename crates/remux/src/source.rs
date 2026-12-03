@@ -50,6 +50,8 @@ pub(crate) struct Source {
     last_segment: Option<usize>,
     /// 补开头缺的 DTS（见 [`Source::read_input`]）
     fill: DtsFill,
+    /// 只要一段时，这一刻（输入时间线，微秒）之前的非视频包不要；视频的起点见 [`Source::seek`]
+    from_us: Option<i64>,
     /// 已读出、待写入的包及其映射；包一定带 DTS
     pub(crate) queue: VecDeque<(Packet, Mapping)>,
     /// 读到了末尾（见 [`Source::read_next`]）
@@ -106,6 +108,7 @@ impl Source {
             keyframe_pts: vec![None; streams],
             fill: DtsFill::new(&mapped),
             last_segment: None,
+            from_us: None,
             queue: VecDeque::new(),
             finished: false,
             offset_us: 0,
@@ -162,7 +165,86 @@ impl Source {
                     continue;
                 }
             }
+            if self.before_start(&packet, mapping) {
+                continue;
+            }
             return Ok(Some((packet, mapping)));
+        }
+    }
+
+    /// 这个输入贡献视频。
+    pub(crate) fn has_video(&self) -> bool {
+        self.map
+            .iter()
+            .flatten()
+            .any(|m| m.kind == StreamKind::Video)
+    }
+
+    /// 包在只要的一段之前（视频除外，见 `from_us`）。
+    fn before_start(&self, packet: &Packet, mapping: Mapping) -> bool {
+        mapping.kind != StreamKind::Video
+            && self
+                .from_us
+                .is_some_and(|from| presented_us(packet, mapping) < from)
+    }
+
+    /// 只要 `from_us`（输入时间线，微秒）之后的非视频包：排着的去掉，之后读到的跳过。
+    pub(crate) fn start_from(&mut self, from_us: i64) {
+        self.from_us = Some(from_us);
+        let queue = std::mem::take(&mut self.queue);
+        self.queue = queue
+            .into_iter()
+            .filter(|(packet, mapping)| !self.before_start(packet, *mapping))
+            .collect();
+    }
+
+    /// 读到 `target_us`（输入时间线，微秒），视频从不晚于它的最近一个能开始解码的帧起（没有时为之后的第一个），之前的包都
+    /// 去掉；返回这一帧呈现的时刻。不贡献视频时从 `target_us` 起的第一个包起。内容在 `target_us` 之前就结束时为 `Err`，值为
+    /// 结束的时刻。
+    pub(crate) fn seek(&mut self, target_us: i64) -> Result<Result<i64, i64>, Error> {
+        let mut read = std::mem::take(&mut self.queue);
+        let has_video = self.has_video();
+        let mut start = None;
+        let mut end = i64::MIN;
+        let mut reached = false;
+        loop {
+            let next = match read.pop_front() {
+                Some(item) => Some(item),
+                None if self.finished || (reached && start.is_some()) => None,
+                None => self.read_next()?,
+            };
+            let Some((packet, mapping)) = next else {
+                break;
+            };
+            let at = presented_us(&packet, mapping);
+            end = end.max(at + packet.duration().rescale(mapping.time_base, MICROS));
+            if mapping.kind != StreamKind::Video {
+                if !has_video && at >= target_us {
+                    reached = true;
+                    start.get_or_insert(at);
+                }
+                if (has_video || reached) && !self.before_start(&packet, mapping) {
+                    self.queue.push_back((packet, mapping));
+                }
+                continue;
+            }
+            if packet.is_key() && (start.is_none() || at <= target_us) {
+                start = Some(at);
+                self.queue.retain(|(_, m)| m.kind != StreamKind::Video);
+                self.start_from(at);
+                // 随后的前导帧按新的起点判断解不解得出
+                self.keyframe_pts[packet.stream()] = None;
+            }
+            let dts = packet.dts().expect("读出的包都带 DTS");
+            reached |= dts.rescale(mapping.time_base, MICROS) > target_us;
+            if self.decodable(&packet) {
+                self.queue.push_back((packet, mapping));
+            }
+        }
+        match start {
+            _ if !reached && (end <= target_us || !has_video) => Ok(Err(end)),
+            Some(start) => Ok(Ok(start)),
+            None => Err(Error::Unsupported(Unsupported::NoKeyframe { at: self.at })),
         }
     }
 
@@ -363,6 +445,12 @@ impl Source {
                 .min()
         })
     }
+}
+
+/// 包呈现的时刻（没有 PTS 时取 DTS），输入时间线上的微秒。
+pub(crate) fn presented_us(packet: &Packet, mapping: Mapping) -> i64 {
+    let ts = packet.pts().or(packet.dts()).expect("读出的包都带 DTS");
+    ts.rescale(mapping.time_base, MICROS)
 }
 
 /// 补上进输出的流开头缺的 DTS。Matroska 只存 PTS，TS 的 PES 也可以只带 PTS；FFmpeg 按重排的延迟由 PTS 推出 DTS，

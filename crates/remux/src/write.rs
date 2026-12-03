@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::chain::{self, Halt, SegmentChain};
+use crate::clip::micros;
 use crate::compare::Desc;
 use crate::error::file_error;
 use crate::ffi::{
@@ -15,7 +16,7 @@ use crate::source::{Dropped, Mapping, Source};
 use crate::subtitles::{self, Lane};
 use crate::timing::{MICROS, SampleClock, retime};
 use crate::{
-    Cancel, Container, Error, FfmpegError, Label, MediaReport, Origin, Shape, StreamKind,
+    Cancel, Clip, Container, Error, FfmpegError, Label, MediaReport, Origin, Shape, StreamKind,
     StreamReport, Unsupported, UnusedStream,
 };
 
@@ -63,6 +64,15 @@ pub(crate) struct Muxer {
     file: OutputFile,
     container: Container,
     outs: Vec<OutStream>,
+    clip: Option<Cut>,
+}
+
+/// 只要的一段（见 [`crate::Control::clip`]），微秒。
+struct Cut {
+    /// 起点离内容开头多久
+    start_us: i64,
+    /// 终点，输出时间线上的；到结尾为 [`i64::MAX`]
+    end_us: i64,
 }
 
 impl Muxer {
@@ -135,7 +145,21 @@ impl Muxer {
             file,
             container,
             outs,
+            clip: None,
         })
+    }
+
+    /// 只写 `clip`，它实际从内容开头之后 `start_us`（微秒）起；写出之前调用。
+    pub(crate) fn clip(&mut self, clip: Clip, start_us: i64) {
+        self.clip = Some(Cut {
+            start_us,
+            end_us: clip.end.map_or(i64::MAX, |end| micros(end) - start_us),
+        });
+    }
+
+    /// 输出时间线上写到哪里为止，微秒；到结尾为 [`i64::MAX`]。
+    pub(crate) fn clip_end_us(&self) -> i64 {
+        self.clip.as_ref().map_or(i64::MAX, |cut| cut.end_us)
     }
 
     /// 输出流 `output` 写出的包数与读到而没有写出的部分（各输入读完后才是全部）。
@@ -173,13 +197,20 @@ impl Muxer {
 
     /// 按加上各输入 [`Source::offset_us`] 之后的 DTS 交错写出各输入的包与各字幕轨的待写队列（`lanes`，合并完整文件时为空）里封进
     /// 输出的字幕包，直到都写完，时刻相同时先写音视频；`before` 在每个音视频包写出之前调用，参数为它所在的输入、包、映射
-    /// 与输出时间线上的 DTS（微秒），返回错误时中止。读完后把各输入丢弃的包计入输出流。
+    /// 与输出时间线上的 DTS（微秒），返回错误时中止。读完后把各输入丢弃的包计入输出流。只要一段时（见 [`Muxer::clip`]）到终
+    /// 点为止。
     pub(crate) fn interleave(
         &mut self,
         sources: &mut [Source],
         lanes: &mut [Lane],
         mut before: impl FnMut(&mut Source, &Packet, Mapping, i64) -> Result<(), Error>,
     ) -> Result<(), Error> {
+        let end_us = self.clip_end_us();
+        // 各输入里还没到终点的输出流：同一文件里各路流的包先后交错，都到了才停
+        let mut open: Vec<usize> = sources
+            .iter()
+            .flat_map(|s| s.map.iter().flatten().map(|m| m.output))
+            .collect();
         loop {
             for source in sources.iter_mut() {
                 if source.queue.is_empty()
@@ -204,18 +235,30 @@ impl Muxer {
                 && next.is_none_or(|(_, dts_us)| start_us < dts_us)
             {
                 let lane = &mut lanes[l];
-                let packet = lane
+                let mut packet = lane
                     .queue
                     .pop_front()
                     .expect("front_us 只指向有待写包的通道");
                 let (output, _) = lane.output.expect("只挑封进输出的通道");
                 let at = lane.at();
-                self.write_subtitle(packet, output, at)?;
+                // 换到字幕流的时间基，见 subtitles::TICK_US
+                let left = (end_us - packet.start_us) / subtitles::TICK_US * subtitles::TICK_US;
+                packet.duration_us = packet.duration_us.min(left);
+                if packet.duration_us > 0 {
+                    self.write_subtitle(packet, output, at)?;
+                }
                 continue;
             }
             let Some((i, dts_us)) = next else { break };
             let source = &mut sources[i];
             let (packet, mapping) = source.queue.pop_front().expect("next 只指向有待写包的输入");
+            if dts_us >= end_us {
+                open.retain(|&output| output != mapping.output);
+                if open.is_empty() {
+                    break;
+                }
+                continue;
+            }
             before(source, &packet, mapping, dts_us)?;
             let (at, offset_us) = (source.at, source.offset_us);
             self.write_packet(packet, mapping, at, offset_us)?;
@@ -349,9 +392,18 @@ impl Muxer {
             return Err(close_error(&self.file, e));
         }
         verify(Path::new(path), &self.outs, cancel)?;
+        let written_us = self.outs.iter().filter_map(|o| o.end_us).max().unwrap_or(0);
+        let clip = self.clip.map(|cut| {
+            let time = |us: i64| Duration::from_micros(u64::try_from(us).unwrap_or(0));
+            Clip {
+                start: time(cut.start_us),
+                end: Some(time(cut.start_us + written_us)),
+            }
+        });
         Ok(MediaReport {
             streams: self.outs.into_iter().map(OutStream::report).collect(),
             unused,
+            clip,
         })
     }
 }

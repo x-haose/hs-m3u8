@@ -145,6 +145,9 @@ async fn run_live(
     lock: Option<Lock>,
 ) -> Result<Output, Error> {
     let options = task.request.live.ok_or(Error::LiveNotEnabled)?;
+    if task.request.clip.is_some() {
+        return Err(Error::ClipLive);
+    }
     let custom_key = task.request.key.is_some();
     for t in &resolved.tracks {
         resolve::require_key_uris(&t.url, &t.playlist.segments, custom_key)?;
@@ -193,7 +196,12 @@ async fn run_vod(
 ) -> Result<Output, Error> {
     let streams = resolved.streams();
     let selection = resolved.selection_record();
-    let plan = Plan::new(resolved.tracks, &streams, task.request.key.is_some())?;
+    let plan = Plan::new(
+        resolved.tracks,
+        &streams,
+        task.request.key.is_some(),
+        task.request.clip,
+    )?;
     let record = HlsRecord {
         preference_digest,
         url_digest: url_digest(&task.request.source.url),
@@ -230,6 +238,7 @@ async fn run_vod(
         selection: dir.record().selection.clone(),
         missed: plan.missed(),
         live: None,
+        clip: plan.clip(),
     };
     task.finish(dir, input).await
 }
@@ -392,6 +401,7 @@ fn merge_live(
         groups: plan.groups,
         selection: dir.record().selection.clone(),
         live: Some(report),
+        clip: None,
     })
 }
 

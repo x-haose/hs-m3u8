@@ -33,6 +33,7 @@
 //! 的名称与裸 AC-3 解复用器的时间基，封装器对 AVFMT_TS_NONSTRICT 的 DTS 检查。
 
 mod chain;
+mod clip;
 mod codecs;
 mod compare;
 mod error;
@@ -266,6 +267,8 @@ pub struct MediaReport {
     /// 输入里没有进输出的音视频流：一条轨（或一个输入）里要取的那类流有几路时，第一路之后的（见 [`Streams`]）。同一条轨
     /// 各组里同一路（流下标、参数与语言都相同）只列第一次出现的；调用方没要的那类流不列
     pub unused: Vec<UnusedStream>,
+    /// 只要一段时（见 [`Control::clip`]）它实际的起止，`end` 有值；没要一段时为 None
+    pub clip: Option<Clip>,
 }
 
 /// 没有进输出的一路流。
@@ -341,11 +344,23 @@ impl fmt::Debug for WriteProgress {
     }
 }
 
-/// 调用方对合并的控制：取消与进度。默认不取消、不报进度。
+/// 内容里的一段，时刻从内容开头（不裁时输出的 0 处）算起。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Clip {
+    pub start: Duration,
+    /// 须大于 `start`；None 为到结尾
+    pub end: Option<Duration>,
+}
+
+/// 调用方对合并的控制：取消、进度与只要哪一段。默认不取消、不报进度、要全部。
 #[derive(Clone, Debug, Default)]
 pub struct Control {
     pub cancel: Cancel,
     pub progress: WriteProgress,
+    /// 只要这一段，不重新编码：从不晚于起点的最近一个能开始解码的视频帧起（没有时为之后的第一个），各路流从这一刻起；解
+    /// 码时刻到了终点即止，视频因此可能多出几帧。实际的起止见 [`MediaReport::clip`]。起点之前的内容照样读一遍；起点不在
+    /// 内容里报 [`Error::ClipBeyondEnd`]
+    pub clip: Option<Clip>,
 }
 
 /// 落盘。Windows 上落盘要求写权限，所以以可写方式打开。

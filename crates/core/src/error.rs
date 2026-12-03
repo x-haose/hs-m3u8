@@ -150,6 +150,12 @@ pub enum Error {
         path: PathBuf,
         cause: io::Error,
     },
+    /// 只要的一段（[`crate::JobRequest::clip`]、[`crate::merge_files`]）从内容结束之后才开始；`duration` 为内容的总时长
+    #[error("只要的一段从内容结束（{duration:?}）之后才开始")]
+    ClipBeyondEnd { duration: Duration },
+    /// 要的是一段（[`crate::JobRequest::clip`]），而来源是直播
+    #[error("来源是直播，不能只要一段")]
+    ClipLive,
     /// 路径的根 `root`（Windows 的盘符、网络共享）读不到：盘不在、共享连不上或没有权限。根下的东西看不到不当作没有，
     /// 不据此删东西、丢记录
     #[error("读不到 {}：{cause}", .root.display())]

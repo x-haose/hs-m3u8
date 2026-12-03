@@ -3,9 +3,10 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use hs_m3u8_core::remux::{Container, FileInput, Streams, WriteProgress};
-use hs_m3u8_core::{CancellationToken, Error};
+use hs_m3u8_core::{CancellationToken, Clip, Error};
 use hs_m3u8_remux::Control;
 
 use crate::{fixtures, test_dir};
@@ -40,6 +41,7 @@ async fn merges_like_remux_and_stops_when_cancelled() {
         inputs(),
         output.clone(),
         Container::Mp4,
+        None,
         CancellationToken::new(),
         progress,
     )
@@ -62,10 +64,39 @@ async fn merges_like_remux_and_stops_when_cancelled() {
         inputs(),
         dir.join("cancelled.mp4"),
         Container::Mp4,
+        None,
         cancel,
         WriteProgress::default(),
     )
     .await
     .unwrap_err();
     assert!(matches!(err, Error::Cancelled), "{err:?}");
+}
+
+/// 只要一段：与 HLS 的相同规则，终点不晚于起点与起点在内容之外各有自己的错误。
+#[tokio::test]
+async fn only_a_clip_is_merged() {
+    let dir = test_dir("merge_clip");
+    let merge = async |start: u64, end: Option<u64>| {
+        hs_m3u8_core::merge_files(
+            inputs(),
+            dir.join("out.mp4"),
+            Container::Mp4,
+            Some(Clip {
+                start: Duration::from_millis(start),
+                end: end.map(Duration::from_millis),
+            }),
+            CancellationToken::new(),
+            WriteProgress::default(),
+        )
+        .await
+    };
+    let report = merge(500, Some(1000)).await.unwrap();
+    let clip = report.clip.unwrap();
+    assert!(clip.start <= Duration::from_millis(550), "{clip:?}");
+    assert!(clip.end.unwrap() < Duration::from_millis(1300), "{clip:?}");
+    let err = merge(60_000, None).await.unwrap_err();
+    assert!(matches!(err, Error::ClipBeyondEnd { .. }), "{err:?}");
+    let err = merge(1000, Some(1000)).await.unwrap_err();
+    assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
 }

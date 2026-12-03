@@ -4,6 +4,7 @@ use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 use std::time::Duration;
 
+use hs_m3u8_remux::Clip;
 use url::Url;
 
 use crate::cookies::CookieStore;
@@ -165,6 +166,11 @@ pub struct JobRequest {
     /// 本任务的下载速度上限，字节每秒；None 不限。限的是分片，直播的也限：低于码率时分片会滑出窗口、永久缺失。运行中用
     /// [`crate::JobControl::set_speed_limit`] 改；引擎另有总上限，见 [`crate::Engine::set_speed_limit`]
     pub speed_limit: Option<NonZeroU64>,
+    /// 点播只要这一段，时刻从播放列表开头算起（声明的时长累计）；None 要全部。只下与它重叠的分片，进度的总数与时长也只算它
+    /// 们；合并文件再裁到不晚于起点的最近一个关键帧，末尾可能多出几帧，实际的起止见 [`crate::MergedOutput`] 的报告；本地
+    /// HLS 按整个分片，不裁。起点在内容结束之后报 [`Error::ClipBeyondEnd`]，来源是直播报 [`Error::ClipLive`]，都要拉了播
+    /// 放列表才知道，经 [`crate::Job::wait`] 返回。同一任务目录可以换一段再开始，已下的分片沿用
+    pub clip: Option<Clip>,
     /// 直播的录制方式；None 时拒绝直播（[`Error::LiveNotEnabled`]）
     pub live: Option<LiveOptions>,
     /// 任务目录里有已完成的分片时按这次的选轨偏好重新选轨，不按记录找回，选轨偏好与记录的不同也不报错。用于选的仍是同一
@@ -199,6 +205,7 @@ impl JobRequest {
             key: None,
             concurrency: Self::DEFAULT_CONCURRENCY,
             speed_limit: None,
+            clip: None,
             live: Some(LiveOptions::default()),
             reselect: false,
         }
@@ -207,6 +214,7 @@ impl JobRequest {
     /// 校验请求，返回补全为绝对路径的输出配置（见 [`OutputOptions::resolve`]）。
     pub(crate) fn validate(&self) -> Result<ResolvedOutput, Error> {
         self.source.validate()?;
+        check_clip(self.clip)?;
         if let Some(live) = self.live {
             live.validate()?;
         }
@@ -215,6 +223,19 @@ impl JobRequest {
             output.require_subtitle_use()?;
         }
         Ok(output)
+    }
+}
+
+/// 只要一段时终点须晚于起点，否则报 [`Error::InvalidInput`]。
+pub(crate) fn check_clip(clip: Option<Clip>) -> Result<(), Error> {
+    match clip {
+        Some(Clip {
+            start,
+            end: Some(end),
+        }) if end <= start => Err(Error::InvalidInput(format!(
+            "只要的一段终点 {end:?} 不晚于起点 {start:?}"
+        ))),
+        _ => Ok(()),
     }
 }
 

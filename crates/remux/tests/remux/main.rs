@@ -1,6 +1,7 @@
 //! remux 的编解码测试：用 tests/fixtures/media 下按 1 秒切好的合成 HLS 分片，核对输出的包数、时间线与 MP4 结构。
 
 mod check;
+mod clip;
 mod codecs;
 mod control;
 mod files;

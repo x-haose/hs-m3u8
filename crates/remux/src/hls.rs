@@ -3,9 +3,10 @@
 use std::path::Path;
 
 use crate::chain::ffmpeg_path;
+use crate::clip::{self, check_clip};
 use crate::ffi::Rescale;
 use crate::group::{add_unused, layout_of, open_group, primed, references_of};
-use crate::source::Source;
+use crate::source::{Source, presented_us};
 use crate::subtitles::{self, Lane};
 use crate::timing::{MICROS, group_offset, wrap_shifts_us};
 use crate::write::Muxer;
@@ -33,6 +34,7 @@ pub fn remux(
     control: &Control,
 ) -> Result<Merged, Error> {
     init();
+    check_clip(control.clip)?;
     let streams: Vec<Streams> = tracks.iter().map(|t| t.streams).collect();
     let groups: Vec<Numbered<'_>> = groups.iter().enumerate().collect();
     validate(&streams, &groups)?;
@@ -151,8 +153,19 @@ fn write_groups(
         .enumerate()
         .map(|(n, &track)| Lane::new(track, embed_subtitles.then_some((media_outputs + n, codec))))
         .collect();
-    let sources = primed(first, &layout, &[])?;
+    let mut sources = primed(first, &layout, &[])?;
     let references = references_of(&sources, media_outputs);
+    if let Some(clip) = control.clip {
+        let wraps = wrap_shifts_us(&sources);
+        let origin_us =
+            earliest_us(&sources, &wraps).ok_or(Error::EmptyGroup { group: groups[0].0 })?;
+        let origins: Vec<i64> = wraps.iter().map(|wrap| origin_us - wrap).collect();
+        let start = clip::start(&mut sources, &origins, clip)?;
+        for source in &mut sources {
+            source.prime()?;
+        }
+        muxer.clip(clip, start);
+    }
     let (group, tracks0) = groups[0];
     write_group(
         &mut muxer,
@@ -180,6 +193,7 @@ fn write_groups(
             muxer.set_discarded_cues(output, lane.aligned_discarded + lane.packet_discarded);
         }
     }
+    let end_us = muxer.clip_end_us();
     let report = muxer.finish_verified(path, cancel, unused)?;
     Ok(Merged {
         report,
@@ -187,7 +201,7 @@ fn write_groups(
             .into_iter()
             .map(|lane| SubtitleCues {
                 discarded_cues: lane.aligned_discarded,
-                cues: lane.into_cues(),
+                cues: lane.into_cues(end_us),
             })
             .collect(),
     })
@@ -246,18 +260,14 @@ fn offset_of(
     wraps_us: &[i64],
 ) -> Result<(i64, i64), Error> {
     let mut first_dts_us: Vec<Option<i64>> = vec![None; muxer.outputs()];
-    let mut min_pts_us: Option<i64> = None;
     for (source, &wrap_us) in sources.iter().zip(wraps_us) {
         for (packet, mapping) in &source.queue {
-            let tb = mapping.time_base;
-            let us = |ts: i64| ts.rescale(tb, MICROS) + wrap_us;
-            let dts = us(packet.dts().expect("队列中的包都带 DTS"));
-            let pts = packet.pts().map_or(dts, us);
-            first_dts_us[mapping.output].get_or_insert(dts);
-            min_pts_us = Some(min_pts_us.map_or(pts, |m| m.min(pts)));
+            let dts = packet.dts().expect("队列中的包都带 DTS");
+            first_dts_us[mapping.output]
+                .get_or_insert(dts.rescale(mapping.time_base, MICROS) + wrap_us);
         }
     }
-    let min_pts_us = min_pts_us.ok_or(Error::EmptyGroup { group })?;
+    let min_pts_us = earliest_us(sources, wraps_us).ok_or(Error::EmptyGroup { group })?;
     let (ends_us, last_dts_us): (Vec<_>, Vec<_>) = muxer.written_until().into_iter().unzip();
     let offset_us = group_offset(
         &ends_us,
@@ -267,6 +277,20 @@ fn offset_of(
         muxer.coarsest_tick_us(),
     );
     Ok((offset_us, min_pts_us))
+}
+
+/// 各输入排着的包里最早的呈现时刻，按回绕对齐后的微秒；一个包都没有时为 None。
+fn earliest_us(sources: &[Source], wraps_us: &[i64]) -> Option<i64> {
+    sources
+        .iter()
+        .zip(wraps_us)
+        .flat_map(|(source, wrap_us)| {
+            source
+                .queue
+                .iter()
+                .map(move |(packet, mapping)| presented_us(packet, *mapping) + wrap_us)
+        })
+        .min()
 }
 
 fn validate(streams: &[Streams], groups: &[Numbered<'_>]) -> Result<(), Error> {

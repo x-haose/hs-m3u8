@@ -25,6 +25,7 @@ pub(crate) use self::options::{ResolvedOutput, absolute_path};
 use self::commit::{Commit, Occupant};
 use crate::error::io_error;
 use crate::selection::{SelectionRecord, track_labels};
+use crate::vod::Clipping;
 use crate::workdir::{FileDir, Layout, OutputKind, PendingOutput, SegmentName, WorkDir};
 use crate::{
     Error, FileCount, Leftover, LeftoverKind, LiveReport, MergedOutput, Missed, Output, Progress,
@@ -42,6 +43,8 @@ pub(crate) struct Content {
     /// 见 [`Output::missed`]
     pub missed: Vec<Missed>,
     pub live: Option<LiveReport>,
+    /// 只要一段时
+    pub clip: Option<Clipping>,
 }
 
 /// 一组里一条轨的内容。
@@ -188,39 +191,24 @@ pub(crate) async fn write(
     cancel: &CancellationToken,
     progress: &watch::Sender<Progress>,
 ) -> Result<Output, Error> {
-    let Content {
-        streams,
-        groups,
-        selection,
-        missed,
-        live,
-    } = content;
-    let segments = groups
+    let segments = content
+        .groups
         .iter()
-        .flat_map(|g| g.iter().zip(&streams))
+        .flat_map(|g| g.iter().zip(&content.streams))
         .filter(|(_, s)| **s != Streams::Subtitles)
         .map(|(t, _)| t.segments.len())
         .sum();
-    let writing = writing(&groups, options);
+    let writing = writing(&content.groups, options);
     progress.send_modify(|p| p.writing = Some(writing));
     let advance = Advance(progress.clone());
+    let (missed, live) = (content.missed.clone(), content.live.clone());
     let files = options.clone();
     let cancel = cancel.clone();
     let Written {
         merged,
         subtitle_files,
         mut leftovers,
-    } = blocking(move || {
-        write_files(
-            &streams,
-            &groups,
-            selection.as_ref(),
-            &files,
-            &cancel,
-            &advance,
-        )
-    })
-    .await??;
+    } = blocking(move || write_files(&content, &files, &cancel, &advance)).await??;
     if !options.keep_work_dir {
         leftovers.extend(dir.remove().await);
     }
@@ -328,18 +316,17 @@ fn writing(groups: &[Vec<GroupTrack>], options: &ResolvedOutput) -> Writing {
 /// 动到输出。成功时另返回收尾没删掉的东西。`cancel` 在合并（见 [`hs_m3u8_remux::Cancel`]）与备齐 HLS 的每个文件之间也
 /// 检查。
 fn write_files(
-    streams: &[Streams],
-    groups: &[Vec<GroupTrack>],
-    selection: Option<&SelectionRecord>,
+    content: &Content,
     options: &ResolvedOutput,
     cancel: &CancellationToken,
     advance: &Advance,
 ) -> Result<Written, Error> {
     if options.get(OutputKind::Hls).is_some() {
-        hls::check_content(streams, groups, selection)?;
+        let selection = content.selection.as_ref();
+        hls::check_content(&content.streams, &content.groups, selection)?;
     }
     let (merged, leftovers) = commit_outputs(options, cancel, || {
-        write_temps(streams, groups, selection, options, cancel, advance)
+        write_temps(content, options, cancel, advance)
     })?;
     let (merged, subtitles) = match (options.merged(), merged) {
         (Some((file, container)), Some(merged)) => {
@@ -382,29 +369,15 @@ struct Written {
 
 /// 写出各临时输出，写好一个文件报给 `advance`；失败时可能留有写了一半的，由调用方删除。
 fn write_temps(
-    streams: &[Streams],
-    groups: &[Vec<GroupTrack>],
-    selection: Option<&SelectionRecord>,
+    content: &Content,
     options: &ResolvedOutput,
     cancel: &CancellationToken,
     advance: &Advance,
 ) -> Result<Option<Merged>, Error> {
     let merged = match options.merged() {
         Some((merged, container)) => {
-            let tracks: Vec<Track> = streams
-                .iter()
-                .zip(track_labels(selection))
-                .map(|(&streams, label)| Track { streams, label })
-                .collect();
-            let written = write_merged(
-                merged.temp(),
-                container,
-                &tracks,
-                groups,
-                options,
-                cancel,
-                advance,
-            )?;
+            let written =
+                write_merged(merged.temp(), container, content, options, cancel, advance)?;
             write_subtitle_files(options, &written.subtitles)?;
             Some(written)
         }
@@ -414,9 +387,9 @@ fn write_temps(
         hls::stage(
             hls.temp(),
             &options.work_dir,
-            streams,
-            groups,
-            selection,
+            &content.streams,
+            &content.groups,
+            content.selection.as_ref(),
             cancel,
             &|files| advance.hls(files),
         )?;
@@ -429,13 +402,19 @@ fn write_temps(
 fn write_merged(
     temp: &Path,
     container: Container,
-    tracks: &[Track],
-    groups: &[Vec<GroupTrack>],
+    content: &Content,
     options: &ResolvedOutput,
     cancel: &CancellationToken,
     advance: &Advance,
 ) -> Result<Merged, Error> {
-    let groups: Vec<DiscontinuityGroup> = groups.iter().map(|g| remux_group(g)).collect();
+    let tracks: Vec<Track> = content
+        .streams
+        .iter()
+        .zip(track_labels(content.selection.as_ref()))
+        .map(|(&streams, label)| Track { streams, label })
+        .collect();
+    let groups: Vec<DiscontinuityGroup> = content.groups.iter().map(|g| remux_group(g)).collect();
+    let clipping = content.clip.as_ref();
     let token = cancel.clone();
     let advance = advance.clone();
     let control = Control {
@@ -444,14 +423,28 @@ fn write_merged(
         progress: WriteProgress::new(move |files| {
             advance.merged(usize::try_from(files).expect("文件个数在 usize 范围内"))
         }),
+        clip: clipping.map(Clipping::wanted),
     };
     let mode = match options.subtitles.as_ref() {
         Some(s) if s.embed => SubtitleMode::Embed,
         Some(s) if s.files.is_some() => SubtitleMode::CuesOnly,
         _ => SubtitleMode::Omit,
     };
-    hs_m3u8_remux::remux(tracks, &groups, temp, container, mode, &control)
-        .map_err(|e| remux_error(e, &options.work_dir))
+    let mut merged = hs_m3u8_remux::remux(&tracks, &groups, temp, container, mode, &control)
+        .map_err(|e| match (e, clipping) {
+            (hs_m3u8_remux::Error::ClipBeyondEnd { duration }, Some(clipping)) => {
+                Error::ClipBeyondEnd {
+                    duration: clipping.source_time(duration),
+                }
+            }
+            (e, _) => remux_error(e, &options.work_dir),
+        })?;
+    // 报告里的起止换到播放列表时间线上
+    if let (Some(clip), Some(clipping)) = (&mut merged.report.clip, clipping) {
+        clip.start = clipping.source_time(clip.start);
+        clip.end = clip.end.map(|end| clipping.source_time(end));
+    }
+    Ok(merged)
 }
 
 /// 把对齐后的字幕（按字幕的轨号，见 [`Merged::subtitles`]）写到各另存的字幕文件的临时名。
