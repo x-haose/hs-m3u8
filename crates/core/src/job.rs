@@ -145,10 +145,10 @@ async fn run_live(
     resolved: Resolved,
     lock: Option<Lock>,
 ) -> Result<Output, Error> {
-    let options = task.request.live.ok_or(Error::LiveNotEnabled)?;
     if task.request.clip.is_some() {
         return Err(Error::ClipLive);
     }
+    let options = task.request.live.ok_or(Error::LiveNotEnabled)?;
     let custom_key = task.request.key.is_some();
     for t in &resolved.tracks {
         resolve::require_key_uris(&t.url, &t.playlist.segments, custom_key)?;

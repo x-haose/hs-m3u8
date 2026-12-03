@@ -24,7 +24,7 @@ use crate::{Error, blocking, resolve};
 
 /// 一个后台任务的结果。
 pub(super) enum Done {
-    /// 刷新：拉到的播放列表，以及要录的新分片引用的新 init 段（会话还没定下时不拉，为 None）
+    /// 刷新：拉到的播放列表，以及要录的新分片引用的新 init 段（会话或起点还没定下时不拉，为 None）
     Refreshed {
         track: usize,
         started: Instant,

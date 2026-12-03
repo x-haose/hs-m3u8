@@ -26,6 +26,9 @@ from hs_m3u8 import (
     VariantOrder,
 )
 
+# 去掉限速后最多等多久下完，秒；没去掉时要几分钟，只在出错时才会等满
+LIFTED_LIMIT = 60.0
+
 
 def put_long(server: Server, name: str, *, end: bool) -> None:
     """播放列表 `name`：ts_long 的 4 个 1 秒的分片；`end` 为有 EXT-X-ENDLIST。"""
@@ -94,12 +97,12 @@ def test_speed_limits_hold_until_lifted(server: Server, tmp_path: Path, limited:
         request = JobRequest(source, OutputOptions(Target.Mp4(tmp_path / "slow.mp4")), speed_limit=speed_limit)
         job = engine.start(request)
         await Engine().start(JobRequest(source, OutputOptions(Target.Mp4(tmp_path / "fast.mp4")))).wait()
-        assert job.progress().segments.done < 4
+        assert job.progress().segments.done == 0
         if limited == "engine":
             engine.set_speed_limit(None)
         else:
             job.set_speed_limit(None)
-        await job.wait()
+        await asyncio.wait_for(job.wait(), LIFTED_LIMIT)
 
     asyncio.run(main())
     assert (tmp_path / "slow.mp4").is_file()
@@ -163,7 +166,7 @@ def test_variants_are_chosen_by_height_and_order(server: Server) -> None:
     """画质上限与取向；变体写的帧率与动态范围看得到。"""
     put_master(server)
     best = select(server, Preference(variant=VariantChoice.Preferred())).variant
-    assert (best.index, best.frame_rate, best.video_range) == (2, 59940, "PQ")
+    assert (best.index, best.frame_rate, best.video_range) == (2, 59.94, "PQ")
     compatible = VariantChoice.Preferred(order=VariantOrder.Compatibility())
     assert select(server, Preference(variant=compatible)).variant.index == 1
     assert select(server, Preference(variant=VariantChoice.Preferred(max_height=720))).variant.index == 0
@@ -174,15 +177,19 @@ def test_tracks_are_chosen_by_language(server: Server) -> None:
     put_master(server)
     first = select(
         server,
-        Preference(audio=AudioChoice.FirstLanguage(["fr", "de"]), subtitles=SubtitleChoice.FirstLanguage(["ja"])),
+        Preference(
+            audio=AudioChoice.PreferFirstLanguage(["fr", "de"]), subtitles=SubtitleChoice.PreferFirstLanguage(["ja"])
+        ),
     )
     assert [audio.language for audio in first.audios] == ["de"]
     assert [subtitle.language for subtitle in first.subtitles] == ["ja"]
     each = select(
         server,
-        Preference(audio=AudioChoice.Languages(["de", "en"]), subtitles=SubtitleChoice.Languages(["chi", "fr"])),
+        Preference(
+            audio=AudioChoice.PreferLanguages(["de", "en"]), subtitles=SubtitleChoice.PreferLanguages(["chi", "fr"])
+        ),
     )
     assert [audio.language for audio in each.audios] == ["en", "de"]
     assert [subtitle.language for subtitle in each.subtitles] == ["zh-Hans"]
     with pytest.raises(InvalidInputError):
-        Preference(audio=AudioChoice.Languages([]))
+        Preference(audio=AudioChoice.PreferLanguages([]))

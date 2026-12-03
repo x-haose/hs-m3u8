@@ -208,8 +208,8 @@ impl Job {
         Ok(())
     }
 
-    /// 改本任务的下载速度上限（见 `JobRequest.speed_limit`），字节每秒，至少 1；None 不限。对在途的请求立即生效；不联网的
-    /// 任务（`Engine.merge_recorded`）不受影响。
+    /// 改本任务的下载速度上限（见 `JobRequest.speed_limit`），字节每秒，至少 1；None 不限。对在途的请求立即生效；不联网
+    /// 的任务（`Engine.merge_recorded`）不受影响。
     fn set_speed_limit(&self, limit: Option<Positive<NonZeroU64>>) -> PyResult<()> {
         self.running
             .get("Job")?

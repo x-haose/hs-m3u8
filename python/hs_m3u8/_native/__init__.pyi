@@ -127,10 +127,11 @@ __all__ = [
 
 class AudioChoice:
     r"""
-    取哪些音频。`Default`、`Language`、`All`、`Languages`、`FirstLanguage` 在变体没有引用音频组时不起作用（用变体里混着的音频）；变体引用的组在主
-    播放列表里一条也没有时，`Default`、`All`、`Languages`、`FirstLanguage` 同样用混着的，点名的（`Language`、`Index`、`Matching`、`These`）报找不
-    到。`Language(x)`、`Index(i)`、`Matching(k)` 与只有同一项的 `These((RenditionChoice 的同一项,))` 选出的音频相同
-    ，任务目录记的选轨偏好也相同（同一个任务目录可以换着用），只是两者 `==` 不相等。
+    取哪些音频。`Default`、`Language`、`All`、`PreferLanguages`、`PreferFirstLanguage` 在变体没有引用音频组时不起作
+    用（用变体里混着的音频）；变体引用的组在主播放列表里一条也没有时，`Default`、`All`、`PreferLanguages`、
+    `PreferFirstLanguage` 同样用混着的，点名的（`Language`、`Index`、`Matching`、`These`）报找不到。`Language(x)`、
+    `Index(i)`、`Matching(k)` 与只有同一项的 `These((RenditionChoice 的同一项,))` 选出的音频相同，任务目录记的选轨偏
+    好也相同（同一个任务目录可以换着用），只是两者 `==` 不相等。
     """
     def __repr__(self) -> builtins.str: ...
     @typing.final
@@ -144,7 +145,8 @@ class AudioChoice:
     @typing.final
     class Language(AudioChoice):
         r"""
-        组内第一个 LANGUAGE 与它相同（不区分大小写）的
+        组内第一个 LANGUAGE 与它相同（不区分大小写）的，找不到时抛 `SelectError`。`zh` 选不到 `zh-Hans`；不确定来源
+        怎么写、或没有时可以用别的，用 `PreferFirstLanguage`
         """
         __match_args__ = ("language",)
         @property
@@ -198,10 +200,10 @@ class AudioChoice:
         def __new__(cls) -> AudioChoice.All: ...
     
     @typing.final
-    class Languages(AudioChoice):
+    class PreferLanguages(AudioChoice):
         r"""
-        组里语言是其中任一种的都要，按出现顺序各成一条音轨；一条也没有时同 `Default`。`zh` 也匹配 `zh-Hans`（反过来不匹
-        配）与同一种语言的别的代码 `chi`、`zho`；不分大小写。至少一项
+        组里语言是其中任一种的都要，按出现顺序各成一条音轨；一条也没有时同 `Default`。`zh` 也匹配 `zh-Hans`（反过来
+        不匹配）与同一种语言的别的代码 `chi`、`zho`；不分大小写。至少一项
         """
         __match_args__ = ("languages",)
         @property
@@ -209,13 +211,13 @@ class AudioChoice:
             r"""
             语言，如 `en`、`zh`
             """
-        def __new__(cls, languages: collections.abc.Sequence[builtins.str]) -> AudioChoice.Languages: ...
+        def __new__(cls, languages: collections.abc.Sequence[builtins.str]) -> AudioChoice.PreferLanguages: ...
     
     @typing.final
-    class FirstLanguage(AudioChoice):
+    class PreferFirstLanguage(AudioChoice):
         r"""
-        按次序取组里第一种有的语言，只要一条：同一语言里 DEFAULT=YES 的优先，再是靠前的；都没有时同 `Default`。语言的匹
-        配同 `Languages`。至少一项
+        按次序取组里第一种有的语言，只要一条：同一语言里 DEFAULT=YES 的优先，再是靠前的；都没有时同 `Default`。语言
+        的匹配同 `PreferLanguages`。至少一项
         """
         __match_args__ = ("languages",)
         @property
@@ -223,7 +225,7 @@ class AudioChoice:
             r"""
             语言，最想要的在前
             """
-        def __new__(cls, languages: collections.abc.Sequence[builtins.str]) -> AudioChoice.FirstLanguage: ...
+        def __new__(cls, languages: collections.abc.Sequence[builtins.str]) -> AudioChoice.PreferFirstLanguage: ...
     
     @typing.final
     class These(AudioChoice):
@@ -377,9 +379,9 @@ class Clip:
     def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
     def __hash__(self) -> builtins.int: ...
     def __repr__(self) -> builtins.str: ...
-    def __new__(cls, *, start: datetime.timedelta, end: typing.Optional[datetime.timedelta] = None) -> Clip:
+    def __new__(cls, *, start: typing.Optional[datetime.timedelta] = None, end: typing.Optional[datetime.timedelta] = None) -> Clip:
         r"""
-        各参数即同名属性；为负时抛 `InvalidInputError`。
+        各参数即同名属性；`start` 为 None 时从开头起，为负时抛 `InvalidInputError`。
         """
 
 class Container:
@@ -448,11 +450,11 @@ class Encryption:
 @typing.final
 class Engine:
     r"""
-    下载引擎：所有任务共用一个在途请求上限。异步方法返回协程，在 asyncio 事件循环里 await（在别处驱动时抛
-    `RuntimeError`，不开始操作）；协程被取消时的处理见各方法。只能在建立它的进程里使用：fork 出的子进程要另建，
-    不占着 fork 时正在运行的任务所用的任务目录；macOS 上导入本库之后 fork 出的子进程不能使用本库（系统框架在 fork
-    之后不可用），开始操作时抛 `RuntimeError`，要用 multiprocessing 的 spawn 方式。在 atexit 处理里第一次导入本库时，
-    退出前不会关闭运行时，那样开始的任务要在处理返回前等它结束。
+    下载引擎：所有任务共用一个在途请求上限与一个总的下载速度上限（默认不限，见 `set_speed_limit`）。异步方法返回协程，在
+    asyncio 事件循环里 await（在别处驱动时抛 `RuntimeError`，不开始操作）；协程被取消时的处理见各方法。只能在建立它的进
+    程里使用：fork 出的子进程要另建，不占着 fork 时正在运行的任务所用的任务目录；macOS 上导入本库之后 fork 出的子进程不
+    能使用本库（系统框架在 fork 之后不可用），开始操作时抛 `RuntimeError`，要用 multiprocessing 的 spawn 方式。在 atexit
+    处理里第一次导入本库时，退出前不会关闭运行时，那样开始的任务要在处理返回前等它结束。
     
     `max_requests`：所有点播任务合计同时在途的 key、分片与 init 段请求数，至少 1，默认为每个任务默认并发的四倍；所有直播
     任务的 key 与分片另有同样大小的一份，不与点播共用（直播排在大批下载之后时分片会滑出窗口）。播放列表与刷新时拉的 init
@@ -485,11 +487,11 @@ class Engine:
         r"""
         所有任务合计的下载速度上限，字节每秒，至少 1；None（默认）不限。随时可改，对在途的请求立即生效。
         
-        限的是点播的分片；任务另有自己的上限时（`JobRequest.speed_limit`）两个都满足。播放列表、key 与 init 段计入速度但不
-        等。直播的分片也不等，由其他任务让出速度：等久了会滑出窗口、永久缺失。直播的码率超过上限时其他任务几乎停下。
+        限的是点播的分片；任务另有自己的上限时（`JobRequest.speed_limit`）两个都满足。播放列表、key 与 init 段计入速度但
+        不等。直播的分片也不等，由其他任务让出速度：等久了会滑出窗口、永久缺失。直播的码率超过上限时其他任务几乎停下。
         
-        限得低时新发的请求会少于任务的并发数（每个任务至少一个），让每个连接的速度不低到被服务器断开。已在传的连接不减，每
-        个至少半分钟读一次，所以突然调低后的一段时间里速度会超过上限。
+        限得低时新发的请求会少于任务的并发数（每个任务至少一个），让每个连接的速度不低到被服务器断开。已在传的连接不减，
+        每个至少半分钟读一次，所以突然调低后的一段时间里速度会超过上限。
         """
     async def probe(self, source: Source) -> Probe:
         r"""
@@ -509,7 +511,7 @@ class Engine:
         参数错误立即抛出。目录里是点播的下载时抛 `WorkDirError`（`WorkDirProblem.NotLiveRecording`；点播用同样的请求
         再次运行即可续传）；没有可合并的分片时抛 `NothingRecordedError`。结果的 `LiveReport.end` 为 None。录到了字幕时
         按 `OutputOptions.subtitles` 处理（默认封进合并文件）；既不封进、也不另存、又没有本地 HLS 输出时 `Job.wait` 抛
-        `InvalidInputError`。
+        `InvalidInputError`；录的是只要音频（`JobRequest.audio_only`）而输出有本地 HLS 时同样。
         """
 
 class FetchErrorKind:
@@ -1365,8 +1367,8 @@ class Job:
         """
     def set_speed_limit(self, limit: typing.Optional[builtins.int]) -> None:
         r"""
-        改本任务的下载速度上限（见 `JobRequest.speed_limit`），字节每秒，至少 1；None 不限。对在途的请求立即生效；不联网的
-        任务（`Engine.merge_recorded`）不受影响。
+        改本任务的下载速度上限（见 `JobRequest.speed_limit`），字节每秒，至少 1；None 不限。对在途的请求立即生效；不联网
+        的任务（`Engine.merge_recorded`）不受影响。
         """
     def stop(self) -> None:
         r"""
@@ -1423,24 +1425,25 @@ class JobRequest:
     @property
     def speed_limit(self) -> typing.Optional[builtins.int]:
         r"""
-        本任务的下载速度上限，字节每秒，至少 1；None 不限。限的是分片，直播的也限：低于码率时分片会滑出窗口、永久缺失。运
-        行中用 `Job.set_speed_limit` 改；引擎另有总上限，见 `Engine.set_speed_limit`
+        本任务的下载速度上限，字节每秒，至少 1；None 不限。限的是分片，直播的也限：低于码率时分片会滑出窗口、永久缺失。
+        运行中用 `Job.set_speed_limit` 改；引擎另有总上限，见 `Engine.set_speed_limit`
         """
     @property
     def clip(self) -> typing.Optional[Clip]:
         r"""
-        点播只要这一段，时刻按播放列表声明的时长累计；None 要全部。只下与它重叠的分片，进度的总数与时长也只算它们；要合并
-        文件、而开头没有够早的关键帧时往前多取几个。合并文件再裁到不晚于起点的最近一个关键帧，末尾可能多出几帧，实际的起止见
-        `MediaReport.clip`。本地 HLS 按整个分片，不裁；只输出本地 HLS 时不往前多取，分片不以关键帧开头的来源开头几秒可能没
-        有画面。终点不晚于起点、起点在内容结束之后、来源是直播时抛 `InvalidInputError`，后两种要拉了播放列表才知道，经
-        `Job.wait` 抛出。续传要给同一段，任务目录里有另一段已完成的分片时抛 `WorkDirError`（`WorkDirProblem.PlanChanged`）
+        点播只要这一段，时刻按播放列表声明的时长累计；None 要全部。只下与它重叠的分片，进度的总数与时长也只算它们；要合
+        并文件、而开头没有够早的关键帧时往前多取几个。合并文件再裁到不晚于起点的最近一个关键帧，末尾可能多出几帧，实际的
+        起止见 `MediaReport.clip`。本地 HLS 按整个分片，不裁；只输出本地 HLS 时不往前多取，分片不以关键帧开头的来源开头
+        几秒可能没有画面。终点不晚于起点、起点在内容结束之后、来源是直播时抛 `InvalidInputError`，后两种要拉了播放列表才
+        知道，经 `Job.wait` 抛出。续传要给同一段，任务目录里有另一段已完成的分片时抛 `WorkDirError`
+        （`WorkDirProblem.PlanChanged`）
         """
     @property
     def audio_only(self) -> builtins.bool:
         r"""
-        只要音频：有独立音频时只下它，不下视频分片；音频混在视频里时照样下那些分片，合并文件只写音频（不改选纯音频的变体，
-        它的音质通常更低，要它时点名选）。只能输出合并文件，有本地 HLS 输出或选轨偏好不要音频时抛 `InvalidInputError`。与任
-        务目录记录的不同时抛 `WorkDirError`（`WorkDirProblem.TracksMismatch`）
+        只要音频：有独立音频时只下它，不下视频分片；音频混在视频里时照样下那些分片，合并文件只写音频（不改选纯音频的变
+        体，它的音质通常更低，要它时点名选）。只能输出合并文件，有本地 HLS 输出或选轨偏好不要音频时抛
+        `InvalidInputError`。与任务目录记录的不同时抛 `WorkDirError`（`WorkDirProblem.TracksMismatch`）
         """
     @property
     def reselect(self) -> builtins.bool:
@@ -1704,10 +1707,10 @@ class LiveOptions:
     r"""
     直播的录制方式。
     
-    录制从当前播放列表里的分片开始（从哪个起见 `from_end`），按 RFC 8216 6.3.4 的节奏刷新，直到所有轨出现 EXT-X-ENDLIST、调用
-    `Job.stop`、各轨都录满 `max_duration`、任一轨停滞，或录的不止一条轨时某条轨的播放列表前后接不上（序号回退、
-    同一序号换了分片；只录一条轨时另起会话接着录，见 `NewSession`）。结束后把已拉到的播放列表处理完、已列出的分片
-    下完再合并，结束原因见 `LiveEnd`。
+    录制从当前播放列表里的分片开始（从哪个起见 `from_end`），按 RFC 8216 6.3.4 的节奏刷新，直到所有轨出现
+    EXT-X-ENDLIST、调用 `Job.stop`、各轨都录满 `max_duration`、任一轨停滞，或录的不止一条轨时某条轨的播放列表前后接
+    不上（序号回退、同一序号换了分片；只录一条轨时另起会话接着录，见 `NewSession`）。结束后把已拉到的播放列表处理
+    完、已列出的分片下完再合并，结束原因见 `LiveEnd`。
     
     停滞：任一轨持续 `stall_timeout` 没有录到新分片（有分片还在排队或下载时不算；一份播放列表列出的新分片全是来源标
     了 EXT-X-GAP 的也不算：直播还在，只是这段没有内容）。结论依据那之后各轨的刷新结果（请求在途的，察觉停滞后再等一
@@ -1741,9 +1744,9 @@ class LiveOptions:
     @property
     def from_end(self) -> typing.Optional[datetime.timedelta]:
         r"""
-        新开始的录制从当前播放列表的末尾往回这么久开始，取整到分片（往多了取）；至少录最新的一个分片，比播放列表长时从
-        最早的录起。None 从最早的分片开始：服务器还保留着的都录。续录（任务目录里已有录到的分片）时不看：接着录，还没
-        录到的轨从已录的轨当初的起点起
+        新开始的录制从当前播放列表的末尾往回这么久开始，取整到分片（往多了取）；至少录最新的一个分片，比播放列表长时
+        从最早的录起。None 从最早的分片开始：服务器还保留着的都录。续录（任务目录里已有录到的分片）时不看：接着录，
+        还没录到的轨从已录的轨当初的起点起
         """
     def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
     def __hash__(self) -> builtins.int: ...
@@ -2763,12 +2766,12 @@ class Preference:
         选哪个变体
         """
     @property
-    def audio(self) -> AudioChoice.Default | AudioChoice.Language | AudioChoice.Index | AudioChoice.Matching | AudioChoice.Off | AudioChoice.All | AudioChoice.Languages | AudioChoice.FirstLanguage | AudioChoice.These:
+    def audio(self) -> AudioChoice.Default | AudioChoice.Language | AudioChoice.Index | AudioChoice.Matching | AudioChoice.Off | AudioChoice.All | AudioChoice.PreferLanguages | AudioChoice.PreferFirstLanguage | AudioChoice.These:
         r"""
         取哪些音频
         """
     @property
-    def subtitles(self) -> SubtitleChoice.Off | SubtitleChoice.Default | SubtitleChoice.All | SubtitleChoice.Languages | SubtitleChoice.FirstLanguage | SubtitleChoice.These:
+    def subtitles(self) -> SubtitleChoice.Off | SubtitleChoice.Default | SubtitleChoice.All | SubtitleChoice.PreferLanguages | SubtitleChoice.PreferFirstLanguage | SubtitleChoice.These:
         r"""
         取哪些字幕
         """
@@ -2777,8 +2780,9 @@ class Preference:
     def __repr__(self) -> builtins.str: ...
     def __new__(cls, *, variant: VariantChoice = ..., audio: AudioChoice = ..., subtitles: SubtitleChoice = ...) -> Preference:
         r"""
-        `variant` 默认 `VariantChoice.Best()`，`audio` 默认 `AudioChoice.Default()`，`subtitles` 默认 `SubtitleChoice.Off()`
-        ；语言含换行，`These`、`Languages`、`FirstLanguage` 一项也没给时抛 `InvalidInputError`。
+        `variant` 默认 `VariantChoice.Best()`，`audio` 默认 `AudioChoice.Default()`，`subtitles` 默认
+        `SubtitleChoice.Off()`；语言含换行，`These`、`PreferLanguages`、`PreferFirstLanguage` 一项也没给时抛
+        `InvalidInputError`。
         """
 
 @typing.final
@@ -2878,7 +2882,8 @@ class Progress:
     @property
     def tracks(self) -> builtins.tuple[TrackProgress, ...]:
         r"""
-        各轨的进度，按轨号（第 0 条为所选变体，其后依次是各独立音频、各字幕，同 `Selected`）；解析完成前为空
+        各轨的进度，按轨号（第 0 条为所选变体，其后依次是各独立音频、各字幕；只要音频而有独立音频时没有变体，同
+        `Selected`）；解析完成前为空
         """
     def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
     def __hash__(self) -> builtins.int: ...
@@ -3079,7 +3084,7 @@ class RenditionChoice:
     @typing.final
     class Language(RenditionChoice):
         r"""
-        组内第一个 LANGUAGE 与它相同（不区分大小写）的
+        组内第一个 LANGUAGE 与它相同（不区分大小写）的，找不到时抛 `SelectError`；`zh` 选不到 `zh-Hans`
         """
         __match_args__ = ("language",)
         @property
@@ -3395,7 +3400,8 @@ class SegmentRef:
     @property
     def track(self) -> builtins.int:
         r"""
-        第几条轨：0 为所选变体（来源本身是媒体播放列表时即它），其后依次是各独立的音频、各字幕（同 `Selected`）
+        第几条轨：0 为所选变体（来源本身是媒体播放列表时即它），其后依次是各独立的音频、各字幕；只要音频而有独立音频
+        时没有变体（同 `Selected`）
         """
     @property
     def sequence(self) -> builtins.int:
@@ -3683,8 +3689,8 @@ class Selected:
     @property
     def skipped_subtitles(self) -> builtins.tuple[SubtitleInfo, ...]:
         r"""
-        选到而没选上的字幕，原因见各自的 `support`：按 `SubtitleChoice.Default`、`SubtitleChoice.All` 自动选到而格式不支持的；
-        探测时另有读不了的与点名而格式不支持的（开始任务时这两种使任务失败）
+        选到而没选上的字幕，原因见各自的 `support`：按 `SubtitleChoice.Default`、`SubtitleChoice.All` 自动选到而格式
+        不支持的；探测时另有读不了的与点名而格式不支持的（开始任务时这两种使任务失败）
         """
     def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
     def __hash__(self) -> builtins.int: ...
@@ -4288,8 +4294,9 @@ class StreamReport:
 class SubtitleChoice:
     r"""
     取哪些字幕（WebVTT 分段字幕；fMP4 里的字幕与隐藏字幕不支持：自动选到的跳过并列在 `Selected.skipped_subtitles`，
-    点名的报错）。变体没有引用字幕组时，`Default`、`All`、`Languages`、`FirstLanguage` 不选，`These` 抛 `SelectError`（按语言为
-    `SelectFailure.NoSubtitleGroup`，按下标为 `NotVariantSubtitle`，按身份为 `SubtitleNotFound`）。
+    点名的报错）。变体没有引用字幕组时，`Default`、`All`、`PreferLanguages`、`PreferFirstLanguage` 不选，`These` 抛
+    `SelectError`（按语言为 `SelectFailure.NoSubtitleGroup`，按下标为 `NotVariantSubtitle`，按身份为
+    `SubtitleNotFound`）。
     """
     def __repr__(self) -> builtins.str: ...
     @typing.final
@@ -4317,10 +4324,10 @@ class SubtitleChoice:
         def __new__(cls) -> SubtitleChoice.All: ...
     
     @typing.final
-    class Languages(SubtitleChoice):
+    class PreferLanguages(SubtitleChoice):
         r"""
-        组里语言是其中任一种的都要，按出现顺序各成一条字幕轨；一条也没有时不选。语言的匹配同 `AudioChoice.Languages`。
-        至少一项
+        组里语言是其中任一种的都要，按出现顺序各成一条字幕轨；一条也没有时不选。语言的匹配同
+        `AudioChoice.PreferLanguages`。至少一项
         """
         __match_args__ = ("languages",)
         @property
@@ -4328,13 +4335,13 @@ class SubtitleChoice:
             r"""
             语言，如 `en`、`zh`
             """
-        def __new__(cls, languages: collections.abc.Sequence[builtins.str]) -> SubtitleChoice.Languages: ...
+        def __new__(cls, languages: collections.abc.Sequence[builtins.str]) -> SubtitleChoice.PreferLanguages: ...
     
     @typing.final
-    class FirstLanguage(SubtitleChoice):
+    class PreferFirstLanguage(SubtitleChoice):
         r"""
-        按次序取组里第一种有的语言，只要一条：同一语言里不是强制字幕的优先，再是 DEFAULT=YES 的，再是靠前的；都没有时不
-        选。语言的匹配同 `AudioChoice.Languages`。至少一项
+        按次序取组里第一种有的语言，只要一条：同一语言里不是强制字幕的优先，再是 DEFAULT=YES 的，再是靠前的；都没有
+        时不选。语言的匹配同 `AudioChoice.PreferLanguages`。至少一项
         """
         __match_args__ = ("languages",)
         @property
@@ -4342,7 +4349,7 @@ class SubtitleChoice:
             r"""
             语言，最想要的在前
             """
-        def __new__(cls, languages: collections.abc.Sequence[builtins.str]) -> SubtitleChoice.FirstLanguage: ...
+        def __new__(cls, languages: collections.abc.Sequence[builtins.str]) -> SubtitleChoice.PreferFirstLanguage: ...
     
     @typing.final
     class These(SubtitleChoice):
@@ -4786,7 +4793,8 @@ class Timeouts:
     @property
     def request(self) -> datetime.timedelta:
         r"""
-        单次尝试从发出到读完的上限，等限速的时间不算（服务器没给响应体长度时算），默认 600 秒：几 MB 的分片在几十 KB/s 时仍能读完
+        单次尝试从发出到读完的上限，等限速的时间不算（服务器没给响应体长度时算），默认 600 秒：几 MB 的分片在几十
+        KB/s 时仍能读完
         """
     def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
     def __hash__(self) -> builtins.int: ...
@@ -5051,15 +5059,15 @@ class VariantChoice:
     @typing.final
     class Preferred(VariantChoice):
         r"""
-        按画质上限与取向选；纯音频的变体同 `Best`，在有别的变体时不考虑。分辨率高的总在前，同一分辨率的按 `order`；有没
-        写 RESOLUTION 的（分辨率比不了）时都只比带宽；都相同时取靠后的
+        按画质上限与取向选；纯音频的变体同 `Best`，在有别的变体时不考虑。分辨率高的总在前，同一分辨率的按 `order`；
+        有没写 RESOLUTION 的（分辨率比不了）时都只比带宽；都相同时取靠后的
         """
         __match_args__ = ("max_height", "order",)
         @property
         def max_height(self) -> typing.Optional[builtins.int]:
             r"""
-            分辨率短边的上限，像素（如 1080；竖屏视频也按短边比）。写了 RESOLUTION 的都超过时取其中短边最小的；有写了
-            的就不考虑没写的，都没写时不起作用。None 不限
+            分辨率短边的上限，像素（如 1080；竖屏视频也按短边比）。写了 RESOLUTION 的都超过时取其中短边最小的；有写
+            了的就不考虑没写的，都没写时不起作用。None 不限
             """
         @property
         def order(self) -> VariantOrder.Quality | VariantOrder.Compatibility:
@@ -5111,9 +5119,9 @@ class VariantInfo:
         引用的字幕组（SUBTITLES 属性）；没有时为 None
         """
     @property
-    def frame_rate(self) -> typing.Optional[builtins.int]:
+    def frame_rate(self) -> typing.Optional[builtins.float]:
         r"""
-        FRAME-RATE，千分之一帧每秒（如 29970）；来源没写或写得不是数时为 None
+        FRAME-RATE，帧每秒（如 29.97），精确到千分之一；来源没写或写得不是数时为 None
         """
     @property
     def video_range(self) -> typing.Optional[builtins.str]:
@@ -5122,7 +5130,7 @@ class VariantInfo:
         """
     def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
     def __hash__(self) -> builtins.int: ...
-    def __new__(cls, *, index: builtins.int, bandwidth: typing.Optional[builtins.int], resolution: typing.Optional[Resolution], codecs: collections.abc.Sequence[builtins.str], audio_group: typing.Optional[builtins.str], key: VariantKey, subtitle_group: typing.Optional[builtins.str] = None, frame_rate: typing.Optional[builtins.int] = None, video_range: typing.Optional[builtins.str] = None) -> VariantInfo:
+    def __new__(cls, *, index: builtins.int, bandwidth: typing.Optional[builtins.int], resolution: typing.Optional[Resolution], codecs: collections.abc.Sequence[builtins.str], audio_group: typing.Optional[builtins.str], key: VariantKey, subtitle_group: typing.Optional[builtins.str] = None, frame_rate: typing.Optional[builtins.float] = None, video_range: typing.Optional[builtins.str] = None) -> VariantInfo:
         r"""
         各参数即同名属性。
         """
@@ -5367,9 +5375,9 @@ class WorkDirProblem:
     @typing.final
     class TracksMismatch(WorkDirProblem):
         r"""
-        来源的轨道（所选变体、有无独立音频）与记录的不同；地址的种类与记录的不同（原来是主播放列表、这次是某一档
-        的媒体播放列表，或反过来）也是这样，换回同类的地址，或重新选轨（`JobRequest.reselect`，此时只在有无独立音频
-        不同时报）
+        来源的轨道（所选变体、有无独立音频）或 `JobRequest.audio_only` 与记录的不同；地址的种类与记录的不同（原来是
+        主播放列表、这次是某一档的媒体播放列表，或反过来）也是这样，换回同类的地址，或重新选轨
+        （`JobRequest.reselect`，此时只在有无独立音频不同时报）
         """
         __match_args__ = ()
         def __new__(cls) -> WorkDirProblem.TracksMismatch: ...
@@ -5377,9 +5385,8 @@ class WorkDirProblem:
     @typing.final
     class PlanChanged(WorkDirProblem):
         r"""
-        点播：播放列表的分片与记录的不一致（多为换了另一档或来源重新生成了分片），或要的是另一段（`JobRequest.clip`），已
-        下载的不能沿用，重新选轨也不行；
-        换一个任务目录，或放弃任务（`Engine.discard`）
+        点播：播放列表的分片与记录的不一致（多为换了另一档或来源重新生成了分片），或要的是另一段
+        （`JobRequest.clip`），已下载的不能沿用，重新选轨也不行；换一个任务目录，或放弃任务（`Engine.discard`）
         """
         __match_args__ = ()
         def __new__(cls) -> WorkDirProblem.PlanChanged: ...

@@ -6,7 +6,7 @@ use hs_m3u8_core as core;
 use pyo3::prelude::*;
 use pyo3_stub_gen::derive::gen_stub_pymethods;
 
-use crate::convert::{Count, Seq};
+use crate::convert::{Count, FrameRate, Seq};
 use crate::error::invalid_input;
 use crate::record::{record, variants};
 use crate::report::FetchFailure;
@@ -42,8 +42,8 @@ record! {
         pub key: VariantKey,
         /// 引用的字幕组（SUBTITLES 属性）；没有时为 None
         pub subtitle_group: Option<String> = None,
-        /// FRAME-RATE，千分之一帧每秒（如 29970）；来源没写或写得不是数时为 None
-        pub frame_rate: Option<u32> = None,
+        /// FRAME-RATE，帧每秒（如 29.97），精确到千分之一；来源没写或写得不是数时为 None
+        pub frame_rate: Option<FrameRate> = None,
         /// VIDEO-RANGE 原样，如 `SDR`、`HLG`、`PQ`；来源没写时为 None，即 SDR
         pub video_range: Option<String> = None,
     }
@@ -230,8 +230,8 @@ record! {
         pub muxed_audio: bool,
         /// 字幕，按选的顺序
         pub subtitles: Seq<SubtitleInfo>,
-        /// 选到而没选上的字幕，原因见各自的 `support`：按 `SubtitleChoice.Default`、`SubtitleChoice.All` 自动选到而格式不支持的；
-        /// 探测时另有读不了的与点名而格式不支持的（开始任务时这两种使任务失败）
+        /// 选到而没选上的字幕，原因见各自的 `support`：按 `SubtitleChoice.Default`、`SubtitleChoice.All` 自动选到而格式
+        /// 不支持的；探测时另有读不了的与点名而格式不支持的（开始任务时这两种使任务失败）
         pub skipped_subtitles: Seq<SubtitleInfo>,
     }
 }
@@ -369,7 +369,7 @@ impl From<core::VariantInfo> for VariantInfo {
             audio_group: v.audio_group,
             key: v.key.into(),
             subtitle_group: v.subtitle_group,
-            frame_rate: v.frame_rate,
+            frame_rate: v.frame_rate.map(FrameRate),
             video_range: v.video_range,
         }
     }

@@ -96,7 +96,7 @@ from hs_m3u8 import AudioChoice, Clip, JobRequest, OutputOptions, Preference, So
 
 preference = Preference(
     variant=VariantChoice.Preferred(max_height=1080),
-    audio=AudioChoice.FirstLanguage(["zh", "en"]),  # 有中文要中文，没有要英文，都没有用默认的
+    audio=AudioChoice.PreferFirstLanguage(["zh", "en"]),  # 有中文要中文，没有要英文，都没有用默认的
 )
 request = JobRequest(
     Source("https://example.com/master.m3u8", preference=preference),

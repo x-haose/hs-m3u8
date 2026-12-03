@@ -16,11 +16,11 @@ use crate::report::Leftover;
 use crate::request::{JobRequest, OutputOptions, Source, Unsettled};
 use crate::runtime::{self, Owned};
 
-/// 下载引擎：所有任务共用一个在途请求上限。异步方法返回协程，在 asyncio 事件循环里 await（在别处驱动时抛
-/// `RuntimeError`，不开始操作）；协程被取消时的处理见各方法。只能在建立它的进程里使用：fork 出的子进程要另建，
-/// 不占着 fork 时正在运行的任务所用的任务目录；macOS 上导入本库之后 fork 出的子进程不能使用本库（系统框架在 fork
-/// 之后不可用），开始操作时抛 `RuntimeError`，要用 multiprocessing 的 spawn 方式。在 atexit 处理里第一次导入本库时，
-/// 退出前不会关闭运行时，那样开始的任务要在处理返回前等它结束。
+/// 下载引擎：所有任务共用一个在途请求上限与一个总的下载速度上限（默认不限，见 `set_speed_limit`）。异步方法返回协程，在
+/// asyncio 事件循环里 await（在别处驱动时抛 `RuntimeError`，不开始操作）；协程被取消时的处理见各方法。只能在建立它的进
+/// 程里使用：fork 出的子进程要另建，不占着 fork 时正在运行的任务所用的任务目录；macOS 上导入本库之后 fork 出的子进程不
+/// 能使用本库（系统框架在 fork 之后不可用），开始操作时抛 `RuntimeError`，要用 multiprocessing 的 spawn 方式。在 atexit
+/// 处理里第一次导入本库时，退出前不会关闭运行时，那样开始的任务要在处理返回前等它结束。
 ///
 /// `max_requests`：所有点播任务合计同时在途的 key、分片与 init 段请求数，至少 1，默认为每个任务默认并发的四倍；所有直播
 /// 任务的 key 与分片另有同样大小的一份，不与点播共用（直播排在大批下载之后时分片会滑出窗口）。播放列表与刷新时拉的 init
@@ -80,11 +80,11 @@ impl Engine {
 
     /// 所有任务合计的下载速度上限，字节每秒，至少 1；None（默认）不限。随时可改，对在途的请求立即生效。
     ///
-    /// 限的是点播的分片；任务另有自己的上限时（`JobRequest.speed_limit`）两个都满足。播放列表、key 与 init 段计入速度但不
-    /// 等。直播的分片也不等，由其他任务让出速度：等久了会滑出窗口、永久缺失。直播的码率超过上限时其他任务几乎停下。
+    /// 限的是点播的分片；任务另有自己的上限时（`JobRequest.speed_limit`）两个都满足。播放列表、key 与 init 段计入速度但
+    /// 不等。直播的分片也不等，由其他任务让出速度：等久了会滑出窗口、永久缺失。直播的码率超过上限时其他任务几乎停下。
     ///
-    /// 限得低时新发的请求会少于任务的并发数（每个任务至少一个），让每个连接的速度不低到被服务器断开。已在传的连接不减，每
-    /// 个至少半分钟读一次，所以突然调低后的一段时间里速度会超过上限。
+    /// 限得低时新发的请求会少于任务的并发数（每个任务至少一个），让每个连接的速度不低到被服务器断开。已在传的连接不减，
+    /// 每个至少半分钟读一次，所以突然调低后的一段时间里速度会超过上限。
     fn set_speed_limit(&self, limit: Option<Positive<NonZeroU64>>) -> PyResult<()> {
         self.inner
             .get("Engine")?
@@ -130,7 +130,7 @@ impl Engine {
     /// 参数错误立即抛出。目录里是点播的下载时抛 `WorkDirError`（`WorkDirProblem.NotLiveRecording`；点播用同样的请求
     /// 再次运行即可续传）；没有可合并的分片时抛 `NothingRecordedError`。结果的 `LiveReport.end` 为 None。录到了字幕时
     /// 按 `OutputOptions.subtitles` 处理（默认封进合并文件）；既不封进、也不另存、又没有本地 HLS 输出时 `Job.wait` 抛
-    /// `InvalidInputError`。
+    /// `InvalidInputError`；录的是只要音频（`JobRequest.audio_only`）而输出有本地 HLS 时同样。
     fn merge_recorded(&self, py: Python<'_>, output: OutputOptions) -> PyResult<Job> {
         let engine = self.inner.get("Engine")?;
         start_job(py, || engine.merge_recorded(output.to_core()), None)

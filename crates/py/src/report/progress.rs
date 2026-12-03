@@ -62,7 +62,8 @@ record! {
         /// 失败，可改存 MKV 或只输出本地HLS 再合并。点播（下载各组的第一个分片后核对，放不进时任务直接失败）与不输出合
         /// 并文件时为 None
         pub mp4_unsupported: Option<Mp4Unsupported>,
-        /// 各轨的进度，按轨号（第 0 条为所选变体，其后依次是各独立音频、各字幕，同 `Selected`）；解析完成前为空
+        /// 各轨的进度，按轨号（第 0 条为所选变体，其后依次是各独立音频、各字幕；只要音频而有独立音频时没有变体，同
+        /// `Selected`）；解析完成前为空
         pub tracks: Seq<TrackProgress>,
     }
 }

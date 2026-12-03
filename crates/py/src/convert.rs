@@ -9,7 +9,7 @@ use hs_m3u8_core::Url;
 use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyMapping, PyString, PyTuple};
+use pyo3::types::{PyFloat, PyMapping, PyString, PyTuple};
 use pyo3_stub_gen::{PyStubType, TypeInfo};
 
 use crate::error::{invalid_input, to_pyerr};
@@ -324,6 +324,42 @@ impl<T: PyStubType> PyStubType for Count<T> {
 
     fn type_input() -> TypeInfo {
         T::type_input()
+    }
+}
+
+/// 帧率：内部为千分之一帧每秒（可比较、可哈希），Python 侧为帧每秒的 `float`；传入的为负、不是数或太大时抛
+/// `InvalidInputError`。
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct FrameRate(pub(crate) u32);
+
+impl FromPyObject<'_, '_> for FrameRate {
+    type Error = PyErr;
+
+    fn extract(object: Borrowed<'_, '_, PyAny>) -> PyResult<Self> {
+        let millis = (object.extract::<f64>()? * 1000.0).round();
+        if (0.0..=f64::from(u32::MAX)).contains(&millis) {
+            return Ok(FrameRate(millis as u32));
+        }
+        Err(invalid_input(
+            object.py(),
+            format!("帧率不合法：{}", object.repr()?),
+        ))
+    }
+}
+
+impl<'py> IntoPyObject<'py> for &FrameRate {
+    type Target = PyFloat;
+    type Output = Bound<'py, PyFloat>;
+    type Error = std::convert::Infallible;
+
+    fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
+        Ok(PyFloat::new(py, f64::from(self.0) / 1000.0))
+    }
+}
+
+impl PyStubType for FrameRate {
+    fn type_output() -> TypeInfo {
+        f64::type_output()
     }
 }
 

@@ -84,10 +84,10 @@ record! {
     @custom_new
     /// 直播的录制方式。
     ///
-    /// 录制从当前播放列表里的分片开始（从哪个起见 `from_end`），按 RFC 8216 6.3.4 的节奏刷新，直到所有轨出现 EXT-X-ENDLIST、调用
-    /// `Job.stop`、各轨都录满 `max_duration`、任一轨停滞，或录的不止一条轨时某条轨的播放列表前后接不上（序号回退、
-    /// 同一序号换了分片；只录一条轨时另起会话接着录，见 `NewSession`）。结束后把已拉到的播放列表处理完、已列出的分片
-    /// 下完再合并，结束原因见 `LiveEnd`。
+    /// 录制从当前播放列表里的分片开始（从哪个起见 `from_end`），按 RFC 8216 6.3.4 的节奏刷新，直到所有轨出现
+    /// EXT-X-ENDLIST、调用 `Job.stop`、各轨都录满 `max_duration`、任一轨停滞，或录的不止一条轨时某条轨的播放列表前后接
+    /// 不上（序号回退、同一序号换了分片；只录一条轨时另起会话接着录，见 `NewSession`）。结束后把已拉到的播放列表处理
+    /// 完、已列出的分片下完再合并，结束原因见 `LiveEnd`。
     ///
     /// 停滞：任一轨持续 `stall_timeout` 没有录到新分片（有分片还在排队或下载时不算；一份播放列表列出的新分片全是来源标
     /// 了 EXT-X-GAP 的也不算：直播还在，只是这段没有内容）。结论依据那之后各轨的刷新结果（请求在途的，察觉停滞后再等一
@@ -112,9 +112,9 @@ record! {
         pub max_duration: Option<Duration>,
         /// 停滞判定的时长，默认 60 秒，不能为 0；实际至少等三个目标时长
         pub stall_timeout: Duration,
-        /// 新开始的录制从当前播放列表的末尾往回这么久开始，取整到分片（往多了取）；至少录最新的一个分片，比播放列表长时从
-        /// 最早的录起。None 从最早的分片开始：服务器还保留着的都录。续录（任务目录里已有录到的分片）时不看：接着录，还没
-        /// 录到的轨从已录的轨当初的起点起
+        /// 新开始的录制从当前播放列表的末尾往回这么久开始，取整到分片（往多了取）；至少录最新的一个分片，比播放列表长时
+        /// 从最早的录起。None 从最早的分片开始：服务器还保留着的都录。续录（任务目录里已有录到的分片）时不看：接着录，
+        /// 还没录到的轨从已录的轨当初的起点起
         pub from_end: Option<Duration>,
     }
 }
@@ -194,12 +194,12 @@ record! {
 #[gen_stub_pymethods]
 #[pymethods]
 impl Clip {
-    /// 各参数即同名属性；为负时抛 `InvalidInputError`。
+    /// 各参数即同名属性；`start` 为 None 时从开头起，为负时抛 `InvalidInputError`。
     #[new]
-    #[pyo3(signature = (*, start, end = None))]
-    fn new(start: Span, end: Option<Span>) -> Self {
+    #[pyo3(signature = (*, start = None, end = None))]
+    fn new(start: Option<Span>, end: Option<Span>) -> Self {
         Clip {
-            start: start.0,
+            start: start.map_or(Duration::ZERO, |span| span.0),
             end: end.map(|span| span.0),
         }
     }
@@ -228,18 +228,19 @@ pub struct JobRequest {
     pub concurrency: Positive<NonZeroUsize>,
     /// 直播的录制方式；None 时遇到直播抛 `LiveNotEnabledError`
     pub live: Option<LiveOptions>,
-    /// 本任务的下载速度上限，字节每秒，至少 1；None 不限。限的是分片，直播的也限：低于码率时分片会滑出窗口、永久缺失。运
-    /// 行中用 `Job.set_speed_limit` 改；引擎另有总上限，见 `Engine.set_speed_limit`
+    /// 本任务的下载速度上限，字节每秒，至少 1；None 不限。限的是分片，直播的也限：低于码率时分片会滑出窗口、永久缺失。
+    /// 运行中用 `Job.set_speed_limit` 改；引擎另有总上限，见 `Engine.set_speed_limit`
     pub speed_limit: Option<Positive<NonZeroU64>>,
-    /// 点播只要这一段，时刻按播放列表声明的时长累计；None 要全部。只下与它重叠的分片，进度的总数与时长也只算它们；要合并
-    /// 文件、而开头没有够早的关键帧时往前多取几个。合并文件再裁到不晚于起点的最近一个关键帧，末尾可能多出几帧，实际的起止见
-    /// `MediaReport.clip`。本地 HLS 按整个分片，不裁；只输出本地 HLS 时不往前多取，分片不以关键帧开头的来源开头几秒可能没
-    /// 有画面。终点不晚于起点、起点在内容结束之后、来源是直播时抛 `InvalidInputError`，后两种要拉了播放列表才知道，经
-    /// `Job.wait` 抛出。续传要给同一段，任务目录里有另一段已完成的分片时抛 `WorkDirError`（`WorkDirProblem.PlanChanged`）
+    /// 点播只要这一段，时刻按播放列表声明的时长累计；None 要全部。只下与它重叠的分片，进度的总数与时长也只算它们；要合
+    /// 并文件、而开头没有够早的关键帧时往前多取几个。合并文件再裁到不晚于起点的最近一个关键帧，末尾可能多出几帧，实际的
+    /// 起止见 `MediaReport.clip`。本地 HLS 按整个分片，不裁；只输出本地 HLS 时不往前多取，分片不以关键帧开头的来源开头
+    /// 几秒可能没有画面。终点不晚于起点、起点在内容结束之后、来源是直播时抛 `InvalidInputError`，后两种要拉了播放列表才
+    /// 知道，经 `Job.wait` 抛出。续传要给同一段，任务目录里有另一段已完成的分片时抛 `WorkDirError`
+    /// （`WorkDirProblem.PlanChanged`）
     pub clip: Option<Clip>,
-    /// 只要音频：有独立音频时只下它，不下视频分片；音频混在视频里时照样下那些分片，合并文件只写音频（不改选纯音频的变体，
-    /// 它的音质通常更低，要它时点名选）。只能输出合并文件，有本地 HLS 输出或选轨偏好不要音频时抛 `InvalidInputError`。与任
-    /// 务目录记录的不同时抛 `WorkDirError`（`WorkDirProblem.TracksMismatch`）
+    /// 只要音频：有独立音频时只下它，不下视频分片；音频混在视频里时照样下那些分片，合并文件只写音频（不改选纯音频的变
+    /// 体，它的音质通常更低，要它时点名选）。只能输出合并文件，有本地 HLS 输出或选轨偏好不要音频时抛
+    /// `InvalidInputError`。与任务目录记录的不同时抛 `WorkDirError`（`WorkDirProblem.TracksMismatch`）
     pub audio_only: bool,
     /// 任务目录里有已完成的分片时按这次的选轨偏好重新选轨，不按记录找回，选轨偏好与记录的不同也不报错。用于选的仍是同一
     /// 内容而记录找不回、或偏好的写法变了（如重新探测后再选）；换清晰度另开任务目录。选出的轨与记录的身份不同时（含来源
