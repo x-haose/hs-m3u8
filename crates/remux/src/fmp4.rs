@@ -29,7 +29,7 @@ pub(crate) struct BoxHeader {
 
 impl BoxHeader {
     /// 在 `data`（这个 box 所在的文件）里的内容：头之后到 box 末尾。
-    fn body<'a>(&self, data: &'a [u8]) -> &'a [u8] {
+    pub(crate) fn body<'a>(&self, data: &'a [u8]) -> &'a [u8] {
         &data[(self.at + self.head) as usize..(self.at + self.size) as usize]
     }
 }
@@ -153,13 +153,13 @@ pub fn trex_sample_sizes(init: &[u8]) -> Result<HashMap<u32, u32>, Problem> {
 
 /// 顶层 box 的遍历：数据的字节数，从头起首尾相接的完整的 box，与之后凑不成完整 box 的原因（恰好铺满到末尾时为
 /// None）。
-struct Walk {
+pub(crate) struct Walk {
     len: u64,
-    boxes: Vec<BoxHeader>,
+    pub(crate) boxes: Vec<BoxHeader>,
     rest: Option<Problem>,
 }
 
-fn walk(reader: &mut (impl Read + Seek)) -> io::Result<Walk> {
+pub(crate) fn walk(reader: &mut (impl Read + Seek)) -> io::Result<Walk> {
     let len = reader.seek(SeekFrom::End(0))?;
     let mut boxes = Vec::new();
     let mut at = 0;
@@ -250,7 +250,7 @@ fn header(bytes: &[u8], room: u64) -> Option<Header> {
 }
 
 /// `body`（一个 box 的内容）里首尾相接、恰好铺满的子 box 的类型与内容；没铺满时为 None。
-fn children(mut body: &[u8]) -> Option<Vec<([u8; 4], &[u8])>> {
+pub(crate) fn children(mut body: &[u8]) -> Option<Vec<([u8; 4], &[u8])>> {
     let mut found = Vec::new();
     while !body.is_empty() {
         let header = header(body, body.len() as u64)?;
@@ -265,7 +265,7 @@ fn children(mut body: &[u8]) -> Option<Vec<([u8; 4], &[u8])>> {
 }
 
 /// `children` 里类型为 `kind` 的子 box 的内容。
-fn of_kind<'a>(
+pub(crate) fn of_kind<'a>(
     children: Vec<([u8; 4], &'a [u8])>,
     kind: &'a [u8; 4],
 ) -> impl Iterator<Item = &'a [u8]> {
@@ -383,17 +383,17 @@ fn trun(body: &[u8], fragment: &Fragment, moof_at: u64) -> Result<u64, Problem> 
 }
 
 /// 依次读一个 box 的内容里的字段；不够读时为所在顶层 box（从 `at` 起）的 [`Problem::Malformed`]。
-struct Fields<'a> {
+pub(crate) struct Fields<'a> {
     rest: &'a [u8],
     at: u64,
 }
 
 impl<'a> Fields<'a> {
-    fn new(body: &'a [u8], at: u64) -> Self {
+    pub(crate) fn new(body: &'a [u8], at: u64) -> Self {
         Fields { rest: body, at }
     }
 
-    fn take(&mut self, len: usize) -> Result<&'a [u8], Problem> {
+    pub(crate) fn take(&mut self, len: usize) -> Result<&'a [u8], Problem> {
         let (taken, rest) = self
             .rest
             .split_at_checked(len)
@@ -402,7 +402,7 @@ impl<'a> Fields<'a> {
         Ok(taken)
     }
 
-    fn u32(&mut self) -> Result<u32, Problem> {
+    pub(crate) fn u32(&mut self) -> Result<u32, Problem> {
         let bytes = self.take(4)?;
         Ok(u32::from_be_bytes(bytes.try_into().expect("切片长 4")))
     }

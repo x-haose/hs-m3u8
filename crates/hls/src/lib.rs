@@ -14,7 +14,7 @@ mod master;
 mod media;
 mod select;
 
-pub use codecs::{CodecKind, codec_family};
+pub use codecs::{CodecKind, codec_family, is_image_subtitle};
 pub use key::{RenditionKey, VariantKey};
 pub use master::{MasterPlaylist, Rendition, RenditionKind, Resolution, Variant};
 pub use media::{

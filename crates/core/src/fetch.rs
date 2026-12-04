@@ -20,6 +20,7 @@ use crate::error::{corrupt_fmp4, io_error};
 use crate::hooks::{HookKind, Hooks, Purpose, run_hook};
 use crate::http::{Http, Permit};
 use crate::request::KeyOverride;
+use crate::subtitles::to_webvtt;
 use crate::verify::{Container, ContentError, check, decrypt_failure};
 use crate::workdir::{self, SegmentName, WorkDir};
 use crate::{Error, Progress};
@@ -62,7 +63,7 @@ struct Ctx {
     key_override: Option<KeyOverride>,
     /// 分片与 key 的请求占哪一份引擎名额
     permit: Permit,
-    /// 按轨号：这条轨是字幕（分片按 WebVTT 校验）
+    /// 按轨号：这条轨是字幕（分片换成 WebVTT）
     subtitles: Vec<bool>,
     keys: Mutex<Keys>,
 }
@@ -111,7 +112,7 @@ pub(crate) struct Fetcher {
 }
 
 impl Fetcher {
-    /// `dir` 为任务目录：各项的 init 段在其中，记录的选轨定下哪些轨是字幕（分片按 WebVTT 校验）；`permit` 为分片与 key
+    /// `dir` 为任务目录：各项的 init 段在其中，记录的选轨定下哪些轨是字幕（分片换成 WebVTT）；`permit` 为分片与 key
     /// 的请求占哪一份引擎名额（点播的或直播的，见 [`crate::Engine::new`]）。
     pub(crate) fn new(
         http: Arc<Http>,
@@ -320,7 +321,7 @@ async fn run(ctx: Arc<Ctx>, item: Item, cancel: CancellationToken) -> Finished {
 }
 
 /// 拉取分片，经 `on_segment` 回调后解密（有自定义的 key、IV 时用它们）并校验内容（见 [`check`]，`init` 见 [`Item`]；解
-/// 密失败见 [`decrypt_failure`]）。请求、回调、解密与校验作为一次尝试，没写完的与请求的临时故障一起重试。来源标了
+/// 密失败见 [`decrypt_failure`]），字幕换成 WebVTT（见 [`to_webvtt`]）。请求、回调、解密与校验作为一次尝试，没写完的与请求的临时故障一起重试。来源标了
 /// EXT-X-GAP 的分片不取（RFC 8216 4.4.4.7），交到这里是本库的错误。
 async fn fetch_segment(
     ctx: &Ctx,
@@ -337,19 +338,19 @@ async fn fetch_segment(
         }
         None => None,
     };
-    let container = &match init {
-        Some(path) => Container::Fmp4 {
-            trex: stored_trex(&ctx.work_dir, path).await?,
-        },
-        None if *ctx
-            .subtitles
-            .get(track)
-            .expect("分片的轨号在选轨的轨数以内") =>
-        {
-            Container::WebVtt
+    let is_subtitle = *ctx
+        .subtitles
+        .get(track)
+        .expect("分片的轨号在选轨的轨数以内");
+    let (init, container) = match init {
+        Some(path) => {
+            let (init, trex) = stored_init(&ctx.work_dir, path).await?;
+            (Some(init), Container::Fmp4 { trex })
         }
-        None => Container::Standalone,
+        None if is_subtitle => (None, Container::Text),
+        None => (None, Container::Standalone),
     };
+    let (init, container) = (init.as_deref(), &container);
     ctx.http
         .retrying(Purpose::Segment, &segment.uri, cancel, || async move {
             let response = ctx
@@ -376,6 +377,9 @@ async fn fetch_segment(
                 None => data,
             };
             check(&mut data, container).map_err(content)?;
+            if is_subtitle {
+                data = to_webvtt(data, init, segment.local_offset_us).map_err(content)?;
+            }
             Ok(data)
         })
         .await
@@ -410,13 +414,15 @@ fn nonempty(body: Vec<u8>, url: &Url) -> Result<Vec<u8>, Error> {
     Ok(body)
 }
 
-/// 任务目录 `work_dir` 里的 init 段 `path` 里各轨的默认样本长度（见 [`fmp4::trex_sample_sizes`]）。init 段落盘前校验
-/// 过，解析不了即目录里的文件被改动过。
-async fn stored_trex(work_dir: &Path, path: &Path) -> Result<HashMap<u32, u32>, Error> {
+/// 任务目录 `work_dir` 里的 init 段 `path` 与其中各轨的默认样本长度（见 [`fmp4::trex_sample_sizes`]）。init 段落盘前校验过，解析
+/// 不了即目录里的文件被改动过。
+async fn stored_init(work_dir: &Path, path: &Path) -> Result<(Vec<u8>, HashMap<u32, u32>), Error> {
     let init = tokio::fs::read(path)
         .await
         .map_err(io_error("读取", path))?;
-    fmp4::trex_sample_sizes(&init).map_err(|problem| corrupt_fmp4(work_dir, path, problem))
+    let trex = fmp4::trex_sample_sizes(&init);
+    let trex = trex.map_err(|problem| corrupt_fmp4(work_dir, path, problem))?;
+    Ok((init, trex))
 }
 
 /// 取 key：在缓存里的地址只拉取一次（见 [`Keys`]），同一地址正在拉取时等那次请求（它可能占着别的名额）。请求占

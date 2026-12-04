@@ -39,7 +39,7 @@ pub struct WebVtt {
     pub skipped: usize,
 }
 
-/// 内容不是能用的 WebVTT 字幕分片。
+/// 内容不是能用的字幕分片。
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
     #[error("字幕不是 UTF-8 文本")]
@@ -49,6 +49,10 @@ pub enum Error {
     /// 只记原因，不带原文
     #[error("X-TIMESTAMP-MAP 无法解析：{0}")]
     TimestampMap(&'static str),
+    #[error("TTML 无法解析：{0}")]
+    Ttml(String),
+    #[error("fMP4 里的 WebVTT 样本不完整")]
+    Wvtt,
 }
 
 /// 解析一个 WebVTT 文件（可带 UTF-8 BOM，换行可为 CRLF、CR 或 LF）。

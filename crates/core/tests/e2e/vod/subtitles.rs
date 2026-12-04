@@ -65,12 +65,12 @@ fn put_tracks(server: &Server, ja_missing: bool) {
          #EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"简体\",LANGUAGE=\"zh-Hans\",URI=\"zh.m3u8\"\n\
          #EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"English\",LANGUAGE=\"en\",DEFAULT=YES,URI=\"en.m3u8\"\n\
          #EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"日本語\",LANGUAGE=\"ja\",URI=\"ja.m3u8\"\n\
-         #EXT-X-STREAM-INF:BANDWIDTH=200000,RESOLUTION=320x180,CODECS=\"avc1.64000c,mp4a.40.2,wvtt\",AUDIO=\"aud\",SUBTITLES=\"subs\"\n\
+         #EXT-X-STREAM-INF:BANDWIDTH=200000,RESOLUTION=320x180,CODECS=\"avc1.64000c,mp4a.40.2,stpp.ttml.im1i\",AUDIO=\"aud\",SUBTITLES=\"subs\"\n\
          v.m3u8\n",
     );
 }
 
-/// 探测读字幕组里每一条的媒体播放列表：fMP4 的标为格式不支持，取不到的如实给出，都不让探测失败；默认选到的 fMP4 字幕
+/// 探测读字幕组里每一条的媒体播放列表：图形字幕标为格式不支持，取不到的如实给出，都不让探测失败；默认选到的图形字幕
 /// 下不了，列为跳过。
 #[tokio::test(flavor = "multi_thread")]
 async fn probe_reports_which_subtitles_can_be_downloaded() {
@@ -88,7 +88,7 @@ async fn probe_reports_which_subtitles_can_be_downloaded() {
     assert_eq!(
         support[1],
         SubtitleSupport::Unsupported(SubtitleFormat::Fmp4 {
-            codecs: vec!["wvtt".into()]
+            codecs: vec!["stpp.ttml.im1i".into()]
         })
     );
     assert!(
@@ -150,7 +150,7 @@ fn srt_starts(path: &std::path::Path) -> Vec<u64> {
         .collect()
 }
 
-/// 选全部音频与字幕，输出 MKV 与本地 HLS、另存 SRT：fMP4 的那条字幕跳过，合并文件里两路音频、两路字幕（跨片重复的 cue
+/// 选全部音频与字幕，输出 MKV 与本地 HLS、另存 SRT：图形字幕那条跳过，合并文件里两路音频、两路字幕（跨片重复的 cue
 /// 只留一条）；SRT 里各 cue 的间隔与原文相同、起点按画面的起点平移；本地 HLS 的主播放列表列出两条音频、两条字幕；进度
 /// 按轨分开，字幕不计入合计。
 #[tokio::test(flavor = "multi_thread")]

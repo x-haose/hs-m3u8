@@ -52,6 +52,12 @@ pub fn webvtt(cues: &[Cue]) -> String {
     out
 }
 
+/// WebVTT 头部的 X-TIMESTAMP-MAP 行（不带换行），见 [`crate::TimestampMap`]。
+pub fn timestamp_map(mpegts: u64, local_us: i64) -> String {
+    let local = clock(local_us, '.');
+    format!("X-TIMESTAMP-MAP=LOCAL:{local},MPEGTS:{mpegts}")
+}
+
 /// `HH:MM:SS<sep>mmm`；`us` 为输出时间线上的时刻，不为负。
 fn clock(us: i64, sep: char) -> String {
     let ms = u64::try_from(us).expect("输出时间线上的时刻不为负") / 1000;

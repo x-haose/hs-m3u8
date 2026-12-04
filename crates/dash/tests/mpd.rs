@@ -196,6 +196,23 @@ fn periods_join_when_their_timelines_continue() {
     assert_eq!(low.last().unwrap().0, "a/ad-low/3");
 }
 
+/// 字幕文件里的时刻 0 是 Period 的起点，即画面的时间线上写明的那一刻。
+#[test]
+fn subtitle_files_start_with_the_period() {
+    let presentation = vod(
+        "<AdaptationSet mimeType=\"video/mp4\"><Representation id=\"v\">\
+         <SegmentTemplate media=\"$Number$\" duration=\"5\" presentationTimeOffset=\"100\"/></Representation></AdaptationSet>\
+         <AdaptationSet mimeType=\"text/vtt\"><Representation id=\"s\"><BaseURL>s.vtt</BaseURL></Representation></AdaptationSet>",
+    );
+    let track = presentation.master.renditions[0].uri.clone().unwrap();
+    let media = presentation.media(&track, &HashMap::new()).unwrap();
+    let [subtitle] = &media.segments[..] else {
+        panic!("应是一个文件");
+    };
+    assert_eq!(subtitle.duration_us, 10_000_000);
+    assert_eq!(subtitle.local_offset_us, 100_000_000);
+}
+
 /// 直播按时钟推算：时移窗口里、已整个生成的分片；序号为起点的毫秒数，过一会儿再拉时同一片的不变。
 #[test]
 fn live_templates_list_what_the_clock_says_is_available() {

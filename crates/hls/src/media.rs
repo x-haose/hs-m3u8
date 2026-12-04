@@ -45,6 +45,8 @@ pub struct Segment {
     pub init: Option<InitSection>,
     /// 标了 EXT-X-GAP：来源说这一片没有内容，不要去取（RFC 8216 4.4.4.7）
     pub gap: bool,
+    /// 字幕分片里的时刻 0 在媒体时间线上的位置，微秒。HLS 写在分片里（X-TIMESTAMP-MAP），为 0；DASH 的由清单算出
+    pub local_offset_us: i64,
 }
 
 /// 分片的 AES-128 解密参数。
@@ -293,6 +295,7 @@ impl Parser<'_> {
             key,
             init: self.init.clone(),
             gap: std::mem::take(&mut self.pending.gap),
+            local_offset_us: 0,
             uri,
         });
         Ok(())

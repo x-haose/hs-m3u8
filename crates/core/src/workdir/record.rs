@@ -21,13 +21,14 @@ use crate::{JobType, WorkDirProblem};
 /// 文件任务记录加了 `identity_digest`（14 的读作没有），其余与 14 相同；16 的选轨记录可有多条音频与字幕
 /// （`selection` 加 `muxed_audio` 与 `subtitles`，`audio` 由单项改为列表，各项加 `default` 与 `forced`；15 及以前的读作
 /// 音频 0 或 1 条、没有字幕、没有音频时用变体里混着的、标志都为假），任务目录里轨道按变体、各音频、各字幕排；17 加了
-/// `audio_only`（16 及以前的读作假），其余与 16 相同。
+/// `audio_only`（16 及以前的读作假），其余与 16 相同；18 的字幕轨可以有 init 段，分片存成 WebVTT（17 及以前只有来源就是
+/// WebVTT 的，没有 init 段），其余与 17 相同。
 ///
 /// 兼容约定（outputs.json 同）：此后各版本的库读得了 1.0 起各发布版本写的任务目录（[`OLDEST_JOB_FORMAT_VERSION`] 起），
 /// 按记录的格式版本解释其中的内容；下游已发布的程序按提交号依赖 core 时，那个提交写的格式也算已发布（14 即是）。格式
 /// 版本比本库写的新，或比它旧（1.0 之前开发中的版本写的）时报 [`WorkDirProblem::UnsupportedVersion`]。各已发布版本的
 /// 样本在 tests/fixtures/workdir 下，发布后不再改动。
-pub(super) const JOB_FORMAT_VERSION: u32 = 17;
+pub(super) const JOB_FORMAT_VERSION: u32 = 18;
 
 /// 读得了的最旧的 job.json 格式版本：1.0 写的。
 const OLDEST_JOB_FORMAT_VERSION: u32 = 13;
@@ -926,7 +927,7 @@ mod tests {
         let bytes = encode_hls(&live, &[]);
         assert_eq!(
             String::from_utf8(bytes.clone()).unwrap(),
-            r#"{"kind":"live","format_version":17,"preference_digest":"ab","url_digest":"cd","selection":{"variant":{"key":{"attributes":{"bandwidth":2000,"resolution":[1280,720],"codecs":["avc1.640020","mp4a.40.2"],"audio_group":"aud","occurrence":1}},"bandwidth":2000,"resolution":[1280,720],"codecs":["avc1.640020"]},"muxed_audio":false,"audio":[{"key":{"stable":{"id":"Audio-37262","occurrence":0}},"name":"Eng\n\"lish\"","language":"en","default":true,"forced":false}],"subtitles":[{"key":{"stable":{"id":"sub-zh","occurrence":0}},"name":null,"language":"zh-Hans","default":false,"forced":true}]}}"#
+            r#"{"kind":"live","format_version":18,"preference_digest":"ab","url_digest":"cd","selection":{"variant":{"key":{"attributes":{"bandwidth":2000,"resolution":[1280,720],"codecs":["avc1.640020","mp4a.40.2"],"audio_group":"aud","occurrence":1}},"bandwidth":2000,"resolution":[1280,720],"codecs":["avc1.640020"]},"muxed_audio":false,"audio":[{"key":{"stable":{"id":"Audio-37262","occurrence":0}},"name":"Eng\n\"lish\"","language":"en","default":true,"forced":false}],"subtitles":[{"key":{"stable":{"id":"sub-zh","occurrence":0}},"name":null,"language":"zh-Hans","default":false,"forced":true}]}}"#
         );
         assert_eq!(decode(&bytes), Ok(hls(&live, &[])));
         // 尾部没录到的字幕轨有才写
@@ -961,7 +962,7 @@ mod tests {
         let bytes = encode_file(&file);
         assert_eq!(
             String::from_utf8(bytes.clone()).unwrap(),
-            r#"{"kind":"file","format_version":17,"url_digest":"cd","length":1099511627776,"etag":"\"x\"","last_modified":null,"identity_digest":"ef"}"#
+            r#"{"kind":"file","format_version":18,"url_digest":"cd","length":1099511627776,"etag":"\"x\"","last_modified":null,"identity_digest":"ef"}"#
         );
         assert_eq!(decode(&bytes), Ok(Recorded::File(file)));
         // 14 的文件任务记录没有内容身份
@@ -995,13 +996,13 @@ mod tests {
         assert_eq!(separate.audio.len(), 1);
         assert_eq!(separate.audio[0].language.as_deref(), Some("en"));
 
-        for found in [12, 18] {
+        for found in [12, 19] {
             assert_eq!(
                 decode(format!(r#"{{"kind":"vod","format_version":{found}}}"#).as_bytes()),
                 Err(WorkDirProblem::UnsupportedVersion {
                     file: "job.json",
                     found,
-                    supported: 17
+                    supported: 18
                 })
             );
         }

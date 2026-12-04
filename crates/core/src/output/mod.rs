@@ -186,12 +186,20 @@ impl Advance {
 /// 都生效（见 [`write_files`]）。写出的进度计入 `progress`（见 [`Progress::writing`]）。
 pub(crate) async fn write(
     dir: WorkDir,
-    content: Content,
+    mut content: Content,
     options: &ResolvedOutput,
     bytes: u64,
     cancel: &CancellationToken,
     progress: &watch::Sender<Progress>,
 ) -> Result<Output, Error> {
+    // 字幕分片存的都是 WebVTT，不用原来的 init 段
+    for group in &mut content.groups {
+        for (track, streams) in group.iter_mut().zip(&content.streams) {
+            if *streams == Streams::Subtitles {
+                track.init = None;
+            }
+        }
+    }
     let segments = content
         .groups
         .iter()

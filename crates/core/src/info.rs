@@ -107,7 +107,7 @@ pub enum SubtitleSupport {
     /// 没读它的媒体播放列表：不在所选变体的字幕组里（选不到），或没写 URI（不合 RFC 8216，选到时报错）；开始任务时只读选
     /// 到的，其余的也是这样
     NotRead,
-    /// 分段的 WebVTT 文本，下得了
+    /// 下得了：WebVTT 或 TTML，文本的或在 fMP4 里
     Supported,
     /// 本库不处理的格式：自动选到的跳过，点名的报 [`crate::Unsupported::SubtitleFormat`]
     Unsupported(SubtitleFormat),
@@ -129,11 +129,10 @@ pub enum SubtitleProblem {
 /// 本库不处理的字幕格式。
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SubtitleFormat {
-    /// 分片是 fMP4（有 EXT-X-MAP），里面是 WebVTT（wvtt）或 TTML（stpp）；`codecs` 为所选变体 CODECS 里的字幕编码，
-    /// 没写时为空
-    #[error("fMP4 里的字幕（{}）", if codecs.is_empty() { "CODECS 没写".to_owned() } else { codecs.join("、") })]
+    /// fMP4 里的图形字幕：里面是图片，没有文字；`codecs` 为所选变体 CODECS 里的字幕编码
+    #[error("fMP4 里的图形字幕（{}）", codecs.join("、"))]
     Fmp4 { codecs: Vec<String> },
-    /// 分片地址的扩展名表明不是 WebVTT 文本（如 `.ttml`、`.xml`、`.dfxp` 的 TTML）
+    /// 分片地址的扩展名是别的字幕文件的（如 `.srt`、`.ass`）
     #[error("扩展名为 {0} 的字幕文件")]
     Extension(String),
 }

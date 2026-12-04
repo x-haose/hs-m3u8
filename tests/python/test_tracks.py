@@ -72,7 +72,7 @@ def put_tracks(server: Server) -> None:
         '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="简体",LANGUAGE="zh-Hans",URI="zh.m3u8"\n'
         '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="English",LANGUAGE="en",DEFAULT=YES,URI="en.m3u8"\n'
         '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="日本語",LANGUAGE="ja",URI="ja.m3u8"\n'
-        '#EXT-X-STREAM-INF:BANDWIDTH=200000,RESOLUTION=320x180,CODECS="avc1.64000c,mp4a.40.2,wvtt",'
+        '#EXT-X-STREAM-INF:BANDWIDTH=200000,RESOLUTION=320x180,CODECS="avc1.64000c,mp4a.40.2,stpp.ttml.im1i",'
         'AUDIO="aud",SUBTITLES="subs"\nv.m3u8\n',
     )
 
@@ -94,7 +94,7 @@ def run(request: JobRequest) -> tuple[Output, Progress]:
 
 
 def test_probe_reports_which_subtitles_can_be_downloaded(server: Server) -> None:
-    """字幕组里每一条都读：fMP4 的标为格式不支持，取不到的给出原因，都不让探测失败；默认选到的 fMP4 字幕列为跳过。"""
+    """字幕组里每一条都读：图形字幕标为格式不支持，取不到的给出原因，都不让探测失败；默认选到的图形字幕列为跳过。"""
     put_tracks(server)
     preference = Preference(subtitles=SubtitleChoice.Default())
 
@@ -103,7 +103,7 @@ def test_probe_reports_which_subtitles_can_be_downloaded(server: Server) -> None
     assert result.master is not None
     support = [subtitle.support for subtitle in result.master.subtitles]
     assert support[0] == SubtitleSupport.Supported()
-    assert support[1] == SubtitleSupport.Unsupported(SubtitleFormat.Fmp4(("wvtt",)))
+    assert support[1] == SubtitleSupport.Unsupported(SubtitleFormat.Fmp4(("stpp.ttml.im1i",)))
     match support[2]:
         case SubtitleSupport.Unreadable(problem=SubtitleProblem.Fetch(failure=FetchFailure.Http())):
             pass

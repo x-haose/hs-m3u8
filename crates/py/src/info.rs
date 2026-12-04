@@ -190,12 +190,12 @@ variants! {
 variants! {
     /// 本库不处理的字幕格式。
     pub enum SubtitleFormat {
-        /// 分片是 fMP4（有 EXT-X-MAP），里面是 WebVTT（wvtt）或 TTML（stpp）
+        /// fMP4 里的图形字幕：里面是图片，没有文字
         Fmp4 {
-            /// 所选变体 CODECS 里的字幕编码；没写时为空
+            /// 所选变体 CODECS 里的字幕编码
             codecs: Seq<String>,
         },
-        /// 分片地址的扩展名表明不是 WebVTT 文本（如 `.ttml`、`.xml`、`.dfxp` 的 TTML）
+        /// 分片地址的扩展名是别的字幕文件的（如 `.srt`、`.ass`）
         Extension {
             /// 扩展名
             extension: String,

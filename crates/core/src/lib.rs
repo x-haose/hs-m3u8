@@ -1,5 +1,6 @@
-//! HLS 下载引擎：选轨、并发拉取分片、AES-128 解密与校验、可续传的任务目录、直播录制，输出为 MP4 或 Matroska、可直接播放
-//! 的本地 HLS 目录，或两者都要。另有单个文件的分段下载（[`Engine::start_file`]），与 HLS 共用客户端、引擎的请求名额、重
+//! HLS 与 DASH 下载引擎：选轨、并发拉取分片、AES-128 解密与校验、可续传的任务目录、直播录制，输出为 MP4 或 Matroska、可直
+//! 接播放的本地 HLS 目录，或两者都要。DASH 的清单（MPD）换成与 HLS 相同的模型：视频为变体，音频与字幕为 rendition，各
+//! Period 为不连续段，以下说 HLS 的都适用。另有单个文件的分段下载（[`Engine::start_file`]），与 HLS 共用客户端、引擎的请求名额、重
 //! 试与任务目录；先认出地址是播放列表、网页还是文件用 [`Engine::identify`]，按同样的请求设置取回一个小资源（如 tracker
 //! 列表）用 [`Engine::fetch`]，调用接口（如网盘的 JSON 接口，任何状态都拿回整个响应）用 [`Engine::call`]。
 //!
@@ -56,6 +57,7 @@ mod resolve;
 #[cfg(test)]
 mod scratch;
 mod selection;
+mod subtitles;
 mod verify;
 mod vod;
 mod volume;

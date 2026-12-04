@@ -4470,20 +4470,20 @@ class SubtitleFormat:
     @typing.final
     class Fmp4(SubtitleFormat):
         r"""
-        分片是 fMP4（有 EXT-X-MAP），里面是 WebVTT（wvtt）或 TTML（stpp）
+        fMP4 里的图形字幕：里面是图片，没有文字
         """
         __match_args__ = ("codecs",)
         @property
         def codecs(self) -> builtins.tuple[builtins.str, ...]:
             r"""
-            所选变体 CODECS 里的字幕编码；没写时为空
+            所选变体 CODECS 里的字幕编码
             """
         def __new__(cls, codecs: collections.abc.Sequence[builtins.str]) -> SubtitleFormat.Fmp4: ...
     
     @typing.final
     class Extension(SubtitleFormat):
         r"""
-        分片地址的扩展名表明不是 WebVTT 文本（如 `.ttml`、`.xml`、`.dfxp` 的 TTML）
+        分片地址的扩展名是别的字幕文件的（如 `.srt`、`.ass`）
         """
         __match_args__ = ("extension",)
         @property

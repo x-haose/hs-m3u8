@@ -34,3 +34,11 @@ pub fn codec_family(codec: &str) -> String {
         .unwrap_or_default()
         .to_ascii_lowercase()
 }
+
+/// 编码是图形字幕（IMSC 的图形配置，如 `stpp.ttml.im1i`）：里面是图片，没有文字。
+pub fn is_image_subtitle(codec: &str) -> bool {
+    let codec = codec.to_ascii_lowercase();
+    codec
+        .split(['.', '|'])
+        .any(|part| matches!(part, "im1i" | "im2i"))
+}

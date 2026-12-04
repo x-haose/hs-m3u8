@@ -3,7 +3,7 @@
 use std::ops::Range;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use hs_m3u8_hls::{CodecKind, Resolution, Url};
+use hs_m3u8_hls::{CodecKind, Resolution, Url, is_image_subtitle};
 use roxmltree::{Document, Node, ParsingOptions};
 
 use crate::segments::{self, Addressing};
@@ -314,10 +314,13 @@ fn read(levels: [Xml; 3], set: usize, base: &Url) -> Result<Result<Representatio
     }))
 }
 
-/// 内容的种类；不是视频、音频、字幕的（如缩略图）为 None。
+/// 内容的种类；不是视频、音频、字幕的（如缩略图）与图形字幕为 None。
 fn kind(content_type: Option<&str>, mime: &str, codecs: &[String]) -> Option<Kind> {
     let main = mime.split('/').next().unwrap_or_default();
     let subtitles = |codec: &String| CodecKind::of(codec) == CodecKind::Subtitles;
+    if codecs.iter().any(|c| is_image_subtitle(c)) {
+        return None;
+    }
     if mime == "application/ttml+xml" || codecs.iter().any(subtitles) {
         return Some(Kind::Subtitles);
     }

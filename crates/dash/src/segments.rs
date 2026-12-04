@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use hs_m3u8_hls::{ByteRange, InitSection, Segment, Url};
 use roxmltree::Node;
 
-use crate::mpd::{Period, Representation, child, children, join, line, malformed, number};
+use crate::mpd::{Kind, Period, Representation, child, children, join, line, malformed, number};
 use crate::{Error, Index};
 
 /// 一个 Period 里一条轨最多列出的分片数：每秒一片的直播录满一周也到不了；防止清单写错的重复次数把内存占满。
@@ -257,6 +257,16 @@ fn expand(template: &str, id: &str, bandwidth: Option<u64>, at: Option<(u64, u64
     text + rest
 }
 
+/// Period 的起点在 `representation` 的媒体时间线上的时刻，微秒。
+fn start_us(representation: &Representation) -> i64 {
+    let us = match &representation.addressing {
+        Addressing::Explicit(explicit) => explicit.micros(explicit.offset),
+        Addressing::Indexed { offset_us, .. } => *offset_us,
+        Addressing::Whole(_) => 0,
+    };
+    i64::try_from(us).unwrap_or(i64::MAX)
+}
+
 /// 列出 `representation` 在 `period` 里的分片，接在 `segments` 后面；`indexes` 见 [`crate::Presentation::media`]。时间线相接
 /// 的 Period 在边界上共用的分片只列一次。
 ///
@@ -268,6 +278,17 @@ pub(crate) fn list(
     indexes: &HashMap<Url, Index>,
     segments: &mut Vec<Segment>,
 ) -> Result<(), Error> {
+    // 字幕按自己的时间线写，画面的时间线可以从别处开始
+    let local_offset_us = if representation.kind == Kind::Subtitles {
+        let media = period.representations.iter();
+        let media = media
+            .filter(|r| r.kind != Kind::Subtitles)
+            .map(start_us)
+            .next();
+        media.unwrap_or(0) - start_us(representation)
+    } else {
+        0
+    };
     let mut push =
         |uri: &Url, byte_range, start_us: u64, duration_us, init: Option<InitSection>| {
             if let Some(last) = segments.last_mut()
@@ -287,6 +308,7 @@ pub(crate) fn list(
                 key: None,
                 init,
                 gap: false,
+                local_offset_us,
             });
         };
     match &representation.addressing {

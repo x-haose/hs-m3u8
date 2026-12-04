@@ -310,24 +310,25 @@ async fn read_subtitles(
     Ok(reads)
 }
 
-/// 字幕的媒体播放列表表明它不是分段的 WebVTT 文本时为它的格式：有 EXT-X-MAP 的是 fMP4（wvtt 或 stpp）；分片地址的扩展名
-/// 是 TTML 的。`codecs` 为所选变体的 CODECS，其中的字幕编码写进格式里。
+/// 字幕的媒体播放列表表明它是本库不处理的格式时为它：图形字幕（IMSC 的图形配置，编码写作 `im1i`、`im2i`），分片地址的扩展名是
+/// 别的字幕文件的。`codecs` 为所选变体的 CODECS。
 fn subtitle_format(playlist: &MediaPlaylist, codecs: &[String]) -> Option<SubtitleFormat> {
-    if playlist.segments.iter().any(|s| s.init.is_some()) {
+    let fmp4 = playlist.segments.iter().any(|s| s.init.is_some());
+    let subtitles = codecs
+        .iter()
+        .filter(|c| CodecKind::of(c) == CodecKind::Subtitles);
+    if fmp4 && subtitles.clone().any(|c| hls::is_image_subtitle(c)) {
         return Some(SubtitleFormat::Fmp4 {
-            codecs: codecs
-                .iter()
-                .filter(|c| CodecKind::of(c) == CodecKind::Subtitles)
-                .cloned()
-                .collect(),
+            codecs: subtitles.cloned().collect(),
         });
     }
-    const TTML: [&str; 4] = ["ttml", "xml", "dfxp", "ttml2"];
+    const OTHERS: [&str; 6] = ["srt", "ass", "ssa", "scc", "sup", "sub"];
     playlist.segments.iter().find_map(|s| {
         let name = s.uri.path_segments()?.next_back()?;
         let (_, extension) = name.rsplit_once('.')?;
         let extension = extension.to_ascii_lowercase();
-        TTML.contains(&extension.as_str())
+        OTHERS
+            .contains(&extension.as_str())
             .then(|| SubtitleFormat::Extension(format!(".{extension}")))
     })
 }

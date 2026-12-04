@@ -1,16 +1,24 @@
-//! 字幕的纯计算部分，不做文件与网络 IO：解析 HLS 的分段 WebVTT（含 X-TIMESTAMP-MAP，RFC 8216 3.5），把 cue 换到媒体
-//! 时间线上，写成 SRT、WebVTT 文件，或 MP4 的 mov_text（3GPP TS 26.245）样本。
+//! 字幕的纯计算部分，不做文件与网络 IO：解析 HLS 的分段 WebVTT（含 X-TIMESTAMP-MAP，RFC 8216 3.5）、TTML 与 fMP4 里的
+//! WebVTT 样本，把 cue 换到媒体时间线上，写成 SRT、WebVTT 文件，或 MP4 的 mov_text（3GPP TS 26.245）样本。
 //!
 //! 时刻一律为微秒。解析出的 cue 时刻是 WebVTT 文件自己的时间（「本地时间」）；[`TimestampMap::media_us`] 换到媒体时间线
 //! （MPEG-TS 90 kHz 时钟上的微秒，回绕由调用方按媒体的起点展开）；写出的 cue 时刻是输出时间线上的，不能为负。
 
+use std::collections::HashMap;
+
 mod markup;
+mod ttml;
 mod webvtt;
 mod write;
+mod wvtt;
 
 pub use markup::{plain_text, srt_text};
+pub use ttml::ttml;
 pub use webvtt::{Error, TimestampMap, WebVtt, parse};
-pub use write::{MOV_TEXT_SAMPLE_ENTRY, Slice, TooLong, mov_text_sample, slices, srt, webvtt};
+pub use write::{
+    MOV_TEXT_SAMPLE_ENTRY, Slice, TooLong, mov_text_sample, slices, srt, timestamp_map, webvtt,
+};
+pub use wvtt::wvtt;
 
 /// 一条 cue。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,17 +35,28 @@ pub struct Cue {
 }
 
 /// 去掉重复的 cue（起止与正文都相同的只留第一条）并按起点排序（起点相同的保持原有先后）。HLS 的字幕分片常把跨分片的
-/// cue 在相邻两片里各写一遍（RFC 8216 3.5 允许），换到同一时间线上之后即重复。
+/// cue 在相邻两片里各写一遍（RFC 8216 3.5 允许），换到同一时间线上之后即重复。正文与设置相同、首尾相接的接成一条：fMP4
+/// 里的 WebVTT 把一条 cue 按样本切开。
 pub fn dedup(cues: &mut Vec<Cue>) {
     cues.sort_by_key(|c| c.start_us);
     let mut kept: Vec<Cue> = Vec::with_capacity(cues.len());
+    // 各种正文最近一条在 kept 里的位置
+    let mut latest: HashMap<String, usize> = HashMap::new();
     for cue in cues.drain(..) {
+        if let Some(previous) = latest.get(&cue.text).map(|&at| &mut kept[at])
+            && previous.end_us == cue.start_us
+            && previous.settings == cue.settings
+        {
+            previous.end_us = cue.end_us;
+            continue;
+        }
         let duplicate = kept
             .iter()
             .rev()
             .take_while(|k| k.start_us == cue.start_us)
             .any(|k| k.end_us == cue.end_us && k.text == cue.text);
         if !duplicate {
+            latest.insert(cue.text.clone(), kept.len());
             kept.push(cue);
         }
     }
@@ -56,6 +75,18 @@ mod tests {
             settings: String::new(),
             text: text.to_owned(),
         }
+    }
+
+    #[test]
+    fn touching_cues_with_the_same_text_are_joined() {
+        let mut cues = vec![
+            cue(0, 2, "a"),
+            cue(2, 4, "a"),
+            cue(2, 4, "b"),
+            cue(5, 6, "a"),
+        ];
+        dedup(&mut cues);
+        assert_eq!(cues, [cue(0, 4, "a"), cue(2, 4, "b"), cue(5, 6, "a")]);
     }
 
     #[test]

@@ -748,6 +748,7 @@ dependencies = [
 name = "hs-m3u8-subtitle"
 version = "0.2.0"
 dependencies = [
+ "roxmltree",
  "thiserror",
 ]
 

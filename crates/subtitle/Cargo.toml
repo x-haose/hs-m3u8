@@ -1,13 +1,14 @@
 [package]
 name = "hs-m3u8-subtitle"
 version.workspace = true
-description = "WebVTT parsing with HLS X-TIMESTAMP-MAP, and SRT / WebVTT / mov_text output"
+description = "WebVTT (HLS X-TIMESTAMP-MAP, fMP4 wvtt) and TTML parsing, and SRT / WebVTT / mov_text output"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
 [dependencies]
+roxmltree.workspace = true
 thiserror.workspace = true
 
 [lints]
