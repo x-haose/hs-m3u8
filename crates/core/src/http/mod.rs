@@ -13,7 +13,8 @@ use std::time::{Duration, SystemTime};
 use hs_m3u8_hls::ByteRange;
 use reqwest::StatusCode;
 use reqwest::header::{
-    ACCEPT_ENCODING, CONTENT_RANGE, CONTENT_TYPE, HeaderMap, IF_RANGE, RANGE, RETRY_AFTER,
+    ACCEPT_ENCODING, AGE, CONTENT_RANGE, CONTENT_TYPE, DATE, HeaderMap, IF_RANGE, RANGE,
+    RETRY_AFTER,
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
@@ -152,6 +153,8 @@ impl Drop for RetryWait<'_> {
 pub(crate) struct Response {
     /// 跟随重定向之后的最终地址
     pub url: Url,
+    /// 服务器的当前时刻，见 [`Streaming::server_time`]
+    pub server_time: SystemTime,
     pub body: Vec<u8>,
 }
 
@@ -693,6 +696,15 @@ impl Streaming {
         self.response.url()
     }
 
+    /// 服务器的当前时刻：Date 加上在缓存里放了多久（Age）；没有 Date 时为本机的。
+    fn server_time(&self) -> SystemTime {
+        let header = |name| self.headers().get(name)?.to_str().ok();
+        let date = header(DATE).and_then(|date| httpdate::parse_http_date(date).ok());
+        let age = header(AGE).and_then(|age| age.trim().parse().ok());
+        date.and_then(|date| date.checked_add(Duration::from_secs(age.unwrap_or(0))))
+            .unwrap_or_else(SystemTime::now)
+    }
+
     /// 发出请求的地址（`on_request` 改写之后）
     pub(crate) fn url(&self) -> &Url {
         &self.url
@@ -715,6 +727,7 @@ impl Streaming {
         cancel: &CancellationToken,
     ) -> Result<Response, Error> {
         let final_url = self.final_url().clone();
+        let server_time = self.server_time();
         let wrong_range = |expected: u64, found: usize| Error::Integrity {
             url: Box::new(final_url.clone()),
             kind: IntegrityFailure::RangeLength { expected, found },
@@ -746,6 +759,7 @@ impl Streaming {
         }
         Ok(Response {
             url: final_url,
+            server_time,
             body,
         })
     }

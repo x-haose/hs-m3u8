@@ -8,7 +8,7 @@ use pyo3::exceptions::PyOSError;
 use pyo3::prelude::*;
 use pyo3::{PyClass, PyClassInitializer, PyTraverseError, PyVisit};
 
-use super::reason::{SegmentRef, SourceUnsupported};
+use super::reason::{Malformed, SegmentRef, SourceUnsupported};
 use super::{
     FileError, HlsUnsupportedError, HookError, HsM3u8Error, HttpClientInitError, HttpError,
     IncompleteError, IntegrityError, InvalidInputError, JobCancelledError, KeyLengthError,
@@ -127,6 +127,19 @@ fn exception(
                 PlaylistError {
                     url: Address(*url),
                     reason: (*cause).into(),
+                },
+            ),
+        )?,
+        E::Mpd { url, line, what } => instance(
+            py,
+            SourceError::chain(
+                base,
+                PlaylistError {
+                    url: Address(*url),
+                    reason: Malformed::Syntax {
+                        line: line as usize,
+                        detail: what,
+                    },
                 },
             ),
         )?,
@@ -337,6 +350,12 @@ fn unsupported_error(
             url: Address(*url),
             at,
         },
+        U::Dash { url, line, what } => SourceUnsupported::Dash {
+            url: Address(*url),
+            line: line as usize,
+            detail: what.to_string(),
+        },
+        U::NoSegmentIndex(url) => SourceUnsupported::NoSegmentIndex { url: Address(*url) },
         U::KeyWithoutUri(url) => SourceUnsupported::KeyWithoutUri { url: Address(*url) },
         U::TsInit(url) => SourceUnsupported::TsInit { url: Address(*url) },
     };

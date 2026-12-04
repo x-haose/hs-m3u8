@@ -9,6 +9,7 @@ publish = false
 cargo-fuzz = true
 
 [dependencies]
+hs-m3u8-dash = { path = "../crates/dash" }
 hs-m3u8-hls = { path = "../crates/hls" }
 hs-m3u8-subtitle = { path = "../crates/subtitle" }
 libfuzzer-sys = "0.4.13"
@@ -20,6 +21,13 @@ members = ["."]
 [[bin]]
 name = "hls"
 path = "fuzz_targets/hls.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mpd"
+path = "fuzz_targets/mpd.rs"
 test = false
 doc = false
 bench = false

@@ -159,7 +159,7 @@ jobs:
         shell: pwsh
         run: cargo test --locked --manifest-path "$env:GITHUB_WORKSPACE/Cargo.toml" -p hs-m3u8-remux
 
-  # 播放列表与字幕解析器的模糊测试短跑；只用纯 Rust 的 hls 与 subtitle crate，不要 FFmpeg
+  # 播放列表与字幕解析器的模糊测试短跑；只用纯 Rust 的 hls、dash 与 subtitle crate，不要 FFmpeg
   fuzz:
     runs-on: ubuntu-24.04
     timeout-minutes: 30

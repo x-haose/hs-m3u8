@@ -23,7 +23,7 @@ check: rs_check py_check py_cov compat
 # 工具链为 fuzz/rust-toolchain.toml 固定的 nightly（cargo-fuzz 要它），在 fuzz/ 下运行即用它。找到的输入在
 # fuzz/artifacts/<目标>/，运行中积累的语料在 fuzz/corpus/<目标>/，种子语料在 fuzz/seeds/<目标>/
 FUZZ_SECONDS ?= 60
-FUZZ_TARGETS := hls webvtt
+FUZZ_TARGETS := hls mpd webvtt
 fuzz:
 	@cd fuzz && cargo fuzz --version >/dev/null 2>&1 || { echo "缺少 fuzz/rust-toolchain.toml 的工具链或 cargo-fuzz，版本见 .github/workflows/rust.yml"; exit 1; }
 	cargo deny --manifest-path fuzz/Cargo.toml --locked check advisories
@@ -74,12 +74,13 @@ rs_doc: ffmpeg_present py_env
 rs_test: ffmpeg_present py_env
 	cargo test --workspace
 
-# 数据正确性模块（hls、subtitle、core、remux）的行覆盖各自不低于 80%
+# 数据正确性模块（hls、dash、subtitle、core、remux）的行覆盖各自不低于 80%
 rs_cov: ffmpeg_present
 	@cargo llvm-cov --version >/dev/null 2>&1 || { echo "缺少 cargo-llvm-cov，版本见 .github/workflows/rust.yml"; exit 1; }
 	# 源码改动后旧的插桩产物会混进统计，先清掉
 	cargo llvm-cov clean --workspace
 	cargo llvm-cov -p hs-m3u8-hls --fail-under-lines 80 --summary-only
+	cargo llvm-cov -p hs-m3u8-dash --fail-under-lines 80 --summary-only
 	cargo llvm-cov -p hs-m3u8-subtitle --fail-under-lines 80 --summary-only
 	cargo llvm-cov -p hs-m3u8-core --fail-under-lines 80 --summary-only
 	cargo llvm-cov -p hs-m3u8-remux --fail-under-lines 80 --summary-only

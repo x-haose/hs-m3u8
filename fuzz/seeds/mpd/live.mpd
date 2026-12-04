@@ -1,0 +1,3 @@
+<MPD type="dynamic" availabilityStartTime="2020-01-01T00:00:00+08:00" timeShiftBufferDepth="PT30S"><Period start="PT0S">
+<AdaptationSet mimeType="video/mp4"><ContentProtection schemeIdUri="urn:uuid:x"/><Representation id="v"><SegmentList duration="2"><SegmentURL media="1" mediaRange="0-9"/></SegmentList></Representation>
+<Representation id="w"><SegmentTemplate duration="2" media="$Number$"/></Representation></AdaptationSet></Period></MPD>

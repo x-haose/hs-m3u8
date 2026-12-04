@@ -6,16 +6,17 @@ set -euo pipefail
 
 # 每行：<包> <不得依赖的包>...，含传递依赖
 rules=(
-  "hs-m3u8-hls tokio reqwest hs-m3u8-ffmpeg-sys hs-m3u8-remux hs-m3u8-sysproxy hs-m3u8-core"
-  "hs-m3u8-remux tokio reqwest hs-m3u8-hls hs-m3u8-sysproxy hs-m3u8-core"
-  "hs-m3u8-sysproxy tokio reqwest hs-m3u8-hls hs-m3u8-remux hs-m3u8-core hs-m3u8-ffmpeg-sys"
-  "hs-m3u8-ffmpeg-sys hs-m3u8-hls hs-m3u8-remux hs-m3u8-subtitle hs-m3u8-sysproxy hs-m3u8-core hs-m3u8-py"
+  "hs-m3u8-hls tokio reqwest hs-m3u8-dash hs-m3u8-ffmpeg-sys hs-m3u8-remux hs-m3u8-sysproxy hs-m3u8-core"
+  "hs-m3u8-dash tokio reqwest hs-m3u8-ffmpeg-sys hs-m3u8-remux hs-m3u8-subtitle hs-m3u8-sysproxy hs-m3u8-core"
+  "hs-m3u8-remux tokio reqwest hs-m3u8-hls hs-m3u8-dash hs-m3u8-sysproxy hs-m3u8-core"
+  "hs-m3u8-sysproxy tokio reqwest hs-m3u8-hls hs-m3u8-dash hs-m3u8-remux hs-m3u8-core hs-m3u8-ffmpeg-sys"
+  "hs-m3u8-ffmpeg-sys hs-m3u8-hls hs-m3u8-dash hs-m3u8-remux hs-m3u8-subtitle hs-m3u8-sysproxy hs-m3u8-core hs-m3u8-py"
   "hs-m3u8-core pyo3"
 )
 
 # 每行：<包> <不得直接依赖的包>...：只经由 core 的再导出（core::hls、core::remux）使用
 direct_rules=(
-  "hs-m3u8-py hs-m3u8-hls hs-m3u8-remux hs-m3u8-sysproxy"
+  "hs-m3u8-py hs-m3u8-hls hs-m3u8-dash hs-m3u8-remux hs-m3u8-sysproxy"
 )
 
 tree() {

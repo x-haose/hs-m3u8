@@ -288,13 +288,23 @@ class AudioInfo:
         CHANNELS 原样，如 `2`、`6`、`16/JOC`；来源没写时为 None
         """
     @property
+    def bandwidth(self) -> typing.Optional[builtins.int]:
+        r"""
+        码率，bit/s；HLS 不写，为 None
+        """
+    @property
+    def alternate(self) -> builtins.bool:
+        r"""
+        同一条音频另有更高码率的（只有 DASH）：自动选择时不考虑，要它就逐个指定
+        """
+    @property
     def rendition_key(self) -> RenditionKey.Stable | RenditionKey.Attributes:
         r"""
         身份，同 `key`，写成音频与字幕共用的 `RenditionKey`（用在 `RenditionChoice.Matching` 里）。
         """
     def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
     def __hash__(self) -> builtins.int: ...
-    def __new__(cls, *, index: builtins.int, group: builtins.str, name: typing.Optional[builtins.str], language: typing.Optional[builtins.str], default: builtins.bool, separate: builtins.bool, key: AudioKey, channels: typing.Optional[builtins.str] = None) -> AudioInfo:
+    def __new__(cls, *, index: builtins.int, group: builtins.str, name: typing.Optional[builtins.str], language: typing.Optional[builtins.str], default: builtins.bool, separate: builtins.bool, key: AudioKey, channels: typing.Optional[builtins.str] = None, bandwidth: typing.Optional[builtins.int] = None, alternate: builtins.bool = False) -> AudioInfo:
         r"""
         各参数即同名属性。
         """
@@ -429,7 +439,7 @@ class Encryption:
         @property
         def keyformat(self) -> builtins.str:
             r"""
-            KEYFORMAT 属性
+            HLS 的 KEYFORMAT 属性，DASH 的 DRM 系统标识（schemeIdUri）
             """
         def __new__(cls, keyformat: builtins.str) -> Encryption.Drm: ...
     
@@ -3885,7 +3895,7 @@ class SourceUnsupported:
     @typing.final
     class Encrypted(SourceUnsupported):
         r"""
-        EXT-X-KEY 用了本库解不了的加密
+        用了本库解不了的加密（HLS 的 EXT-X-KEY，DASH 的 ContentProtection）
         """
         __match_args__ = ("url", "line", "encryption",)
         @property
@@ -3896,7 +3906,7 @@ class SourceUnsupported:
         @property
         def line(self) -> builtins.int:
             r"""
-            EXT-X-KEY 所在的行，从 1 起
+            所在的行，从 1 起
             """
         @property
         def encryption(self) -> Encryption.SampleAes | Encryption.Drm | Encryption.Method:
@@ -4062,6 +4072,42 @@ class SourceUnsupported:
             """
         def __new__(cls, *, url: builtins.str, format: SubtitleFormat) -> SourceUnsupported.SubtitleFormat: ...
     
+    @typing.final
+    class Dash(SourceUnsupported):
+        r"""
+        DASH 清单用了不支持的特性
+        """
+        __match_args__ = ("url", "line", "detail",)
+        @property
+        def url(self) -> builtins.str:
+            r"""
+            清单的地址
+            """
+        @property
+        def line(self) -> builtins.int:
+            r"""
+            所在的行，从 1 起
+            """
+        @property
+        def detail(self) -> builtins.str:
+            r"""
+            什么特性
+            """
+        def __new__(cls, *, url: builtins.str, line: builtins.int, detail: builtins.str) -> SourceUnsupported.Dash: ...
+    
+    @typing.final
+    class NoSegmentIndex(SourceUnsupported):
+        r"""
+        DASH 清单没有列出分片，而媒体文件里也没有分片索引（不是分片的 MP4）
+        """
+        __match_args__ = ("url",)
+        @property
+        def url(self) -> builtins.str:
+            r"""
+            媒体文件的地址
+            """
+        def __new__(cls, url: builtins.str) -> SourceUnsupported.NoSegmentIndex: ...
+    
 
 @typing.final
 class SourceUnsupportedError(SourceError):
@@ -4069,7 +4115,7 @@ class SourceUnsupportedError(SourceError):
     来源用到了不支持的特性。
     """
     @property
-    def reason(self) -> SourceUnsupported.EmptyPlaylist | SourceUnsupported.NoTargetDuration | SourceUnsupported.Encrypted | SourceUnsupported.IFramesOnly | SourceUnsupported.DeltaUpdate | SourceUnsupported.InitChangesWithinGroup | SourceUnsupported.DiscontinuityMismatch | SourceUnsupported.NoMergeableGroup | SourceUnsupported.Fmp4BaseDataOffset | SourceUnsupported.KeyWithoutUri | SourceUnsupported.TsInit | SourceUnsupported.SubtitleFormat:
+    def reason(self) -> SourceUnsupported.EmptyPlaylist | SourceUnsupported.NoTargetDuration | SourceUnsupported.Encrypted | SourceUnsupported.IFramesOnly | SourceUnsupported.DeltaUpdate | SourceUnsupported.InitChangesWithinGroup | SourceUnsupported.DiscontinuityMismatch | SourceUnsupported.NoMergeableGroup | SourceUnsupported.Fmp4BaseDataOffset | SourceUnsupported.KeyWithoutUri | SourceUnsupported.TsInit | SourceUnsupported.SubtitleFormat | SourceUnsupported.Dash | SourceUnsupported.NoSegmentIndex:
         r"""
         哪个特性
         """

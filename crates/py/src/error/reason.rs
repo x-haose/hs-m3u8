@@ -150,7 +150,7 @@ variants! {
         SampleAes {},
         /// DRM
         Drm {
-            /// KEYFORMAT 属性
+            /// HLS 的 KEYFORMAT 属性，DASH 的 DRM 系统标识（schemeIdUri）
             keyformat: String,
         },
         /// 未知的加密方式
@@ -174,12 +174,12 @@ variants! {
             /// 播放列表的地址
             url: Address,
         },
-        /// EXT-X-KEY 用了本库解不了的加密
+        /// 用了本库解不了的加密（HLS 的 EXT-X-KEY，DASH 的 ContentProtection）
         #[pyo3(constructor = (*, url, line, encryption))]
         Encrypted {
             /// 播放列表的地址
             url: Address,
-            /// EXT-X-KEY 所在的行，从 1 起
+            /// 所在的行，从 1 起
             line: usize,
             /// 加密方式
             encryption: Encryption,
@@ -253,6 +253,21 @@ variants! {
             url: Address,
             /// 什么格式
             format: SubtitleFormat,
+        },
+        /// DASH 清单用了不支持的特性
+        #[pyo3(constructor = (*, url, line, detail))]
+        Dash {
+            /// 清单的地址
+            url: Address,
+            /// 所在的行，从 1 起
+            line: usize,
+            /// 什么特性
+            detail: String,
+        },
+        /// DASH 清单没有列出分片，而媒体文件里也没有分片索引（不是分片的 MP4）
+        NoSegmentIndex {
+            /// 媒体文件的地址
+            url: Address,
         },
     }
 }

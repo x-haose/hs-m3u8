@@ -27,6 +27,7 @@ mod busy;
 mod call;
 mod cookies;
 mod crypto;
+mod dash;
 mod entries;
 mod error;
 mod fetch;
@@ -141,6 +142,9 @@ pub async fn merge_files(
             other => Error::Remux(Box::new(other)),
         })
 }
+
+/// DASH 清单用到的不支持的特性（[`Unsupported::Dash`]）。
+pub use hs_m3u8_dash::Feature as DashFeature;
 
 /// 公开接口用到的播放列表解析与选轨类型。
 pub mod hls {

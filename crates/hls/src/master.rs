@@ -52,6 +52,11 @@ pub struct Rendition {
     pub forced: bool,
     /// CHANNELS 原样，如 `2`、`6`、`16/JOC`（只对 AUDIO 有意义）
     pub channels: Option<String>,
+    /// 码率，bit/s；HLS 不写，为 None（DASH 的写）
+    pub bandwidth: Option<u64>,
+    /// 同一组里有内容相同而码率更高的一条（DASH 的一条音频常有几种码率）：自动选择时不考虑，逐个指定
+    /// （[`crate::Renditions::These`]）才选得到。HLS 没有这种关系，为 false
+    pub alternate: bool,
     /// None 表示该 rendition 的媒体混在变体流里
     pub uri: Option<Url>,
     /// STABLE-RENDITION-ID，含义同 [`Variant::stable_id`]
@@ -198,6 +203,8 @@ fn parse_media(value: &str, url: &Url) -> Result<Rendition, SyntaxError> {
         autoselect: yes("AUTOSELECT"),
         forced: yes("FORCED"),
         channels: attrs.get("CHANNELS").map(str::to_owned),
+        bandwidth: None,
+        alternate: false,
         uri: attrs.get("URI").map(|u| resolve(url, u)).transpose()?,
         stable_id: attrs.get("STABLE-RENDITION-ID").map(str::to_owned),
     })

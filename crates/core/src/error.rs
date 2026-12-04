@@ -4,7 +4,7 @@
 //! - 改请求再试：[`Error::InvalidInput`]；[`Error::OutputExists`]（要求覆盖）；[`Error::OutputOccupied`]（换路径）；
 //!   [`Error::Select`]（选轨偏好与来源不符）；[`Error::LiveNotEnabled`]（开启直播录制）；[`Error::ClipBeyondEnd`]、[`Error::ClipLive`]（改或去掉只要的一段）；[`Unsupported::Merge`]、
 //!   [`Unsupported::Hls`]（改用另一种输出）；
-//! - 来源本身不行，同样的请求再试也不会成功：[`Error::Playlist`]、[`Error::NotMediaPlaylist`]、[`Error::Unsupported`]
+//! - 来源本身不行，同样的请求再试也不会成功：[`Error::Playlist`]、[`Error::Mpd`]、[`Error::NotMediaPlaylist`]、[`Error::Unsupported`]
 //!   的其余各项、[`Error::Integrity`]、[`Error::KeyLength`]、[`Error::ResponseTooLarge`]；文件任务的来源换了：
 //!   [`Error::NotExpected`]（重新认地址）；
 //! - 网络：[`Error::Http`]，看 [`HttpErrorKind::retryable`]；
@@ -56,6 +56,13 @@ pub enum Error {
     Playlist {
         url: Box<Url>,
         cause: Box<hs_m3u8_hls::Malformed>,
+    },
+    /// DASH 清单（MPD）第 `line` 行写错；用了不支持的特性是 [`Error::Unsupported`]，没写完的是 [`Error::Incomplete`]
+    #[error("解析 MPD {} 失败：第 {line} 行：{what}", bare_url(.url))]
+    Mpd {
+        url: Box<Url>,
+        line: u32,
+        what: String,
     },
     /// 应为媒体播放列表的地址（变体、音频 rendition）返回了主播放列表
     #[error("{} 应为媒体播放列表，实际是主播放列表", bare_url(.url))]
@@ -409,13 +416,24 @@ pub enum Unsupported {
     EmptyPlaylist(Box<Url>),
     #[error("直播播放列表 {} 既没有 EXT-X-TARGETDURATION 也没有分片，无法确定刷新间隔", bare_url(.0))]
     NoTargetDuration(Box<Url>),
-    /// 播放列表 `url` 第 `line` 行的 EXT-X-KEY 用了本库解不了的加密（DRM、SAMPLE-AES 等）
-    #[error("播放列表 {} 第 {line} 行的 EXT-X-KEY：{what}", bare_url(.url))]
+    /// 播放列表 `url` 第 `line` 行（HLS 的 EXT-X-KEY，DASH 的 ContentProtection）用了本库解不了的加密（DRM、SAMPLE-AES
+    /// 等）
+    #[error("播放列表 {} 第 {line} 行：{what}", bare_url(.url))]
     Encryption {
         url: Box<Url>,
         line: usize,
         what: hs_m3u8_hls::Encryption,
     },
+    /// DASH 清单 `url` 第 `line` 行用了不支持的特性
+    #[error("{} 第 {line} 行：{what}", bare_url(.url))]
+    Dash {
+        url: Box<Url>,
+        line: u32,
+        what: crate::DashFeature,
+    },
+    /// DASH 清单没有列出分片，而媒体文件 `0` 里也没有分片索引（不是分片的 MP4）
+    #[error("媒体文件 {} 里没有分片索引（sidx），DASH 清单也没有列出分片", bare_url(.0))]
+    NoSegmentIndex(Box<Url>),
     /// 播放列表 `0` 里要取的分片或 init 段加密而所用的 EXT-X-KEY 没写 URI（违反 RFC 8216），取不到 key；已知 key 时用
     /// 自定义 key（[`crate::JobRequest::key`]）。下载与录制收到播放列表即核对，不等取分片：续传只差合并时也要给
     #[error("播放列表 {} 的 EXT-X-KEY 没写 URI，取不到 key；已知 key 时可用自定义 key", bare_url(.0))]

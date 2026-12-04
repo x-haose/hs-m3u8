@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use futures_util::StreamExt;
+use hs_m3u8_dash::{Presentation, looks_like_mpd};
 use hs_m3u8_hls::{
     self as hls, CodecKind, MasterPlaylist, MediaPlaylist, Playlist, Preference, Renditions,
     Segment, Selection, renditions,
@@ -11,18 +12,43 @@ use hs_m3u8_remux::{Streams, language_aliases};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
+use crate::dash::Numbering;
 use crate::hooks::{HookKind, Hooks, Purpose, run_hook};
-use crate::http::{Http, Permit};
+use crate::http::{Http, Permit, Response};
 use crate::info::{SubtitleFormat, SubtitleProblem, SubtitleSupport};
 use crate::request::Source;
 use crate::selection::{SelectionRecord, track_streams};
-use crate::{Error, Unsupported};
+use crate::{Error, Unsupported, dash};
+
+/// 拉到并解析的清单。
+pub(crate) enum Manifest {
+    Hls(Playlist),
+    Dash(Box<Presentation>),
+}
 
 /// 解析得到的一条轨：媒体播放列表的地址与首次拉到的内容。轨号见 [`crate::Selected`]。
 #[derive(Clone)]
 pub(crate) struct ResolvedTrack {
     pub url: Url,
     pub playlist: MediaPlaylist,
+    /// 来源是 DASH 时：给它的分片编的序号，直播刷新时接着编
+    pub numbering: Option<Numbering>,
+}
+
+impl ResolvedTrack {
+    /// `playlist` 为 `url` 的分片；来源是 DASH 时（`dash`）序号还没编过。
+    fn new(url: Url, mut playlist: MediaPlaylist, dash: bool) -> Self {
+        let numbering = dash.then(|| {
+            let mut numbering = Numbering::default();
+            numbering.apply(&mut playlist);
+            numbering
+        });
+        ResolvedTrack {
+            url,
+            playlist,
+            numbering,
+        }
+    }
 }
 
 /// 解析结果。
@@ -101,26 +127,30 @@ pub(crate) async fn resolve(
 pub(crate) async fn resolve_playlist(
     http: &Http,
     source: &Source,
-    first: Playlist,
+    first: Manifest,
     recorded: Option<&SelectionRecord>,
     audio_only: bool,
     scope: SubtitleScope,
     cancel: &CancellationToken,
 ) -> Result<Option<Resolved>, Error> {
-    let hooks = &source.hooks;
+    let mut reader = TrackReader {
+        http,
+        hooks: &source.hooks,
+        presentation: None,
+        cancel,
+    };
     let master = match first {
-        Playlist::Media(playlist) => {
+        Manifest::Hls(Playlist::Media(playlist)) => {
             return Ok(Some(Resolved {
-                tracks: vec![ResolvedTrack {
-                    url: source.url.clone(),
-                    playlist,
-                }],
+                tracks: vec![ResolvedTrack::new(source.url.clone(), playlist, false)],
                 master: None,
                 audio_only,
             }));
         }
-        Playlist::Master(master) => master,
+        Manifest::Hls(Playlist::Master(master)) => master,
+        Manifest::Dash(presentation) => reader.presentation.insert(presentation).master.clone(),
     };
+    let is_dash = reader.presentation.is_some();
     let (mut selection, explicit) = match recorded {
         Some(record) => match record.find(&master, audio_only) {
             Some(selection) => (selection, true),
@@ -137,14 +167,11 @@ pub(crate) async fn resolve_playlist(
         .into_iter()
         .chain(selection.audio.iter().map(|a| &a.uri))
     {
-        let playlist = fetch_media(http, hooks, url, Attempts::Retrying, cancel).await?;
-        tracks.push(ResolvedTrack {
-            url: url.clone(),
-            playlist,
-        });
+        let playlist = reader.read(url).await?;
+        tracks.push(ResolvedTrack::new(url.clone(), playlist, is_dash));
     }
 
-    let read = read_subtitles(http, hooks, &master, &selection, scope, cancel).await?;
+    let read = read_subtitles(&reader, &master, &selection, scope).await?;
     let mut kept = Vec::new();
     let mut skipped_subtitles = Vec::new();
     let mut subtitle_support = Vec::new();
@@ -154,10 +181,7 @@ pub(crate) async fn resolve_playlist(
             match (usable, &support) {
                 (Ok(playlist), _) => {
                     kept.push(subtitle.index);
-                    tracks.push(ResolvedTrack {
-                        url: subtitle.url.clone(),
-                        playlist,
-                    });
+                    tracks.push(ResolvedTrack::new(subtitle.url.clone(), playlist, is_dash));
                 }
                 (Err(Some(error)), _) if scope == SubtitleScope::Selected => return Err(error),
                 (Err(_), SubtitleSupport::Unsupported(format))
@@ -189,6 +213,24 @@ pub(crate) async fn resolve_playlist(
         }),
         audio_only,
     }))
+}
+
+/// 读主播放列表里各轨的分片。
+struct TrackReader<'a> {
+    http: &'a Http,
+    hooks: &'a Arc<dyn Hooks>,
+    /// 来源是 DASH 时为它：各轨都在这一份里；HLS 的各有媒体播放列表，要另拉
+    presentation: Option<Box<Presentation>>,
+    cancel: &'a CancellationToken,
+}
+
+impl TrackReader<'_> {
+    async fn read(&self, url: &Url) -> Result<MediaPlaylist, Error> {
+        match &self.presentation {
+            Some(presentation) => dash::media(self.http, presentation, url, self.cancel).await,
+            None => fetch_media(self.http, self.hooks, url, Attempts::Retrying, self.cancel).await,
+        }
+    }
 }
 
 /// `preference` 里按语言选的（[`Renditions::Languages`]、[`Renditions::FirstLanguage`]）补上各语言的其他写法：来源写两字母
@@ -224,12 +266,10 @@ struct ReadSubtitle {
 /// 拉取选到的字幕的媒体播放列表（按选的顺序），探测时（[`SubtitleScope::Group`]）再加上所选变体字幕组里其余有 URI 的，
 /// 至多 [`SUBTITLE_PLAYLISTS_AT_ONCE`] 个同时。各自的失败随结果返回，只有取消中止。
 async fn read_subtitles(
-    http: &Http,
-    hooks: &Arc<dyn Hooks>,
+    reader: &TrackReader<'_>,
     master: &MasterPlaylist,
     selection: &Selection,
     scope: SubtitleScope,
-    cancel: &CancellationToken,
 ) -> Result<Vec<ReadSubtitle>, Error> {
     let mut wanted: Vec<(usize, Url, bool)> = selection
         .subtitles
@@ -250,7 +290,7 @@ async fn read_subtitles(
     }
     let reads =
         futures_util::stream::iter(wanted.into_iter().map(|(index, url, selected)| async move {
-            let read = fetch_media(http, hooks, &url, Attempts::Retrying, cancel).await;
+            let read = reader.read(&url).await;
             ReadSubtitle {
                 index,
                 url,
@@ -332,10 +372,11 @@ pub(crate) async fn fetch_media(
     cancel: &CancellationToken,
 ) -> Result<MediaPlaylist, Error> {
     match load_playlist(http, hooks, url, attempts, cancel).await? {
-        Playlist::Media(media) => Ok(media),
-        Playlist::Master(_) => Err(Error::NotMediaPlaylist {
+        Manifest::Hls(Playlist::Media(media)) => Ok(media),
+        Manifest::Hls(Playlist::Master(_)) => Err(Error::NotMediaPlaylist {
             url: Box::new(url.clone()),
         }),
+        Manifest::Dash(presentation) => dash::media(http, &presentation, url, cancel).await,
     }
 }
 
@@ -346,21 +387,25 @@ async fn load_playlist(
     url: &Url,
     attempts: Attempts,
     cancel: &CancellationToken,
-) -> Result<Playlist, Error> {
+) -> Result<Manifest, Error> {
     let (purpose, permit) = (Purpose::Playlist, Permit::Exempt);
     let response = match attempts {
         Attempts::Retrying => http.get(purpose, url, None, permit, cancel).await?,
         Attempts::Once => http.get_once(purpose, url, None, permit, cancel).await?,
     };
-    parse_playlist(hooks, response.url, response.body).await
+    parse_playlist(hooks, response).await
 }
 
-/// 解析拉到的播放列表 `body`，先经 `on_playlist` 回调；`final_url` 为重定向之后的地址，相对地址按它解析。
+/// 解析拉到的播放列表（HLS 的，或 DASH 的 MPD），先经 `on_playlist` 回调；相对地址按重定向之后的地址解析。
 pub(crate) async fn parse_playlist(
     hooks: &Arc<dyn Hooks>,
-    final_url: Url,
-    body: Vec<u8>,
-) -> Result<Playlist, Error> {
+    response: Response,
+) -> Result<Manifest, Error> {
+    let Response {
+        url: final_url,
+        server_time,
+        body,
+    } = response;
     let hook_url = final_url.clone();
     let (body, rewritten) = run_hook(hooks, HookKind::Playlist, move |hooks| {
         let rewritten = hooks.on_playlist(&hook_url, &body)?;
@@ -371,11 +416,24 @@ pub(crate) async fn parse_playlist(
         url: Box::new(final_url.clone()),
         cause: Box::new(cause),
     };
+    let content = rewritten.as_deref().map_or(&body[..], str::as_bytes);
+    if looks_like_mpd(content) {
+        let text = std::str::from_utf8(content).map_err(|e| match e.error_len() {
+            None => Error::Incomplete {
+                url: Box::new(final_url.clone()),
+            },
+            Some(_) => malformed(hls::Malformed::NotUtf8),
+        })?;
+        let presentation = hs_m3u8_dash::parse(text, &final_url, server_time);
+        return presentation
+            .map(|p| Manifest::Dash(Box::new(p)))
+            .map_err(|e| dash::error(&final_url, e));
+    }
     let parsed = match &rewritten {
         Some(text) => hls::parse(text, &final_url),
         None => hls::parse_bytes(&body, &final_url),
     };
-    parsed.map_err(|e| match e {
+    parsed.map(Manifest::Hls).map_err(|e| match e {
         hls::Error::Malformed(cause) => malformed(cause),
         hls::Error::Truncated => Error::Incomplete {
             url: Box::new(final_url.clone()),

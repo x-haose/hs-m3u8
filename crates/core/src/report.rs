@@ -277,6 +277,9 @@ pub enum RefreshReason {
     /// 语法错误，多为服务器还没写完
     #[error("第 {line} 行：{kind}")]
     Syntax { line: usize, kind: hls::SyntaxError },
+    /// DASH 清单写错，多为服务器还没写完
+    #[error("第 {line} 行：{what}")]
+    Mpd { line: u32, what: String },
     /// 内容不是媒体播放列表（不是 UTF-8、不是播放列表、是主播放列表、混着主播放列表的标签，或大到超出播放列表的上限），
     /// 多为服务器返回了错误页或回源错配；只出在字幕轨上，其余轨的使任务失败
     #[error("内容不是媒体播放列表")]
@@ -291,6 +294,7 @@ impl RefreshReason {
             RefreshReason::Empty
             | RefreshReason::Truncated
             | RefreshReason::Syntax { .. }
+            | RefreshReason::Mpd { .. }
             | RefreshReason::NotAPlaylist => None,
         }
     }
@@ -303,6 +307,7 @@ impl RefreshReason {
             RefreshReason::Empty
             | RefreshReason::Truncated
             | RefreshReason::Syntax { .. }
+            | RefreshReason::Mpd { .. }
             | RefreshReason::NotAPlaylist => true,
         }
     }

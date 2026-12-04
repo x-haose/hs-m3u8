@@ -58,7 +58,8 @@ pub enum VariantOrder {
     Compatibility,
 }
 
-/// 一类 rendition（音频或字幕）选哪些，都在所选变体引用的那一组里找。
+/// 一类 rendition（音频或字幕）选哪些，都在所选变体引用的那一组里找。除了逐个指定，都不考虑
+/// [`Rendition::alternate`] 的。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Renditions {
     /// 一个也不要。音频为它时只取视频（变体里混着的音频也不要）
@@ -244,8 +245,10 @@ fn pick<'a>(
     group: Option<&str>,
     choice: &Renditions,
 ) -> Result<Vec<(usize, &'a Rendition)>, SelectError> {
-    let in_group =
-        || renditions(master, kind).filter(move |(_, r)| Some(r.group.as_str()) == group);
+    let in_group = || {
+        renditions(master, kind)
+            .filter(move |(_, r)| Some(r.group.as_str()) == group && !r.alternate)
+    };
     let speaks = |rendition: &Rendition, wanted: &str| {
         let found = rendition.language.as_deref();
         found.is_some_and(|found| language_matches(wanted, found))

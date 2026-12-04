@@ -262,6 +262,10 @@ impl From<core::RefreshReason> for RefreshCause {
                 line,
                 detail: kind.to_string(),
             },
+            core::RefreshReason::Mpd { line, what } => RefreshReason::Syntax {
+                line: line as usize,
+                detail: what,
+            },
             core::RefreshReason::NotAPlaylist => RefreshReason::NotAPlaylist {},
         };
         RefreshCause {

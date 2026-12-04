@@ -55,6 +55,10 @@ pub struct AudioInfo {
     pub default: bool,
     /// CHANNELS 原样，如 `2`、`6`、`16/JOC`
     pub channels: Option<String>,
+    /// 码率，bit/s；HLS 不写，为 None
+    pub bandwidth: Option<u64>,
+    /// 同一条音频另有更高码率的（只有 DASH）：自动选择时不考虑，要它就逐个指定
+    pub alternate: bool,
     /// 有独立的媒体播放列表；为 false 时音频混在变体流里，选它即用变体里的音频
     pub separate: bool,
     /// 身份，开始任务按它选（[`AudioInfo::choice`]）
@@ -272,6 +276,8 @@ fn audio_info(master: &MasterPlaylist, index: usize) -> AudioInfo {
         language: rendition.language.clone(),
         default: rendition.default,
         channels: rendition.channels.clone(),
+        bandwidth: rendition.bandwidth,
+        alternate: rendition.alternate,
         separate: rendition.uri.is_some(),
         key: RenditionKey::of(master, RenditionKind::Audio, index).expect("下标在范围内"),
     }

@@ -523,6 +523,7 @@ mod tests {
             vec![ResolvedTrack {
                 url: url.clone(),
                 playlist,
+                numbering: None,
             }],
             &[Streams::All],
             false,
@@ -542,6 +543,7 @@ mod tests {
             let track = ResolvedTrack {
                 url: url.clone(),
                 playlist,
+                numbering: None,
             };
             Plan::new(vec![track], &[Streams::All], false, None)
                 .unwrap()

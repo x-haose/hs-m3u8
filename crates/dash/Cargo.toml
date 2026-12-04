@@ -1,0 +1,17 @@
+[package]
+name = "hs-m3u8-dash"
+version.workspace = true
+description = "MPEG-DASH manifest parser that maps an MPD onto the hs-m3u8-hls playlist model"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+hs-m3u8-hls.workspace = true
+roxmltree.workspace = true
+thiserror.workspace = true
+url.workspace = true
+
+[lints]
+workspace = true

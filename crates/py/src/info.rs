@@ -82,6 +82,10 @@ record! {
         pub key: AudioKey,
         /// CHANNELS 原样，如 `2`、`6`、`16/JOC`；来源没写时为 None
         pub channels: Option<String> = None,
+        /// 码率，bit/s；HLS 不写，为 None
+        pub bandwidth: Option<u64> = None,
+        /// 同一条音频另有更高码率的（只有 DASH）：自动选择时不考虑，要它就逐个指定
+        pub alternate: bool = false,
     }
 }
 
@@ -386,6 +390,8 @@ impl From<core::AudioInfo> for AudioInfo {
             separate: a.separate,
             key: a.key.into(),
             channels: a.channels,
+            bandwidth: a.bandwidth,
+            alternate: a.alternate,
         }
     }
 }

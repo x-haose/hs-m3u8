@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/ffmpeg-sys", "crates/hls", "crates/py", "crates/remux", "crates/subtitle", "crates/sysproxy"]
+members = ["crates/core", "crates/dash", "crates/ffmpeg-sys", "crates/hls", "crates/py", "crates/remux", "crates/subtitle", "crates/sysproxy"]
 
 [workspace.package]
 # 发布到 crates.io 的各 Rust 包共用的版本（SemVer，接口未定型，所以是 0.x）；hs-m3u8-ffmpeg-sys 随 FFmpeg 单独编号，
@@ -18,6 +18,7 @@ unsafe_code = "forbid"
 # 工作区里的包：发布后按版本号依赖，仓库里按路径。各包一起发布、接口互相配套，所以要求精确的版本：升了包的版本而这里没
 # 跟着升时 cargo 报错，依赖方也不会混用不同的版本
 hs-m3u8-core = { path = "crates/core", version = "=0.2.0" }
+hs-m3u8-dash = { path = "crates/dash", version = "=0.2.0" }
 hs-m3u8-ffmpeg-sys = { path = "crates/ffmpeg-sys", version = "=0.2.0" }
 hs-m3u8-hls = { path = "crates/hls", version = "=0.2.0" }
 hs-m3u8-remux = { path = "crates/remux", version = "=0.2.0" }
@@ -44,6 +45,8 @@ pyo3 = { version = "0.29.3", features = ["abi3-py312", "experimental-async", "mu
 # 默认特性带 numpy 等类型的存根支持，用不上；infer_signature 生成参数默认值的写法
 pyo3-stub-gen = { version = "0.23.1", default-features = false, features = ["infer_signature"] }
 reqwest = { version = "0.13.5", features = ["cookies", "socks"] }
+# MPD 的 XML：只读的树，不展开 DTD
+roxmltree = "0.21.2"
 rustls = { version = "0.23.46", default-features = false, features = ["std"] }
 # Windows 上合并文件时比对输出与输入是不是同一个文件（卷序列号与文件索引）
 same-file = "1.0.6"

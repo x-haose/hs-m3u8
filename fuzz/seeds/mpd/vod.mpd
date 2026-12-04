@@ -1,0 +1,22 @@
+<?xml version="1.0"?>
+<MPD type="static" mediaPresentationDuration="PT1M2.5S" maxSegmentDuration="PT2S">
+  <BaseURL>media/</BaseURL>
+  <Period id="a" duration="PT30S">
+    <AdaptationSet mimeType="video/mp4" frameRate="30000/1001">
+      <SegmentTemplate timescale="1000" duration="2000" startNumber="1" media="$RepresentationID$/$Number%05d$.m4s" initialization="$RepresentationID$/init.mp4"/>
+      <Representation id="v1" bandwidth="1000000" codecs="avc1.64001f" width="1280" height="720"/>
+      <Representation id="v2" bandwidth="500000" codecs="avc1.64001f" width="640" height="360"/>
+    </AdaptationSet>
+    <AdaptationSet mimeType="audio/mp4" lang="en"><Role value="main"/>
+      <SegmentTemplate timescale="48000" presentationTimeOffset="100" media="a/$Time$.m4s">
+        <SegmentTimeline><S t="0" d="96256" r="2"/><S d="95232"/><S d="96256" r="-1"/></SegmentTimeline>
+      </SegmentTemplate>
+      <Representation id="a1" bandwidth="128000" codecs="mp4a.40.2"/>
+    </AdaptationSet>
+  </Period>
+  <Period id="b">
+    <AdaptationSet contentType="video"><Representation id="v1" mimeType="video/mp4"><BaseURL>ad.mp4</BaseURL>
+      <SegmentBase indexRange="0-100" timescale="10" presentationTimeOffset="5"/></Representation></AdaptationSet>
+    <AdaptationSet mimeType="text/vtt" lang="zh"><Representation id="s"><BaseURL>s.vtt</BaseURL></Representation></AdaptationSet>
+  </Period>
+</MPD>

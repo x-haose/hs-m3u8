@@ -5,20 +5,18 @@ use url::Url;
 
 use super::{FileInfo, FromZero, Resource, headers, open_from_zero};
 use crate::hooks::Purpose;
-use crate::http::{Http, Permit, RangeRequest, body_limit};
+use crate::http::{Http, Permit, RangeRequest, Response, body_limit};
 use crate::request::Source;
 use crate::{Error, Probe, resolve};
 
-/// 看内容开头的这么多字节，够认出 `#EXTM3U`（前面可以有 UTF-8 的 BOM 与空白）。
-const SNIFF: usize = 64;
+/// 看内容开头的这么多字节：够认出 `#EXTM3U`（前面可以有 UTF-8 的 BOM 与空白），也够认出 MPD（根元素之前可以有 XML 声明与注
+/// 释）。
+const SNIFF: usize = 1024;
 
 /// 发出请求、看响应头与内容开头得到的。
 enum Sniffed {
-    /// 播放列表：重定向之后的地址与完整内容
-    Playlist {
-        url: Url,
-        body: Vec<u8>,
-    },
+    /// 播放列表的完整响应
+    Playlist(Response),
     Page {
         content_type: String,
     },
@@ -34,8 +32,8 @@ pub(crate) async fn identify(http: &Http, source: &Source) -> Result<Resource, E
         .retrying(Purpose::File, url, &cancel, || sniff(http, url, &cancel))
         .await?;
     match sniffed {
-        Sniffed::Playlist { url, body } => {
-            let first = resolve::parse_playlist(&source.hooks, url, body).await?;
+        Sniffed::Playlist(response) => {
+            let first = resolve::parse_playlist(&source.hooks, response).await?;
             let resolved = resolve::resolve_playlist(
                 http,
                 source,
@@ -96,10 +94,7 @@ async fn sniff(http: &Http, url: &Url, cancel: &CancellationToken) -> Result<Sni
                 cancel,
             )
             .await?;
-        return Ok(Sniffed::Playlist {
-            url: response.url,
-            body: response.body,
-        });
+        return Ok(Sniffed::Playlist(response));
     }
     let content_type = headers::content_type(stream.headers());
     if let Some(content_type) = content_type.as_deref().filter(|t| headers::is_html(t)) {
@@ -118,10 +113,10 @@ async fn sniff(http: &Http, url: &Url, cancel: &CancellationToken) -> Result<Sni
     }))
 }
 
-/// 内容开头（去掉 UTF-8 的 BOM 与空白）是 `#EXTM3U`。
+/// 内容开头（去掉 UTF-8 的 BOM 与空白）是 `#EXTM3U`，或是 MPD。
 fn is_playlist(head: &[u8]) -> bool {
     let text = head.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(head);
-    text.trim_ascii_start().starts_with(b"#EXTM3U")
+    text.trim_ascii_start().starts_with(b"#EXTM3U") || hs_m3u8_dash::looks_like_mpd(head)
 }
 
 #[cfg(test)]

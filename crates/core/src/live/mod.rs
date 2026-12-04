@@ -146,7 +146,7 @@ struct Recorder<'a> {
 /// 本次的记录有须核对的差别时（见 [`WorkDir::source_change`]），能否改记见 [`session`]。
 pub(crate) async fn record(
     ctx: Context<'_>,
-    tracks: Vec<ResolvedTrack>,
+    mut tracks: Vec<ResolvedTrack>,
     options: LiveOptions,
     merge: Option<(Vec<Streams>, Container)>,
 ) -> Result<Outcome, Error> {
@@ -169,6 +169,17 @@ pub(crate) async fn record(
         }
         None => (None, Vec::new()),
     };
+    for (track, files) in tracks.iter_mut().zip(&stored.segments) {
+        if let Some(numbering) = &mut track.numbering {
+            let latest = files.last().map(|f| f.name.session);
+            let recorded: Vec<_> = files
+                .iter()
+                .filter(|f| Some(f.name.session) == latest)
+                .map(|f| (f.name.id, f.name.sequence))
+                .collect();
+            numbering.continue_from(&recorded, &mut track.playlist);
+        }
+    }
     let states = live_tracks(&tracks, &stored, now)?;
     let mut recorder = Recorder::new(&ctx, options, states, phase, merge, media);
     recorder.start_merge_check(batches);
@@ -227,14 +238,7 @@ fn live_tracks(
     tracks
         .iter()
         .enumerate()
-        .map(|(i, track)| {
-            LiveTrack::new(
-                track.url.clone(),
-                &track.playlist,
-                stored.duration_us(i),
-                now,
-            )
-        })
+        .map(|(i, track)| LiveTrack::new(track, stored.duration_us(i), now))
         .collect()
 }
 
@@ -835,6 +839,10 @@ fn waitable_refresh_error(error: &Error) -> Option<RefreshReason> {
             }),
             hls::Malformed::NotAPlaylist | hls::Malformed::NotUtf8 | hls::Malformed::Mixed => None,
         },
+        Error::Mpd { line, what, .. } => Some(RefreshReason::Mpd {
+            line: *line,
+            what: what.clone(),
+        }),
         _ => error.http_failure().map(RefreshReason::Http),
     }
 }

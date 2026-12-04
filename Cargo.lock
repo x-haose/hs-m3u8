@@ -672,6 +672,7 @@ dependencies = [
  "fs4",
  "futures-util",
  "h2",
+ "hs-m3u8-dash",
  "hs-m3u8-hls",
  "hs-m3u8-remux",
  "hs-m3u8-subtitle",
@@ -688,6 +689,16 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-util",
+ "url",
+]
+
+[[package]]
+name = "hs-m3u8-dash"
+version = "0.2.0"
+dependencies = [
+ "hs-m3u8-hls",
+ "roxmltree",
+ "thiserror",
  "url",
 ]
 
@@ -1723,6 +1734,15 @@ dependencies = [
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "roxmltree"
+version = "0.21.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9da7f59328b09405b181fee1018925fad50f157afb43c0c0f5c522c256dd5907"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]

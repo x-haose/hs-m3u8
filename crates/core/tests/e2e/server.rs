@@ -264,7 +264,14 @@ async fn serve(State(state): State<Arc<ServerState>>, uri: Uri, headers: HeaderM
                 .strip_prefix("bytes=")
                 .and_then(|r| r.split_once('-'))
                 .unwrap();
-            let (start, end): (usize, usize) = (start.parse().unwrap(), end.parse().unwrap());
+            // 没写终点即到末尾
+            let last = || body.len() - 1;
+            let end = if end.is_empty() {
+                last()
+            } else {
+                end.parse().unwrap()
+            };
+            let start: usize = start.parse().unwrap();
             let content_range = format!("bytes {start}-{end}/{}", body.len());
             (
                 StatusCode::PARTIAL_CONTENT,
