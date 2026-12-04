@@ -1,6 +1,6 @@
 # hs-m3u8-core
 
-HLS（m3u8）下载引擎：选轨、并发下载、AES-128 解密与校验、断点续传、直播录制，输出 MP4、Matroska 或可直接播放的本地 HLS 目录。[hs-m3u8](https://github.com/x-haose/hs-m3u8) 的 Python 包与桌面下载器 [hs-dlx](https://github.com/x-haose/hs-dlx) 都用它。接口未定型，0.x 的次版本之间会有不兼容的改动。
+HLS（m3u8）与 DASH（mpd）下载引擎：选轨、并发下载、AES-128 解密与校验、断点续传、直播录制，输出 MP4、Matroska 或可直接播放的本地 HLS 目录。[hs-m3u8](https://github.com/x-haose/hs-m3u8) 的 Python 包与桌面下载器 [hs-dlx](https://github.com/x-haose/hs-dlx) 都用它。接口未定型，0.x 的次版本之间会有不兼容的改动。
 
 ## 用法
 

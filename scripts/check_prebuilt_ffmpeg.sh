@@ -11,7 +11,7 @@ code() { sed -e '/^[[:space:]]*#/d' -e '/^[[:space:]]*$/d'; }
 tag="ffmpeg-$(constant VERSION)-$(constant REVISION)"
 published=$(git show "$tag:third_party/ffmpeg/build.sh")
 if ! diff <(code <<< "$published") <(code < third_party/ffmpeg/build.sh); then
-  echo "build.sh 与编出预编译库 $tag 的不同：发新的一版预编译库，步骤见 README「开发」" >&2
+  echo "build.sh 与编出预编译库 $tag 的不同：发新的一版预编译库，步骤见 CONTRIBUTING.md「发布」" >&2
   exit 1
 fi
 

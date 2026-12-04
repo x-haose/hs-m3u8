@@ -1,39 +1,25 @@
-# hs-m3u8
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/x-haose/hs-m3u8/main/assets/banner-dark.svg">
+    <img src="https://raw.githubusercontent.com/x-haose/hs-m3u8/main/assets/banner-light.svg" alt="hs-m3u8" width="640">
+  </picture>
+</p>
 
-HLS（m3u8）下载：并发拉取、AES-128 解密与校验、断点续传、直播录制，输出 MP4 或可直接播放的本地 HLS。下载引擎用 Rust 写成，Python 包与 Rust 库共用；合并 MP4 用静态链接的精简 FFmpeg，不需要另装 FFmpeg。
+<p align="center">
+  下载 HLS（m3u8）与 DASH（mpd）视频流，存成一个能直接播放的文件。<br>
+  Rust 引擎，Python 与 Rust 接口，FFmpeg 已内置。
+</p>
 
-## 安装
+<p align="center">
+  <a href="https://pypi.org/project/hs-m3u8/"><img src="https://img.shields.io/pypi/v/hs-m3u8?label=PyPI&color=2C50B0" alt="PyPI 版本"></a>
+  <a href="https://crates.io/crates/hs-m3u8-core"><img src="https://img.shields.io/crates/v/hs-m3u8-core?label=crates.io&color=C43E2B" alt="crates.io 版本"></a>
+  <a href="https://pypi.org/project/hs-m3u8/"><img src="https://img.shields.io/badge/Python-3.12%2B-16958D" alt="Python 3.12 及以上"></a>
+  <a href="https://github.com/x-haose/hs-m3u8/actions/workflows/rust.yml"><img src="https://github.com/x-haose/hs-m3u8/actions/workflows/rust.yml/badge.svg?branch=main" alt="检查"></a>
+</p>
 
 ```bash
 pip install hs-m3u8
 ```
-
-需要 CPython 3.12 及以上。自由线程版不支持：没有 wheel，从源码构建后导入时解释器会重新开启 GIL。预编译的 wheel 覆盖 Linux x86_64 与 aarch64（glibc 2.28 及以上）、macOS 11 及以上的 Apple 芯片机型、Windows x86_64；其他平台从源码构建，见「从源码构建」。
-
-## 能力
-
-- 点播：TS、fMP4 与打包音频分片，AES-128（含加密的 init 段）、字节范围、不连续段；视频与独立音频 rendition 合并为一个 MP4，不重编码，也可输出可直接播放的本地 HLS 目录，或两者都要。来源标了 EXT-X-GAP 的分片不取，在结果里如实报告。
-- 合并成 MP4 的编码：
-  - fMP4 里：H.264、HEVC、AV1、VP9 视频，AAC、AC-3、E-AC-3、MP3、MP2、FLAC、Opus、ALAC 音频；
-  - TS 与打包音频里：H.264、HEVC 视频，AAC、AC-3、E-AC-3、MP3、MP2 音频；
-  - MP3 采样率不低于 16 kHz，TS 与打包音频里的 E-AC-3 每帧 6 块、只有一个独立子流；
-  - 每条轨只取第一路视频与第一路音频（如 TS 里有多路音频时只取第一路，其余的在合并结果里列出），本地 HLS 原样保留全部；
-  - MP4 里的 MP3、MP2 音轨，苹果基于 AVFoundation 的播放器（QuickTime Player、Safari 等）认不出。
-- 多条音轨与字幕：同时下多条独立的音频与字幕 rendition，合并为 MP4 或 Matroska（MKV，收得下 MP4 收不下的编码，如 Vorbis），各轨写上语言、名称与默认标志；HLS 的分段 WebVTT 字幕按 X-TIMESTAMP-MAP 对齐画面，按不连续段序号对到同号的那段画面上（字幕播放列表的不连续段与画面对不上的部分不进输出、在结果里列出），封进 MKV（SubRip）或 MP4（mov_text），或另存为 SRT、WebVTT 文件。选到的字幕拉不到时任务失败（探测时只标出）；fMP4 里的字幕（wvtt、stpp）与隐藏字幕（CLOSED-CAPTIONS）不支持：自动选到的跳过并列出，点名选的开始任务时报错（探测时同样只标出、列为跳过）。
-- 按偏好选轨：清晰度上限、画质优先或兼容优先、音频与字幕的语言次序；也可只要音频，或只下其中一段（从关键帧裁，不重编码）。
-- 限速：每个任务的与所有任务合计的，运行中可改。
-- 续传：分片落盘即完整，中断后再次运行只补缺的；播放列表变了时明确拒绝。
-- 下载时校验分片：解密失败、不是媒体数据的内容拒收；空的响应、fMP4 的顶层 box 或 moof 里声明的样本数据超出数据、TS 或打包音频截在包或帧中间（加密的看解出的内容）时，按没写完重新取，直播里仍没写完的记为缺失。恰好截在 TS 包、音频帧或两组 moof/mdat 之间的看不出，合并出的内容比声明的时长短。
-- 直播录制：按 RFC 8216 的节奏刷新，窗口滑过、取不到或来源标了 EXT-X-GAP 的分片在结果里如实报告；可从最早的分片或末尾往回一段开始录；只有一条音视频轨时编码器重启（序号回退）后另起会话接着录；字幕轨的故障不结束录制，没录到的尾部在结果里列出；中断后续录，或不联网只合并已录到的。
-- 站点适配回调：改写播放列表、修改请求、变换 key、变换分片；也可直接给出 key 与 IV（EXT-X-KEY 没写 URI 时要靠它）。
-- 失败按处理方式分类：改请求再试、来源本身不行、可稍后重试的网络故障等，异常带类型化的原因。
-- DRM、SAMPLE-AES、用绝对位置寻址的 fMP4（tfhd 写了 base_data_offset，RFC 8216 不允许）、只有关键帧的播放列表（EXT-X-I-FRAMES-ONLY）、增量更新（EXT-X-SKIP）与 TS 的 init 段不支持，遇到即明确报错。
-
-## 用法（Python）
-
-只有异步接口，脚本用 `asyncio.run`。所有类型、属性与参数都有类型标注与说明，`mypy --strict` 与 basedpyright 严格模式下可用。
-
-给地址与保存路径，下载最高清的变体，存成 MP4：
 
 ```python
 import asyncio
@@ -43,7 +29,26 @@ from hs_m3u8 import download
 asyncio.run(download("https://example.com/master.m3u8", "downloads/video.mp4"))
 ```
 
-站点要求请求头时加 `headers={"Referer": "https://example.com/"}`；中断后再次调用即续传。要先探测清晰度与音轨、看进度、录制直播、调并发、输出本地 HLS 或用站点适配回调，用 `Engine`：
+给一个地址和一个保存路径，就下载最高清的一档，原样合并成 MP4，不重新编码。中断了再运行一次，只补没下完的部分。`.mpd` 地址用法相同。
+
+## 能做什么
+
+| 功能 | 说明 |
+|---|---|
+| **点播** | 并发下载、解密、逐片校验，音画分离的自动合并 |
+| **直播** | 边播边录，可以往回多录一段；窗口滑过或取不到的部分在结果里列明；中断后接着录 |
+| **续传** | 分片落盘即完整；来源换了内容会拒绝续传，不会把两个视频拼到一起 |
+| **选轨** | 按清晰度上限、语言次序、编码兼容性挑；也能只要音频，或只要其中一段 |
+| **字幕与多音轨** | 封进 MKV、MP4，或另存为 SRT、WebVTT |
+| **限速** | 单个任务与全部任务各有上限，运行中随时改 |
+| **站点适配** | 用回调改写播放列表、请求、密钥与分片 |
+| **输出** | MP4、MKV，或可以直接播放的本地 HLS 目录 |
+
+## 常用写法
+
+接口都是异步的，脚本里用 `asyncio.run`。所有类型都有标注与说明，`mypy --strict` 与 basedpyright 严格模式下可用。
+
+### 先探测，再下载
 
 ```python
 import asyncio
@@ -54,45 +59,32 @@ from hs_m3u8 import Engine, JobRequest, OutputOptions, Source, Target
 async def main() -> None:
     engine = Engine()
     source = Source("https://example.com/master.m3u8")
-    probe = await engine.probe(source)  # 可选的清晰度与音轨、各轨的分片数与时长、是否直播
+    probe = await engine.probe(source)  # 可选的清晰度、音轨与字幕，时长，是否直播
     if probe.master is not None:
         print("将下载", probe.master.selected.variant.resolution)
     job = engine.start(JobRequest(source, OutputOptions(Target.Mp4("downloads/video.mp4"))))
-    output = await job.wait()  # 等待期间可用 job.progress() 看进度，录制直播时用 job.stop() 停止
+    output = await job.wait()  # 等待期间用 job.progress() 看进度
     print("已保存到", output.mp4.path if output.mp4 else None)
 
 
 asyncio.run(main())
 ```
 
-要几条音轨与字幕、存成 MKV 时：
-
-```python
-from hs_m3u8 import (
-    AudioChoice,
-    Container,
-    OutputOptions,
-    Preference,
-    SubtitleFileFormat,
-    SubtitleOutput,
-    SubtitleChoice,
-    Target,
-)
-
-# 交给 Source(..., preference=preference)
-preference = Preference(audio=AudioChoice.All(), subtitles=SubtitleChoice.All())
-options = OutputOptions(
-    Target.File(path="downloads/video.mkv", container=Container.Matroska()),
-    subtitles=SubtitleOutput(files=SubtitleFileFormat.Srt()),  # 字幕封进 MKV，并在旁边另存 SRT
-)
-```
-
-按偏好选清晰度与语言，只下其中一段，并限速：
+### 选清晰度与语言，只要一段，限速
 
 ```python
 from datetime import timedelta
 
-from hs_m3u8 import AudioChoice, Clip, JobRequest, OutputOptions, Preference, Source, Target, VariantChoice
+from hs_m3u8 import (
+    AudioChoice,
+    Clip,
+    JobRequest,
+    OutputOptions,
+    Preference,
+    Source,
+    Target,
+    VariantChoice,
+)
 
 preference = Preference(
     variant=VariantChoice.Preferred(max_height=1080),
@@ -106,99 +98,129 @@ request = JobRequest(
 )
 ```
 
-合并文件在 `output.merged`（`output.mp4` 只在合并文件是 MP4 时有），另存的字幕文件在 `output.subtitle_files`，与所选字幕一一对应。选了字幕却既不封进、也不另存、又没有本地 HLS 输出时报参数错误。
+### 全部音轨与字幕，存成 MKV
 
-选轨偏好、请求头与代理、站点适配回调在 `Source` 上，输出种类与任务目录在 `OutputOptions` 上，并发、限速、只要的一段、只要音频、直播录制方式与自定义 key 在 `JobRequest` 上。中断后用同样的请求再次运行即续传，选轨偏好变了而选的仍是同一内容（如重新探测后再选）时用 `JobRequest(..., reselect=True)`，核对过已下载的确是同一内容才沿用；换清晰度另开任务目录；直播用 `job.stop()` 停止并写出已录到的部分。放弃任务用 `Engine.discard(任务目录)`，它会收拾写到一半的输出。1.0 起，升级本库后旧版本留下的任务目录照常续传、合并与放弃；任务目录的格式版本比所用的库写的新时（用旧版本打开新版本写的）抛 `WorkDirError`（`WorkDirProblem.UnsupportedVersion`）。数据类、枚举取值与异常都能 pickle（如交给进程池），只保证同一版本之间。
+```python
+from hs_m3u8 import (
+    AudioChoice,
+    Container,
+    OutputOptions,
+    Preference,
+    SubtitleChoice,
+    SubtitleFileFormat,
+    SubtitleOutput,
+    Target,
+)
 
-仓库的 [examples](https://github.com/x-haose/hs-m3u8/tree/main/examples) 目录里是可以直接运行的示例，用的是公开的测试流：`download.py`（最简单的用法）、`progress.py`（进度与失败的分类）、`probe.py`（探测后挑清晰度）、`live.py`（录制直播，Ctrl+C 停止）、`hooks.py`（站点适配回调）、`batch.py`（批量下载）。
+# 交给 Source(..., preference=preference)
+preference = Preference(audio=AudioChoice.All(), subtitles=SubtitleChoice.All())
+options = OutputOptions(
+    Target.File(path="downloads/video.mkv", container=Container.Matroska()),
+    subtitles=SubtitleOutput(files=SubtitleFileFormat.Srt()),  # 字幕封进 MKV，并在旁边另存 SRT
+)
+```
 
-## 从 0.1.x 迁移
+### 录直播
 
-| 0.1.x | 1.0 |
+```python
+from datetime import timedelta
+
+from hs_m3u8 import JobRequest, LiveOptions, OutputOptions, Source, Target
+
+request = JobRequest(
+    Source("https://example.com/live.m3u8"),
+    OutputOptions(Target.Mp4("downloads/live.mp4")),
+    # 从一分钟前开始，最多录两小时
+    live=LiveOptions(max_duration=timedelta(hours=2), from_end=timedelta(minutes=1)),
+)
+```
+
+`job.stop()` 停止录制并写出已录到的部分。
+
+### 站点要求请求头
+
+```python
+from hs_m3u8 import HttpOptions, Source
+
+source = Source(
+    "https://example.com/master.m3u8",
+    http=HttpOptions(headers={"Referer": "https://example.com/"}),
+)
+```
+
+签名、加过一层的密钥、伪装成图片的分片，用 `Hooks` 处理。
+
+可以直接运行的完整示例在 [examples](https://github.com/x-haose/hs-m3u8/tree/main/examples)：[最简单的下载](https://github.com/x-haose/hs-m3u8/blob/main/examples/download.py)、[进度与失败分类](https://github.com/x-haose/hs-m3u8/blob/main/examples/progress.py)、[挑清晰度](https://github.com/x-haose/hs-m3u8/blob/main/examples/probe.py)、[录直播](https://github.com/x-haose/hs-m3u8/blob/main/examples/live.py)、[站点适配回调](https://github.com/x-haose/hs-m3u8/blob/main/examples/hooks.py)、[批量下载](https://github.com/x-haose/hs-m3u8/blob/main/examples/batch.py)。
+
+## 支持范围
+
+| | HLS | DASH |
+|---|---|---|
+| 点播与直播 | 支持 | 支持 |
+| 分片格式 | TS、fMP4、打包音频 | fMP4 |
+| 加密 | AES-128，可自带密钥 | 不支持 |
+| 分段方式 | 字节范围、不连续段、EXT-X-GAP | SegmentTemplate、SegmentTimeline、SegmentList、SegmentBase，多个 Period |
+| 字幕 | WebVTT、TTML，含 fMP4 里的 wvtt、stpp | 同左 |
+
+| 编码 | fMP4 | TS 与打包音频 |
+|---|---|---|
+| 视频 | H.264、HEVC、AV1、VP9 | H.264、HEVC |
+| 音频 | AAC、AC-3、E-AC-3、MP3、MP2、FLAC、Opus、ALAC | AAC、AC-3、E-AC-3、MP3、MP2 |
+
+**不支持**：DRM（Widevine、PlayReady、FairPlay）、SAMPLE-AES、DASH 里的 WebM、图形字幕。遇到时明确报错，不会留下一个放不了的文件。
+
+<details>
+<summary><b>编码与合并的限制</b></summary>
+
+- 每条轨只取第一路视频与第一路音频；TS 里有多路音频时其余的在合并结果里列出，本地 HLS 原样保留全部。
+- 放不进 MP4 的编码（如 Vorbis）可以存 MKV；两种都放不进的（如 TS 里的 Opus）可以只输出本地 HLS。
+- MP3 采样率不低于 16 kHz；TS 与打包音频里的 E-AC-3 每帧 6 块、只有一个独立子流。
+- MP4 里的 MP3、MP2 音轨，QuickTime Player、Safari 等基于 AVFoundation 的播放器认不出。
+- 不支持用绝对位置寻址的 fMP4（tfhd 写了 base_data_offset）、只有关键帧的播放列表、增量更新（EXT-X-SKIP）与 TS 的 init 段。
+
+</details>
+
+<details>
+<summary><b>校验查得出什么</b></summary>
+
+解密失败、不是媒体数据的内容拒收。空的响应、样本数据超出分片、截在包或帧中间的，按没写完重新取；直播里仍没写完的记为缺失。恰好截在 TS 包、音频帧或两组 moof/mdat 之间的看不出，合并出的内容会比声明的时长短。
+
+</details>
+
+<details>
+<summary><b>续传与任务目录</b></summary>
+
+- 分片存在任务目录里，默认与输出同级、名为 `<主名>.hsdl`，成功后删除。中断后用同样的请求再次运行即续传；换清晰度另开任务目录。
+- 重新探测后再选，偏好的写法变了而选的仍是同一内容时，用 `JobRequest(..., reselect=True)`，核对过确是同一内容才沿用。
+- 放弃任务用 `Engine.discard(任务目录)`，它会收拾写到一半的输出；只写出已录到的直播用 `Engine.merge_recorded`。
+- 1.0 起升级本库后，旧版本留下的任务目录照常续传、合并与放弃；反过来用旧版本打开新版本写的，抛 `WorkDirError`。
+
+</details>
+
+## 出错时
+
+失败一律抛 `HsM3u8Error` 的子类，按该怎么办分类：
+
+| 异常 | 怎么办 |
 |---|---|
-| `await M3u8Downloader(m3u8_url, save_path, ...).run()` | `await download(m3u8_url, mp4_path)`；用到 `headers` 以外的参数时写成 `await Engine().start(JobRequest(Source(m3u8_url), OutputOptions(Target.Mp4(mp4_path)), live=None)).wait()` |
-| `run()` 不返回结果；分片取不到等抛 hssp 的 `RequestException`，key 不对等抛 `ValueError`，空的播放列表与合并结果为空只写进日志 | 失败一律抛 `HsM3u8Error` 的子类，原来 `except RequestException`、`except ValueError` 的地方改为 `except HsM3u8Error`：`RequestError` 要改请求，`retryable` 为真的稍后重试可能成功 |
-| MP4 已存在时跳过，同一份列表可以反复运行 | 抛 `OutputExistsError`：要跳过就捕获它，要替换用 `OutputOptions(overwrite=True)` |
-| `save_path` 是目录：MP4 写在 `save_path/<目录名>.mp4`，分片在 `save_path/hls` | `Target.Mp4` 给 MP4 文件的路径；分片在任务目录（默认与 MP4 同级、名为 `<主名>.hsdl`） |
-| `run()`（默认 `del_hls=False`）：MP4 之外留下可直接播放的 HLS 目录 | `Target.Both(mp4=..., hls=...)`；只要 MP4（`del_hls=True`）用 `Target.Mp4`。`OutputOptions(keep_work_dir=True)` 留下的是续传用的任务目录，不能直接播放 |
-| `run(merge=False)` | `Target.Hls`：可直接播放的本地 HLS 目录 |
-| `headers` | `download(..., headers=...)`，或 `HttpOptions(headers=...)` |
-| `max_workers`：只限拉播放列表的请求，分片一次全部发出 | `JobRequest(concurrency=...)` 限每个任务同时下载的分片数；所有任务合计另受 `Engine(max_requests=...)` 限制，并发调大时一并调大 |
-| `key=M3u8Key(key, iv)`：key 不校验长度（16、24、32 字节可用，其他长度合并时抛 `ValueError`），iv 可写十六进制字符串 | `JobRequest(key=KeyOverride(key, iv=...))`，key 须 16 字节（AES-128），iv 是 16 字节的 `bytes`（十六进制字符串用 `bytes.fromhex(iv.removeprefix("0x"))` 转） |
-| `is_decrypt` | 不需要：按播放列表的 `EXT-X-KEY` 解密 |
-| `get_m3u8_func`、`m3u8_response_after` | `Hooks.on_playlist`（返回改写后的文本） |
-| `m3u8_request_before`、`key_request_before`、`ts_request_before` | `Hooks.on_request`（`purpose` 区分用途）：只改地址与请求头，不能改请求方法、请求体、代理、超时与重试，也不能直接给出响应 |
-| `key_response_after` | `Hooks.on_key` |
-| `ts_response_after` | `Hooks.on_segment`，init 段（`EXT-X-MAP`）为 `Hooks.on_init` |
-| 回调可以是协程（`get_m3u8_func` 除外），都在事件循环所在的线程里执行 | 回调是普通函数，在后台线程里并发调用，有状态的回调要自己加锁（见 `Hooks`） |
-| 不校验 TLS 证书 | 默认校验；来源可信而证书有问题时设 `HttpOptions(insecure=True)` |
-| 代理：先看环境变量，没设时 macOS 与 Windows 上读系统设置里的 HTTP/HTTPS 代理，系统设置用了 PAC 时直连 | 默认 `Proxy.System()` 读同样的来源（环境变量另认 `all_proxy` 与 socks 地址）；系统设置用了 PAC 或自动发现时报 `SystemProxyError`，改用 `Proxy.Direct()` 或 `Proxy.Url(...)` |
-| 日志（loguru、`<save_path>/<名>.log`） | 不写日志：进度看 `job.progress()`，失败看异常 |
-| FFmpeg 的 MP4 封装器收的编码都合并（如 TS 里的 Opus、MPEG-2 视频），不收的抛 PyAV 的异常 | 放不进 MP4 的编码（如 TS 里的 Opus、MPEG-2 视频）报 `Mp4UnsupportedError`，改用 `Target.Hls` |
-| `M3u8Key`、`start()`、`merge()`、`ts_to_mp4()`、`get_ts_list()`、`save_file()` | 已移除，对应的用法见上面各行 |
-| 包本身是纯 Python，依赖 PyAV、curl_cffi 等二进制包，能装的平台以它们的 wheel 为准 | 预编译的 wheel 只覆盖「安装」一节列的平台（不含 Intel Mac 与 musl Linux），其他平台从源码构建 |
-| Python ≥ 3.10 | Python ≥ 3.12 |
+| `RequestError` | 改请求：参数不对、输出已存在、选轨与来源不符、换一种输出格式 |
+| `SourceError` | 来源本身不行：加密、格式或内容不支持，重试没有用 |
+| `error.retryable` 为真 | 网络或服务器的临时故障，稍后再运行一次即续传 |
 
-## 用法（Rust）
+## 安装
 
-下载引擎是 Rust 库 [`hs-m3u8-core`](https://github.com/x-haose/hs-m3u8/blob/main/crates/core/README.md)，接口未定型（0.x）。
+需要 CPython 3.12 及以上，自由线程版不支持。预编译的包覆盖：
+
+| 系统 | 架构 |
+|---|---|
+| Linux（glibc 2.28 及以上） | x86_64、aarch64 |
+| macOS 11 及以上 | Apple 芯片 |
+| Windows | x86_64 |
+
+其他平台[从源码安装](https://github.com/x-haose/hs-m3u8/blob/main/CONTRIBUTING.md#从源码安装)。从 0.1.x 升级见[迁移说明](https://github.com/x-haose/hs-m3u8/blob/main/MIGRATION.md)。
+
+Rust 项目直接用引擎 [`hs-m3u8-core`](https://github.com/x-haose/hs-m3u8/blob/main/crates/core/README.md)；要图形界面用桌面下载器 [hs-dlx](https://github.com/x-haose/hs-dlx)。
 
 ## 许可证
 
-本项目按 MIT 许可证发布。wheel 里的扩展模块静态链接了 FFmpeg（LGPL 2.1 或更高版本）与若干 Rust crate：声明、各许可证的全文、FFmpeg 源码的取得方式与换用修改过的 FFmpeg 的做法见 `LICENSES/NOTICE.txt`（wheel 里在 `*.dist-info/licenses/` 下，源码分发包里在 `LICENSES/` 下）。
-
-## 从源码构建
-
-没有预编译 wheel 的平台上，pip 会下载源码分发包构建。需要 Rust（rustup 按 `rust-toolchain.toml` 装对应的版本）、C 编译器、make 与 xz；FFmpeg 要先单独编译（源码分发包里带着 FFmpeg 的源码包，不必另外下载）。FFmpeg 的绑定只预生成了有 wheel 的那几个目标的，其他平台要另装 libclang，并把最后一步换成 `pip install . --config-settings="build-args=--features bindgen"`，在构建时生成绑定：
-
-```bash
-pip download --no-binary :all: --no-deps hs-m3u8
-tar -xzf hs_m3u8-*.tar.gz
-cd hs_m3u8-*/
-bash third_party/ffmpeg/build.sh
-pip install .
-```
-
-Windows 上在已加载 MSVC 环境的 MSYS2 里运行 `build.sh`。已按同一版本 `build.sh` 的参数编译安装过 FFmpeg 时，把环境变量 `FFMPEG_DIR` 设为它的安装目录，再直接 `pip install hs-m3u8` 即可（其他平台同样要加上面的 `--config-settings`）。
-
-## 开发
-
-| 目录 | 内容 |
-|---|---|
-| `crates/hls` | 播放列表解析、规范化、选轨 |
-| `crates/core` | 下载、解密与校验、续传、直播录制、合并（Rust 公开 API 未定型） |
-| `crates/remux` | 转封装为 MP4 或 Matroska（静态链接的精简 FFmpeg） |
-| `crates/ffmpeg-sys` | FFmpeg 的原始绑定与静态库的来源（下载预编译的，或自己编译的） |
-| `crates/subtitle` | WebVTT 与 X-TIMESTAMP-MAP 的解析，SRT、WebVTT、mov_text 的写出 |
-| `crates/sysproxy` | 读系统的代理设置 |
-| `crates/py` | Python 绑定（`hs_m3u8`） |
-
-桌面下载器在独立的仓库 [hs-dlx](https://github.com/x-haose/hs-dlx)，经 git 依赖使用这里的 `hs-m3u8-core`。
-
-需要：Rust（版本由 `rust-toolchain.toml` 固定）、[uv](https://docs.astral.sh/uv/)（版本见 `pyproject.toml` 的 `required-version`）、cargo-deny 与 cargo-llvm-cov（版本见 `.github/workflows/rust.yml`）；macOS 另需 Xcode 命令行工具；编译 FFmpeg 还要 C 编译器、make、curl 与 xz。Python 开发工具由 uv 按 `uv.lock` 装进 `.venv`（默认 Python 3.12）。
-
-```bash
-make ffmpeg       # 下载并编译精简 FFmpeg 静态库到 third_party/ffmpeg/dist，只需一次
-make check        # 全部检查：Rust（格式、依赖方向、禁止压制属性、cargo-deny、随发布包的声明、clippy、文档、测试、覆盖率）、Python 与对外契约
-make py_develop   # 构建扩展模块并装进 .venv
-make py_test      # Python 端到端测试
-make py_cov       # Python 绑定的覆盖率：插桩后生成一遍存根、跑一遍端到端测试
-make py_stubs     # 改了绑定的类型后重新生成类型存根（python/hs_m3u8）
-make licenses     # 依赖或 FFmpeg 的版本变了之后重新生成 LICENSES 下的声明
-make compat       # 对外契约与最近的发布比较：Python 接口（griffe）、已发布的任务目录样本不得改动
-uv run --no-sync python examples/download.py   # 运行示例（先 make ffmpeg 与 make py_develop）
-```
-
-发布 Rust 包到 crates.io：升 `Cargo.toml` 里 `workspace.package` 的版本与 `workspace.dependencies` 里各包要求的版本（`hs-m3u8-ffmpeg-sys` 的版本在它自己的 `Cargo.toml`），更新 `Cargo.lock` 与 `fuzz/Cargo.lock`，用 `cargo publish --workspace --dry-run` 试过后在 main 上 `cargo publish --workspace`。中途失败时（如 crates.io 对新包名限速：连发 5 个后每 10 分钟 1 个）用 `-p` 补发剩下的。发布后不能删除，只能撤回（yank）。
-
-预编译的 FFmpeg 由 `.github/workflows/ffmpeg.yml` 编出：手动运行只把各目标的压缩包作为附件，推标签 `ffmpeg-<FFmpeg 版本>-<构建修订号>` 时发布成同名的 Release。改了 `build.sh`（注释与空行之外）后 `make check` 失败，要在同一个分支上发新的一版再合入：
-
-1. 推新标签（同一 FFmpeg 版本的下一个修订号，换了版本从 1 起），等 Release 发出；
-2. 把版本、修订号与 `SHA256SUMS` 里各目标的哈希写进 `crates/ffmpeg-sys/build/download.rs`，更新 `crates/ffmpeg-sys/Cargo.toml` 的 `package.metadata.ffmpeg`，`crates/core/README.md` 与 `crates/ffmpeg-sys/README.md` 里的 Release 链接换成新的；
-3. `hs-m3u8-ffmpeg-sys` 与工作区的版本都升次版本号：依赖方 `cargo update` 时不会换掉链接的 FFmpeg。
-
-Release 发出后不删除重建：打包不逐字节可复现，重编的哈希不同，写死旧哈希的版本就下载不了。
-
-FFmpeg 的绑定（`crates/ffmpeg-sys/src/bindings`）以 CI 生成的为准：换了 FFmpeg 或改了 `crates/ffmpeg-sys/build/generate.rs` 里的清单后推上去，CI 在各目标上重新生成，与仓库里的不一致时失败，并把新文件作为附件 `ffmpeg-bindings-<目标>` 上传，照它提交。不同的 libclang 生成的文件会有细微差别（如指针的 const）；CI 用的是运行机镜像里的（manylinux 容器的 clang-devel、macOS 的 Xcode、Windows 预装的 LLVM，版本打印在这一步的日志里），镜像更新换了 libclang 时也可能要照附件重新提交。本地的 `scripts/ffmpeg_bindings.py`（要 libclang）只用于调试。
-
-换 Python 版本另给目录，如 `make py_test VENV=.venv-3.15 UV_PYTHON=3.15`。Windows：在已加载 MSVC 环境的 MSYS2 中运行 `third_party/ffmpeg/build.sh`，其余步骤见 `.github/workflows/rust.yml`。发布用的 sdist 与各平台 wheel 由 `.github/workflows/wheels.yml` 构建并测试；推送标签 `v<主>.<次>.<修订>`（与 `crates/py/Cargo.toml` 的版本一致，提交已在 main 上）时，另对那个提交跑 `.github/workflows/rust.yml` 的全部检查，都通过后发布到 PyPI。升了 job.json 的格式版本（`crates/core/src/workdir/record.rs`）时，用 `cargo test -p hs-m3u8-core --test e2e -- --ignored --exact samples::write_samples` 生成新版本的任务目录样本；升了 outputs.json 的（`outputs.rs`）时，照 `tests/fixtures/workdir/outputs` 下已有的写法手写新版本各平台的记录与推出的保留名。没有当前版本的样本时测试失败。
+MIT。安装包里静态链接了 FFmpeg（LGPL 2.1 或更高版本）与若干 Rust 库，声明、许可证全文、FFmpeg 源码的取得方式与换用修改版的做法见 [`LICENSES/NOTICE.txt`](https://github.com/x-haose/hs-m3u8/blob/main/LICENSES/NOTICE.txt)。

@@ -3,7 +3,7 @@ name: ffmpeg
 # 预编译的 FFmpeg 静态库：hs-m3u8-ffmpeg-sys 不设 FFMPEG_DIR 时按目标下载的那几个文件。每个目标用 build.sh 从核对过
 # SHA-256 的源码包现编（不用缓存），打成 <目标>.tar.gz（include、lib 与 configure.txt），作为附件上传。推
 # ffmpeg-<FFmpeg 版本>-<构建修订号> 标签时另把它们连同 FFmpeg 源码包、build.sh 与 SHA256SUMS 发布成同名的 GitHub
-# Release（LGPL 要求源码、构建方式与二进制在同一处提供）。发新的一版的步骤见 README「开发」。
+# Release（LGPL 要求源码、构建方式与二进制在同一处提供）。发新的一版的步骤见 CONTRIBUTING.md「发布」。
 # 标签不用 v 开头：wheels.yml 对 v* 标签发布到 PyPI。
 on:
   push:

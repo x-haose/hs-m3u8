@@ -1,7 +1,7 @@
 [package]
 name = "hs-m3u8-core"
 version.workspace = true
-description = "HLS download engine: planning, concurrent segment fetching, AES-128 decryption with verification, resumable work directories, and remuxing into MP4 or Matroska"
+description = "HLS and DASH download engine: planning, concurrent segment fetching, AES-128 decryption with verification, resumable work directories, and remuxing into MP4 or Matroska"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
