@@ -1,0 +1,13 @@
+<?xml version="1.0"?>
+<MPD type="static" mediaPresentationDuration="PT1M2.5S" maxSegmentn="PT2S">
+  <BaseURL>media/</BaseURL>
+  <Period id="a" duration="PT30S">
+    <AdaptationSet mimeType="video/mp2" frameRate="30000/1001">
+      <SegmentTemplate timescale="104444444444401" duration="2000" startNumber="1" media="$RepresentationID$/$Number%mp4"/>
+      <Representation id="v1" bandwidth="1000000" codecs="avc1.64001f" width="1280" height="720"/>
+      <Representation id="v2" bandwidth="500000" codecs="avc1.64001">
+ idth="64/BaseURL></Representation></AdaptationSet>
+ nSe>
+ nSet>
+  </Period>
+</MPD>

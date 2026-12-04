@@ -8,11 +8,11 @@ use roxmltree::Node;
 use crate::mpd::{Kind, Period, Representation, child, children, join, line, malformed, number};
 use crate::{Error, Index};
 
-/// 一条轨最多列出的分片数：每秒一片的直播录满一周也到不了；防止清单写错的重复次数把内存占满。
-const MAX_SEGMENTS: usize = 1_000_000;
+/// 一条轨最多列出的分片数：每秒一片也够一整天；防止清单写错的时长、重复次数把内存占满。
+pub(crate) const MAX_SEGMENTS: usize = 100_000;
 
-/// 没写时移窗口多长的直播，按时钟推算时最多往回列这么多片。
-const MAX_WINDOW: u64 = 100_000;
+/// 按时钟推算的直播最多往回列这么多片：时移窗口更长或没写多长时只取最近的。
+const MAX_WINDOW: u64 = 90_000;
 
 /// 按时长推算分片数时，不足这么多微秒的零头不另算一片：清单里的时长取整后会多出不到一帧。
 const ROUNDING_US: u64 = 50_000;
@@ -167,7 +167,10 @@ fn explicit(representation: Node, found: &[Node], base: &Url) -> Result<Explicit
         }
     };
     let single = match &media {
-        Media::Template(template) => !template.contains("$Number") && !template.contains("$Time"),
+        Media::Template(template) => {
+            let at = |n| expand(template, &id, bandwidth, Some((n, n)));
+            at(1) == at(2)
+        }
         Media::List(list) => list.len() <= 1,
     };
     let timing = match (element("SegmentTimeline"), value("duration")?) {

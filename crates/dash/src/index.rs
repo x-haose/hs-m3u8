@@ -2,7 +2,7 @@
 
 use hs_m3u8_hls::ByteRange;
 
-use crate::segments::scale;
+use crate::segments::{MAX_SEGMENTS, scale};
 
 /// 一个文件的 init 段与各分片。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,9 +65,6 @@ pub fn read_index(head: &[u8]) -> Result<Index, IndexError> {
 /// 最多几级、共几个 sidx：实际见到的是两级、几十个；防止写错的引用套个没完。
 const MAX_DEPTH: usize = 4;
 const MAX_BOXES: usize = 10_000;
-
-/// 一个文件最多几个分片：每秒一片也有十几天。
-const MAX_SEGMENTS: usize = 1_000_000;
 
 /// 从 `at` 起的 sidx 列出的分片，接在 `segments` 后面；指向下一级索引的接着读，`boxes_left` 为还能读几个。
 fn sidx(
