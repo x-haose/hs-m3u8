@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use hs_m3u8_dash::{
     Error, Feature, Index, IndexError, Indexed, Presentation, looks_like_mpd, parse, read_index,
 };
-use hs_m3u8_hls::{ByteRange, RenditionKind, Url, renditions};
+use hs_m3u8_hls::{ByteRange, MediaPlaylist, RenditionKind, Url, renditions};
 
 /// 2020-01-01T00:00:00Z
 const NEW_YEAR: u64 = 1_577_836_800;
@@ -28,13 +28,19 @@ fn vod(body: &str) -> Presentation {
 /// 第 `index` 个变体的分片：地址（去掉共同的开头）、时长（毫秒）、不连续段。
 fn segments(presentation: &Presentation, index: usize) -> Vec<(String, u64, u64)> {
     let track = &presentation.master.variants[index].uri;
-    let media = presentation.media(track, &HashMap::new()).unwrap();
+    let media = media(presentation, track).unwrap();
     let short = |url: &Url| url.as_str().replace("https://cdn.example/", "");
     media
         .segments
         .iter()
         .map(|s| (short(&s.uri), s.duration_us / 1000, s.discontinuity))
         .collect()
+}
+
+/// 地址为 `address` 的轨的分片；没有要先读的索引。
+fn media(presentation: &Presentation, address: &Url) -> Result<MediaPlaylist, Error> {
+    let track = presentation.track(address).unwrap();
+    presentation.media(&track, &HashMap::new())
 }
 
 fn listed(segments: &[(String, u64, u64)]) -> Vec<(&str, u64)> {
@@ -101,7 +107,7 @@ fn templates_are_expanded_with_inherited_attributes() {
         ]
     );
     let track = &presentation.master.variants[0].uri;
-    let media = presentation.media(track, &HashMap::new()).unwrap();
+    let media = media(&presentation, track).unwrap();
     let init = media.segments[0].init.as_ref().unwrap();
     assert_eq!(init.uri.as_str(), "https://cdn.example/a/media/hd/v.mp4");
 }
@@ -136,7 +142,7 @@ fn segment_lists_give_addresses_and_byte_ranges() {
          </SegmentList></Representation></AdaptationSet>",
     );
     let track = &presentation.master.variants[0].uri;
-    let media = presentation.media(track, &HashMap::new()).unwrap();
+    let media = media(&presentation, track).unwrap();
     let [first, second] = &media.segments[..] else {
         panic!("应有两片");
     };
@@ -205,12 +211,75 @@ fn subtitle_files_start_with_the_period() {
          <AdaptationSet mimeType=\"text/vtt\"><Representation id=\"s\"><BaseURL>s.vtt</BaseURL></Representation></AdaptationSet>",
     );
     let track = presentation.master.renditions[0].uri.clone().unwrap();
-    let media = presentation.media(&track, &HashMap::new()).unwrap();
+    let media = media(&presentation, &track).unwrap();
     let [subtitle] = &media.segments[..] else {
         panic!("应是一个文件");
     };
     assert_eq!(subtitle.duration_us, 10_000_000);
     assert_eq!(subtitle.local_offset_us, 100_000_000);
+}
+
+/// 刻度比时长粗时不丢末尾；第一个 S 没写 t 时从 0 起、写了 n 时编号从它起；只有一片的不写时长。
+#[test]
+fn unusual_templates_list_every_segment() {
+    let list = |template: &str, duration: &str| {
+        let text = format!(
+            "<MPD mediaPresentationDuration=\"{duration}\"><Period><AdaptationSet mimeType=\"video/mp4\">\
+             <Representation id=\"v\"><SegmentTemplate {template}</SegmentTemplate></Representation></AdaptationSet></Period></MPD>"
+        );
+        segments(&parse_at(&text, 0).unwrap(), 0)
+    };
+    let names = |found: &[(String, u64, u64)]| -> Vec<String> {
+        found
+            .iter()
+            .map(|(uri, ..)| uri.replace("a/", ""))
+            .collect()
+    };
+    let coarse = list("media=\"$Number$\" duration=\"4\">", "PT8.4S");
+    assert_eq!(names(&coarse), ["1", "2", "3"]);
+    assert_eq!(coarse[2].1, 400);
+    let numbered = list(
+        "media=\"$Number$-$Time$\" presentationTimeOffset=\"4\"><SegmentTimeline><S n=\"9\" d=\"3\" r=\"2\"/></SegmentTimeline>",
+        "PT5S",
+    );
+    assert_eq!(names(&numbered), ["10-3", "11-6"]);
+    let single = list("media=\"whole.mp4\">", "PT5S");
+    assert_eq!(single, [("a/whole.mp4".to_owned(), 5000, 0)]);
+    let repeated = list(
+        "media=\"whole.mp4\" timescale=\"1000000000000\" duration=\"1\">",
+        "PT5S",
+    );
+    assert_eq!(repeated, single);
+    let late = list(
+        "media=\"$Number$\" presentationTimeOffset=\"9000000000000\"><SegmentTimeline><S t=\"0\" d=\"1\" r=\"9000000000000\"/></SegmentTimeline>",
+        "PT5S",
+    );
+    assert_eq!(names(&late), ["9000000000001"]);
+}
+
+/// 时间线相接的 Period 里第一个滑出清单后，后面的仍在原来的不连续段里。
+#[test]
+fn followed_manifests_keep_their_discontinuities() {
+    let period = |start: u64| {
+        format!(
+            "<Period start=\"PT{start}S\" duration=\"PT2S\"><AdaptationSet mimeType=\"video/mp4\"><Representation id=\"v\">\
+             <SegmentTemplate media=\"$Time$\" initialization=\"init\" presentationTimeOffset=\"{start}\">\
+             <SegmentTimeline><S t=\"{start}\" d=\"2\"/></SegmentTimeline></SegmentTemplate></Representation></AdaptationSet></Period>"
+        )
+    };
+    let manifest = |starts: &[u64]| {
+        let periods: String = starts.iter().map(|&start| period(start)).collect();
+        parse_at(&format!("<MPD type=\"dynamic\">{periods}</MPD>"), 0).unwrap()
+    };
+    let mut followed = manifest(&[2, 4]);
+    followed.follow(&manifest(&[0, 2]));
+    let mut later = manifest(&[4, 6]);
+    later.follow(&followed);
+    let groups: Vec<u64> = segments(&later, 0)
+        .iter()
+        .map(|(_, _, group)| *group)
+        .collect();
+    assert_eq!(groups, [0, 0]);
 }
 
 /// 直播按时钟推算：时移窗口里、已整个生成的分片；序号为起点的毫秒数，过一会儿再拉时同一片的不变。
@@ -223,7 +292,7 @@ fn live_templates_list_what_the_clock_says_is_available() {
         let presentation = parse_at(text, seconds).unwrap();
         assert!(presentation.live);
         let track = presentation.master.variants[0].uri.clone();
-        let media = presentation.media(&track, &HashMap::new()).unwrap();
+        let media = media(&presentation, &track).unwrap();
         assert!(!media.ended);
         let shown = |s: &hs_m3u8_hls::Segment| (s.uri.path().to_owned(), s.sequence);
         media.segments.iter().map(shown).collect::<Vec<_>>()
@@ -244,7 +313,7 @@ fn unsupported_manifests_say_what_is_wrong() {
          <ContentProtection schemeIdUri=\"urn:uuid:EDEF8BA9-79D6-4ACE-A3C8-27DCD51D21ED\"/>{representation}</AdaptationSet>"
     ));
     let track = &protected.master.variants[0].uri;
-    let drm = protected.media(track, &HashMap::new()).unwrap_err();
+    let drm = media(&protected, track).unwrap_err();
     assert!(
         matches!(&drm, Error::Unsupported { what: Feature::Drm { scheme }, .. }
             if scheme == "urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"),
@@ -258,6 +327,15 @@ fn unsupported_manifests_say_what_is_wrong() {
     assert!(matches!(
         failed(&webm),
         Error::Unsupported { what: Feature::MediaTypes(types), .. } if types == ["video/webm"]
+    ));
+    // 音频只有 WebM 而视频下得了：不能下出没有声音的视频
+    let silent = webm.replace("video/webm", "video/mp4").replace(
+        "</Period>",
+        "<AdaptationSet mimeType=\"audio/webm\"><Representation id=\"a\"/></AdaptationSet></Period>",
+    );
+    assert!(matches!(
+        failed(&silent),
+        Error::Unsupported { what: Feature::MediaTypes(types), .. } if types == ["audio/webm"]
     ));
     let remote =
         "<MPD xmlns:xlink=\"http://www.w3.org/1999/xlink\">\n<Period xlink:href=\"ad.xml\"/></MPD>";

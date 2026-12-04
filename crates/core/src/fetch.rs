@@ -378,7 +378,7 @@ async fn fetch_segment(
             };
             check(&mut data, container).map_err(content)?;
             if is_subtitle {
-                data = to_webvtt(data, init, segment.local_offset_us).map_err(content)?;
+                data = to_webvtt(data, init, segment).map_err(content)?;
             }
             Ok(data)
         })

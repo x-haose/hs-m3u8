@@ -12,7 +12,7 @@ use hs_m3u8_remux::{Streams, language_aliases};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use crate::dash::Numbering;
+use crate::dash::{DashTrack, SharedManifest};
 use crate::hooks::{HookKind, Hooks, Purpose, run_hook};
 use crate::http::{Http, Permit, Response};
 use crate::info::{SubtitleFormat, SubtitleProblem, SubtitleSupport};
@@ -31,24 +31,8 @@ pub(crate) enum Manifest {
 pub(crate) struct ResolvedTrack {
     pub url: Url,
     pub playlist: MediaPlaylist,
-    /// 来源是 DASH 时：给它的分片编的序号，直播刷新时接着编
-    pub numbering: Option<Numbering>,
-}
-
-impl ResolvedTrack {
-    /// `playlist` 为 `url` 的分片；来源是 DASH 时（`dash`）序号还没编过。
-    fn new(url: Url, mut playlist: MediaPlaylist, dash: bool) -> Self {
-        let numbering = dash.then(|| {
-            let mut numbering = Numbering::default();
-            numbering.apply(&mut playlist);
-            numbering
-        });
-        ResolvedTrack {
-            url,
-            playlist,
-            numbering,
-        }
-    }
+    /// 来源是 DASH 时有：直播靠它刷新
+    pub dash: Option<DashTrack>,
 }
 
 /// 解析结果。
@@ -136,21 +120,28 @@ pub(crate) async fn resolve_playlist(
     let mut reader = TrackReader {
         http,
         hooks: &source.hooks,
-        presentation: None,
+        manifest: None,
         cancel,
     };
     let master = match first {
         Manifest::Hls(Playlist::Media(playlist)) => {
             return Ok(Some(Resolved {
-                tracks: vec![ResolvedTrack::new(source.url.clone(), playlist, false)],
+                tracks: vec![ResolvedTrack {
+                    url: source.url.clone(),
+                    playlist,
+                    dash: None,
+                }],
                 master: None,
                 audio_only,
             }));
         }
         Manifest::Hls(Playlist::Master(master)) => master,
-        Manifest::Dash(presentation) => reader.presentation.insert(presentation).master.clone(),
+        Manifest::Dash(presentation) => {
+            let master = presentation.master.clone();
+            reader.manifest = Some(SharedManifest::new(*presentation));
+            master
+        }
     };
-    let is_dash = reader.presentation.is_some();
     let (mut selection, explicit) = match recorded {
         Some(record) => match record.find(&master, audio_only) {
             Some(selection) => (selection, true),
@@ -167,8 +158,7 @@ pub(crate) async fn resolve_playlist(
         .into_iter()
         .chain(selection.audio.iter().map(|a| &a.uri))
     {
-        let playlist = reader.read(url).await?;
-        tracks.push(ResolvedTrack::new(url.clone(), playlist, is_dash));
+        tracks.push(reader.read(url).await?);
     }
 
     let read = read_subtitles(&reader, &master, &selection, scope).await?;
@@ -179,9 +169,9 @@ pub(crate) async fn resolve_playlist(
         let (support, usable) = classify(subtitle.read, &selection.variant.codecs);
         if subtitle.selected {
             match (usable, &support) {
-                (Ok(playlist), _) => {
+                (Ok(track), _) => {
                     kept.push(subtitle.index);
-                    tracks.push(ResolvedTrack::new(subtitle.url.clone(), playlist, is_dash));
+                    tracks.push(track);
                 }
                 (Err(Some(error)), _) if scope == SubtitleScope::Selected => return Err(error),
                 (Err(_), SubtitleSupport::Unsupported(format))
@@ -220,16 +210,28 @@ struct TrackReader<'a> {
     http: &'a Http,
     hooks: &'a Arc<dyn Hooks>,
     /// 来源是 DASH 时为它：各轨都在这一份里；HLS 的各有媒体播放列表，要另拉
-    presentation: Option<Box<Presentation>>,
+    manifest: Option<Arc<SharedManifest>>,
     cancel: &'a CancellationToken,
 }
 
 impl TrackReader<'_> {
-    async fn read(&self, url: &Url) -> Result<MediaPlaylist, Error> {
-        match &self.presentation {
-            Some(presentation) => dash::media(self.http, presentation, url, self.cancel).await,
-            None => fetch_media(self.http, self.hooks, url, Attempts::Retrying, self.cancel).await,
-        }
+    async fn read(&self, url: &Url) -> Result<ResolvedTrack, Error> {
+        let (dash, playlist) = match &self.manifest {
+            Some(manifest) => {
+                let (track, playlist) = manifest.read(self.http, url, self.cancel).await?;
+                (Some(track), playlist)
+            }
+            None => {
+                let retrying = Attempts::Retrying;
+                let playlist = fetch_media(self.http, self.hooks, url, retrying, self.cancel);
+                (None, playlist.await?)
+            }
+        };
+        Ok(ResolvedTrack {
+            url: url.clone(),
+            playlist,
+            dash,
+        })
     }
 }
 
@@ -260,7 +262,7 @@ struct ReadSubtitle {
     url: Url,
     /// 是选到的（否则是探测时顺带读的组里其余的）
     selected: bool,
-    read: Result<MediaPlaylist, Error>,
+    read: Result<ResolvedTrack, Error>,
 }
 
 /// 拉取选到的字幕的媒体播放列表（按选的顺序），探测时（[`SubtitleScope::Group`]）再加上所选变体字幕组里其余有 URI 的，
@@ -337,13 +339,13 @@ fn subtitle_format(playlist: &MediaPlaylist, codecs: &[String]) -> Option<Subtit
 /// `codecs` 为所选变体的 CODECS。读不了的原因：拉不到的保留可否重试（见 [`crate::FetchFailure`]），其余（播放列表写坏、
 /// 用了不支持的特性、回调出错等）为错误说明。
 fn classify(
-    read: Result<MediaPlaylist, Error>,
+    read: Result<ResolvedTrack, Error>,
     codecs: &[String],
-) -> (SubtitleSupport, Result<MediaPlaylist, Option<Error>>) {
+) -> (SubtitleSupport, Result<ResolvedTrack, Option<Error>>) {
     match read {
-        Ok(playlist) => match subtitle_format(&playlist, codecs) {
+        Ok(track) => match subtitle_format(&track.playlist, codecs) {
             Some(format) => (SubtitleSupport::Unsupported(format), Err(None)),
-            None => (SubtitleSupport::Supported, Ok(playlist)),
+            None => (SubtitleSupport::Supported, Ok(track)),
         },
         Err(error) => {
             let problem = match error.missable() {
@@ -374,10 +376,25 @@ pub(crate) async fn fetch_media(
 ) -> Result<MediaPlaylist, Error> {
     match load_playlist(http, hooks, url, attempts, cancel).await? {
         Manifest::Hls(Playlist::Media(media)) => Ok(media),
-        Manifest::Hls(Playlist::Master(_)) => Err(Error::NotMediaPlaylist {
+        Manifest::Hls(Playlist::Master(_)) | Manifest::Dash(_) => Err(Error::NotMediaPlaylist {
             url: Box::new(url.clone()),
         }),
-        Manifest::Dash(presentation) => dash::media(http, &presentation, url, cancel).await,
+    }
+}
+
+/// 拉取并解析 DASH 清单，失败不重试：刷新直播用。
+pub(crate) async fn fetch_dash(
+    http: &Http,
+    hooks: &Arc<dyn Hooks>,
+    url: &Url,
+    cancel: &CancellationToken,
+) -> Result<Presentation, Error> {
+    match load_playlist(http, hooks, url, Attempts::Once, cancel).await? {
+        Manifest::Dash(presentation) => Ok(*presentation),
+        Manifest::Hls(_) => Err(Error::Playlist {
+            url: Box::new(url.clone()),
+            cause: Box::new(hls::Malformed::NotAPlaylist),
+        }),
     }
 }
 

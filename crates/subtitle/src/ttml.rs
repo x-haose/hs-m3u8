@@ -19,7 +19,11 @@ struct Reader<'a> {
     cues: Vec<Cue>,
 }
 
-/// 解析 TTML 文档；正文写成 WebVTT 的写法（标签与字符引用）。没有文字的段不要。
+/// 元素最多嵌套几层：解析是递归的，防止写坏的文档用完线程的栈。
+const MAX_DEPTH: usize = 64;
+
+/// 解析 TTML 文档；正文写成 WebVTT 的写法（标签与字符引用）。没有文字的段、时间写坏的段不要；没写何时结束的
+/// [`Cue::end_us`] 为 [`i64::MAX`]，由调用方按所在的分片定。
 ///
 /// 简化：不看位置与颜色；子元素都按并列（timeContainer="par"）算时间。见到用 seq 的来源时再按顺序接。
 pub fn ttml(text: &str) -> Result<Vec<Cue>, Error> {
@@ -27,6 +31,12 @@ pub fn ttml(text: &str) -> Result<Vec<Cue>, Error> {
     let root = document.root_element();
     if root.tag_name().name() != "tt" {
         return Err(Error::Ttml("根元素不是 tt".to_owned()));
+    }
+    if root
+        .descendants()
+        .any(|n| n.ancestors().nth(MAX_DEPTH).is_some())
+    {
+        return Err(Error::Ttml("元素嵌套太深".to_owned()));
     }
     let number = |name| attribute(root, name)?.parse::<f64>().ok();
     let written = number("frameRate").filter(|rate| *rate > 0.0);
@@ -61,20 +71,29 @@ fn attribute<'a>(node: Node<'a, 'a>, name: &str) -> Option<&'a str> {
     found.map(|a| a.value())
 }
 
+/// `node` 写了自己的时间。
+fn is_timed<'a>(node: Node<'a, 'a>) -> bool {
+    ["begin", "end", "dur"]
+        .iter()
+        .any(|name| attribute(node, name).is_some())
+}
+
 impl<'a> Reader<'a> {
     /// `node` 里的各段；`start_us`、`end_us` 为上级的起止，`node` 写的时间从上级的起点算起。
     fn walk(&mut self, node: Node<'a, 'a>, start_us: i64, end_us: i64) {
-        let time = |name| {
-            let us = self.clock.parse(attribute(node, name)?.trim())?;
-            start_us.checked_add(us)
+        // 没写为 Some(None)，写坏为 None
+        let time = |name| match attribute(node, name) {
+            None => Some(None),
+            Some(value) => Some(Some(start_us.checked_add(self.clock.parse(value.trim())?)?)),
         };
-        let start = time("begin").unwrap_or(start_us);
-        let duration = time("dur").map(|end| end.saturating_add(start - start_us));
-        let end = [time("end"), duration].into_iter().flatten().min();
-        let end = end.map_or(end_us, |end| end.min(end_us));
-        let timed = |n: Node<'a, 'a>| attribute(n, "begin").is_some();
-        let is_text = matches!(node.tag_name().name(), "p" | "span");
-        if is_text && !node.descendants().skip(1).any(timed) {
+        let (Some(begin), Some(end), Some(after)) = (time("begin"), time("end"), time("dur"))
+        else {
+            return;
+        };
+        let start = begin.unwrap_or(start_us);
+        let duration = after.map(|after| after.saturating_add(start - start_us));
+        let end = [end, duration].into_iter().flatten().fold(end_us, i64::min);
+        if matches!(node.tag_name().name(), "p" | "span") {
             let mut text = String::new();
             self.text(node, &mut text);
             let lines: Vec<&str> = text
@@ -91,6 +110,7 @@ impl<'a> Reader<'a> {
                     text: lines.join("\n"),
                 });
             }
+            self.timed_spans(node, start, end);
             return;
         }
         for child in node.children().filter(Node::is_element) {
@@ -98,7 +118,18 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// 把 `node` 里的文字接在 `out` 后面：换行只认 `br`，其余空白合成一个空格。
+    /// `node` 里有自己的时间的 span（不含它们里面的）各成一段。
+    fn timed_spans(&mut self, node: Node<'a, 'a>, start_us: i64, end_us: i64) {
+        for child in node.children().filter(|n| n.tag_name().name() == "span") {
+            if is_timed(child) {
+                self.walk(child, start_us, end_us);
+            } else {
+                self.timed_spans(child, start_us, end_us);
+            }
+        }
+    }
+
+    /// 把 `node` 里的文字接在 `out` 后面，不含有自己的时间的 span：换行只认 `br`，其余空白合成一个空格。
     fn text(&self, node: Node<'a, 'a>, out: &mut String) {
         let tags = [
             ("i", "fontStyle", &["italic", "oblique"][..]),
@@ -115,6 +146,7 @@ impl<'a> Reader<'a> {
         for child in node.children() {
             match child.tag_name().name() {
                 "br" => out.push('\n'),
+                "span" if is_timed(child) => {}
                 "span" => self.text(child, out),
                 _ => {
                     for c in child
@@ -158,7 +190,12 @@ impl Clock {
     /// 时间表达式（TTML2 12.3.1）换成微秒：`时:分:秒[.小数|:帧]`，或带单位的数（`h`、`m`、`s`、`ms`、`f`、`t`）。
     fn parse(&self, value: &str) -> Option<i64> {
         let parts: Vec<&str> = value.split(':').collect();
-        let number = |text: &str| text.parse::<f64>().ok().filter(|n| *n >= 0.0);
+        let number = |text: &str| {
+            text.replace(',', ".")
+                .parse::<f64>()
+                .ok()
+                .filter(|n| *n >= 0.0)
+        };
         let seconds = match parts[..] {
             [hours, minutes, seconds] => {
                 number(hours)? * 3600.0 + number(minutes)? * 60.0 + number(seconds)?
@@ -223,16 +260,21 @@ mod tests {
         );
     }
 
-    /// 一段里各词有自己的时间时各成一条；上级的结束截短下级的。
+    /// 一段里各词有自己的时间时各成一条，其余的文字另成一条；上级的结束截短下级的；时间写坏的不要。
     #[test]
     fn timed_spans_become_their_own_cues() {
         let found = cues(
             "<body><div end=\"3s\"><p begin=\"1s\"><span begin=\"0s\" end=\"1s\">a</span>\
-             <span begin=\"1s\">b</span></p></div></body>",
+             <span begin=\"1s\">b</span> c</p><p begin=\"x\">d</p></div></body>",
         );
+        let cue = |start, end, text: &str| (start, end, text.to_owned());
         assert_eq!(
             found,
-            [(1000, 2000, "a".to_owned()), (2000, 3000, "b".to_owned())]
+            [
+                cue(1000, 3000, "c"),
+                cue(1000, 2000, "a"),
+                cue(2000, 3000, "b")
+            ]
         );
     }
 
@@ -240,5 +282,14 @@ mod tests {
     fn other_documents_are_errors() {
         assert!(matches!(ttml("<html/>"), Err(Error::Ttml(_))));
         assert!(matches!(ttml("<tt>"), Err(Error::Ttml(_))));
+        let deep = |n| {
+            format!(
+                "<tt><body><p>{}a{}</p></body></tt>",
+                "<span>".repeat(n),
+                "</span>".repeat(n)
+            )
+        };
+        assert_eq!(ttml(&deep(10)).unwrap()[0].end_us, i64::MAX);
+        assert!(matches!(ttml(&deep(100)), Err(Error::Ttml(_))));
     }
 }

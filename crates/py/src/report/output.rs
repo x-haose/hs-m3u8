@@ -167,7 +167,7 @@ record! {
 variants! {
     /// 本次运行的录制如何结束。
     pub enum LiveEnd {
-        /// 所有轨出现 EXT-X-ENDLIST
+        /// 所有轨出现 EXT-X-ENDLIST（DASH 的清单变为 `type="static"`）
         EndList {},
         /// 调用了 `Job.stop`
         Stopped {},

@@ -73,13 +73,13 @@ impl Tasks {
         self.set.spawn(async move {
             let started = Instant::now();
             let result = async {
-                let mut playlist =
-                    resolve::fetch_media(&http, &hooks, &request.url, Attempts::Once, &cancel)
-                        .await?;
-                if let Some(numbering) = &request.numbering {
-                    let mut numbering = numbering.lock().expect("持锁期间只编序号，不会 panic");
-                    numbering.apply(&mut playlist);
-                }
+                let playlist = match &request.dash {
+                    Some(dash) => dash.lock().await.refresh(&http, &hooks, &cancel).await?,
+                    None => {
+                        let once = Attempts::Once;
+                        resolve::fetch_media(&http, &hooks, &request.url, once, &cancel).await?
+                    }
+                };
                 resolve::require_key_uris(&request.url, &playlist.segments, direct.custom_key())?;
                 let inits = match &request.inits {
                     Some(inits) => Some(new_inits(&direct, &playlist, inits, &cancel).await?),

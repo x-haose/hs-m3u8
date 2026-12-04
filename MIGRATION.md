@@ -1,6 +1,6 @@
-# 从 0.1.x 迁移到 1.0
+# 从 0.1.x 迁移
 
-1.0 用 Rust 重写了引擎，接口与 0.1.x 不同。各处的对应写法：
+1.0 起引擎用 Rust 重写，接口与 0.1.x 不同。各处的对应写法：
 
 | 0.1.x | 1.0 |
 |---|---|
@@ -24,5 +24,5 @@
 | 日志（loguru、`<save_path>/<名>.log`） | 不写日志：进度看 `job.progress()`，失败看异常 |
 | FFmpeg 的 MP4 封装器收的编码都合并（如 TS 里的 Opus、MPEG-2 视频），不收的抛 PyAV 的异常 | 放不进 MP4 的编码（如 TS 里的 Opus、MPEG-2 视频）报 `Mp4UnsupportedError`，改用 `Target.Hls` |
 | `M3u8Key`、`start()`、`merge()`、`ts_to_mp4()`、`get_ts_list()`、`save_file()` | 已移除，对应的用法见上面各行 |
-| 包本身是纯 Python，依赖 PyAV、curl_cffi 等二进制包，能装的平台以它们的 wheel 为准 | 预编译的 wheel 只覆盖README「安装」一节列的平台（不含 Intel Mac 与 musl Linux），其他平台从源码构建 |
+| 包本身是纯 Python，依赖 PyAV、curl_cffi 等二进制包，能装的平台以它们的 wheel 为准 | 预编译的 wheel 只覆盖 README「安装」一节列的平台（不含 Intel Mac 与 musl Linux），其他平台从源码构建 |
 | Python ≥ 3.10 | Python ≥ 3.12 |

@@ -54,8 +54,8 @@ pub struct Rendition {
     pub channels: Option<String>,
     /// 码率，bit/s；HLS 不写，为 None（DASH 的写）
     pub bandwidth: Option<u64>,
-    /// 同一组里有内容相同而码率更高的一条（DASH 的一条音频常有几种码率）：自动选择时不考虑，逐个指定
-    /// （[`crate::Renditions::These`]）才选得到。HLS 没有这种关系，为 false
+    /// 同一组里有内容相同而码率更高的一条（DASH 的一条音频常有几种码率）：按语言或自动选择时不考虑，
+    /// 按下标或身份指定才选得到。HLS 没有这种关系，为 false
     pub alternate: bool,
     /// None 表示该 rendition 的媒体混在变体流里
     pub uri: Option<Url>,

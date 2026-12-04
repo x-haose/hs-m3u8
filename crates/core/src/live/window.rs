@@ -86,6 +86,8 @@ pub(super) struct Scope<'a> {
     pub layout: &'a Layout,
     /// [`crate::LiveOptions::max_duration`]，微秒
     pub max_us: Option<u64>,
+    /// 这条轨是字幕：它的外部故障只影响它自己；分片存成 WebVTT，合并不用 init 段，组内可以换
+    pub subtitles: bool,
 }
 
 /// 新分片引用、上一份播放列表里没有的 init 段，及其拉取结果。
@@ -311,7 +313,7 @@ impl Window {
             playlist.segments.first().map(|s| s.sequence) != self.previous.keys().min().copied();
         let mut update = Update::unchanged(playlist.ended);
         update.expired = self.expired(scope, playlist);
-        let (ready, failed) = split_fetched(fetched)?;
+        let (ready, failed) = split_fetched(fetched, scope.subtitles)?;
         let listing = self.walk(scope, playlist, &ready, &failed, &mut update)?;
         for r in ready {
             if listing.inits.iter().any(|(i, _)| *i == r.init) {
@@ -491,7 +493,8 @@ impl Window {
                 return Ok(());
             }
         };
-        self.claim_group(scope.track, discontinuity, init)?;
+        let merged = init.filter(|_| !scope.subtitles);
+        self.claim_group(scope.track, discontinuity, merged)?;
         let name = SegmentName {
             session: scope.session,
             start: self.start,
@@ -616,8 +619,11 @@ pub(super) fn overlaps<'p>(
     }
 }
 
-/// 拉到的 init 段分成内容与可记为缺失的失败；其余失败使任务失败。
-fn split_fetched(fetched: NewInits) -> Result<(Vec<ReadyInit>, Vec<FailedInit>), Error> {
+/// 拉到的 init 段分成内容与可记为缺失的失败（`subtitles` 为字幕轨的，范围更宽）；其余失败使任务失败。
+fn split_fetched(
+    fetched: NewInits,
+    subtitles: bool,
+) -> Result<(Vec<ReadyInit>, Vec<FailedInit>), Error> {
     let mut ready = Vec::new();
     let mut failed = Vec::new();
     for (init, result) in fetched {
@@ -627,7 +633,11 @@ fn split_fetched(fetched: NewInits) -> Result<(Vec<ReadyInit>, Vec<FailedInit>),
                 fingerprint: Fingerprint::of_content(&data),
                 data,
             }),
-            Err(e) => match e.missable() {
+            Err(e) => match if subtitles {
+                e.subtitle_missable()
+            } else {
+                e.missable()
+            } {
                 Some(failure) => failed.push(FailedInit { init, failure }),
                 None => return Err(e),
             },

@@ -40,6 +40,7 @@ use self::stall::Stall;
 use self::tasks::{Done, Tasks};
 use self::track::{Fetched, LiveTrack};
 use self::window::{NewInits, Scope};
+use crate::dash;
 use crate::fetch::{Direct, Fetcher, Finished, ItemInfo, count_done};
 use crate::hooks::Hooks;
 use crate::http::Http;
@@ -169,17 +170,7 @@ pub(crate) async fn record(
         }
         None => (None, Vec::new()),
     };
-    for (track, files) in tracks.iter_mut().zip(&stored.segments) {
-        if let Some(numbering) = &mut track.numbering {
-            let latest = files.last().map(|f| f.name.session);
-            let recorded: Vec<_> = files
-                .iter()
-                .filter(|f| Some(f.name.session) == latest)
-                .map(|f| (f.name.id, f.name.sequence))
-                .collect();
-            numbering.continue_from(&recorded, &mut track.playlist);
-        }
-    }
+    continue_numbering(&mut tracks, &stored).await;
     let states = live_tracks(&tracks, &stored, now)?;
     let mut recorder = Recorder::new(&ctx, options, states, phase, merge, media);
     recorder.start_merge_check(batches);
@@ -202,6 +193,32 @@ pub(crate) async fn record(
     recorder.tasks.shutdown().await;
     recorder.publish_refresh_errors(false);
     recorder.settle(result, ctx.fetcher).await
+}
+
+/// 来源是 DASH 时，各轨接着最近一个会话里录过的分片编序号与不连续段（见 [`dash::continue_from`]）。
+async fn continue_numbering(tracks: &mut [ResolvedTrack], stored: &Stored) {
+    let sessions = stored.segments.iter().flatten().map(|f| f.name.session);
+    let latest = sessions.max();
+    let recorded: Vec<Vec<dash::Recorded>> = stored
+        .segments
+        .iter()
+        .map(|files| {
+            files
+                .iter()
+                .filter(|f| Some(f.name.session) == latest)
+                .map(|f| dash::Recorded {
+                    id: f.name.id,
+                    sequence: f.name.sequence,
+                    discontinuity: f.name.discontinuity,
+                })
+                .collect()
+        })
+        .collect();
+    let mut tracks: Vec<_> = tracks
+        .iter_mut()
+        .filter_map(|t| Some((t.dash.as_mut()?, &mut t.playlist)))
+        .collect();
+    dash::continue_from(&mut tracks, &recorded).await;
 }
 
 /// 录制开始时的阶段：目录里有录过的分片时先判定接着哪个会话录（`media` 按轨号标出参与判定的音视频轨），没有时直接录
@@ -616,6 +633,7 @@ impl<'a> Recorder<'a> {
             session,
             layout: self.dir.layout(),
             max_us: self.max_us(),
+            subtitles: !self.media[track],
         };
         let now = Instant::now();
         let Fetched { playlist, started } = fetched;
@@ -829,7 +847,7 @@ fn tailed_in(dir: &WorkDir, session: u32, tracks: usize) -> Vec<bool> {
 /// 没写完）。其余（401/403 等、内容不是播放列表、DRM、回调出错）为 None，使任务失败。
 fn waitable_refresh_error(error: &Error) -> Option<RefreshReason> {
     match error {
-        // 刷新只取播放列表，没写完的只会是它
+        // 没写完的是播放列表，或 DASH 写在媒体文件里的分片索引
         Error::Incomplete { .. } => Some(RefreshReason::Truncated),
         Error::Playlist { cause, .. } => match &**cause {
             hls::Malformed::Empty => Some(RefreshReason::Empty),

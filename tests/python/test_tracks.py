@@ -43,7 +43,7 @@ from hs_m3u8 import (
 def put_tracks(server: Server) -> None:
     """放好来源：fmp4_a 的视频与两条音频，三条字幕。
 
-    音频 `en` 为默认、`de`；字幕 `zh-Hans` 为 WebVTT 文本，`en` 的分片是 fMP4（默认），`ja` 的媒体播放列表
+    音频 `en` 为默认、`de`；字幕 `zh-Hans` 为 WebVTT 文本，`en` 的是图形字幕（默认），`ja` 的媒体播放列表
     取不到（404）。
     """
     for kind, folder, count in (("video", "v", 2), ("audio", "a1", 3), ("audio", "a2", 3)):

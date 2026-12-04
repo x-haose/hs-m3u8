@@ -13,7 +13,7 @@ use crate::server::Server;
 use crate::{engine, fixture, request, run, test_dir};
 
 /// fmp4_a 的视频与音频（音频另放一份在 `a2/`），三条字幕：`zh` 为 WebVTT 文本（两片，第二片重写了跨片的 cue），`en` 的
-/// 分片是 fMP4，`ja` 的媒体播放列表 `ja_missing` 时取不到（404），否则与 `zh` 用同样的分片。
+/// 是图形字幕，`ja` 的媒体播放列表 `ja_missing` 时取不到（404），否则与 `zh` 用同样的分片。
 fn put_tracks(server: &Server, ja_missing: bool) {
     for (kind, dir, count) in [("video", "v", 2), ("audio", "a1", 3), ("audio", "a2", 3)] {
         server.put(

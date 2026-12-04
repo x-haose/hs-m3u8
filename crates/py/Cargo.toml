@@ -1,7 +1,7 @@
 [package]
 name = "hs-m3u8-py"
 # Python 包的版本，maturin 按 PEP 440 换写（如 1.0.0-dev.0 即 1.0.0.dev0）
-version = "1.2.0"
+version = "1.3.0"
 description = "Python bindings (PyO3) for the hs-m3u8 download engine"
 edition.workspace = true
 rust-version.workspace = true

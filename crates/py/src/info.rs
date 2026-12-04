@@ -172,7 +172,7 @@ variants! {
         /// 没读它的媒体播放列表：不在所选变体的字幕组里（选不到），或没写 URI（不合 RFC 8216，选到时报错）；开始任务时
         /// 只读选到的，其余的也是这样
         NotRead {},
-        /// 分段的 WebVTT 文本，下得了
+        /// 下得了：WebVTT 或 TTML，文本的或在 fMP4 里
         Supported {},
         /// 本库不处理的格式：自动选到的跳过，点名的抛 `SourceUnsupportedError`
         Unsupported {
@@ -315,7 +315,7 @@ impl MasterInfo {
 record! {
     /// 一条轨的媒体播放列表概况。
     pub struct TrackInfo {
-        /// 有 EXT-X-ENDLIST：点播，或已结束的直播
+        /// 有 EXT-X-ENDLIST（DASH 为 `type="static"`）：点播，或已结束的直播
         pub ended: bool,
         /// 分片数
         pub segments: usize,
@@ -339,7 +339,7 @@ record! {
         pub master: Option<MasterInfo>,
         /// 所选各轨的概况：第 0 条为所选变体（或来源本身），其后依次是各独立的音频、各字幕（同 `Selected`）
         pub tracks: Seq<TrackInfo>,
-        /// 是否直播：有任一条轨没有 EXT-X-ENDLIST。新开的下载按同一判定走直播或点播；探测不读任务目录，续录
+        /// 是否直播：有任一条轨没有 EXT-X-ENDLIST（DASH 为 `type="dynamic"`）。新开的下载按同一判定走直播或点播；探测不读任务目录，续录
         /// 中途直播已结束的，下载仍按直播继续
         pub live: bool,
     }

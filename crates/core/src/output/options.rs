@@ -25,7 +25,7 @@ pub struct OutputOptions {
     pub overwrite: bool,
     /// 成功后保留任务目录
     pub keep_work_dir: bool,
-    /// 选了字幕时怎样输出；本地 HLS 里选了的字幕总是作为 SUBTITLES rendition 写进主播放列表（放原 WebVTT 分片）
+    /// 选了字幕时怎样输出；本地 HLS 里选了的字幕总是作为 SUBTITLES rendition 写进主播放列表（放 WebVTT 分片）
     pub subtitles: SubtitleOutput,
 }
 

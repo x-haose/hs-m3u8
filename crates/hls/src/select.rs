@@ -58,8 +58,8 @@ pub enum VariantOrder {
     Compatibility,
 }
 
-/// 一类 rendition（音频或字幕）选哪些，都在所选变体引用的那一组里找。除了逐个指定，都不考虑
-/// [`Rendition::alternate`] 的。
+/// 一类 rendition（音频或字幕）选哪些，都在所选变体引用的那一组里找。只有按下标或身份逐个指定
+/// 才选得到 [`Rendition::alternate`] 的。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Renditions {
     /// 一个也不要。音频为它时只取视频（变体里混着的音频也不要）
@@ -348,7 +348,8 @@ fn one<'a>(
         RenditionChoice::Language(_) if group.is_none() => Err(SelectError::NoGroup { kind }),
         RenditionChoice::Language(language) => {
             let group = group.expect("上一分支排除了没有组的");
-            let in_group = || renditions(master, kind).filter(|(_, r)| r.group == group);
+            let in_group =
+                || renditions(master, kind).filter(|(_, r)| r.group == group && !r.alternate);
             in_group()
                 .find(|(_, r)| {
                     r.language

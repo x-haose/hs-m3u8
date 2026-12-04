@@ -65,7 +65,7 @@ dependencies = [
 
 [[package]]
 name = "hs-m3u8-dash"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "hs-m3u8-hls",
  "roxmltree",
@@ -85,7 +85,7 @@ dependencies = [
 
 [[package]]
 name = "hs-m3u8-hls"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "thiserror",
  "url",
@@ -93,8 +93,9 @@ dependencies = [
 
 [[package]]
 name = "hs-m3u8-subtitle"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
+ "roxmltree",
  "thiserror",
 ]
 

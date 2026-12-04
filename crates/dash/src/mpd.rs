@@ -1,15 +1,18 @@
 //! 读 MPD 的 XML：各级（Period、AdaptationSet、Representation）写的属性展开到每个 Representation。
 
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use hs_m3u8_hls::{CodecKind, Resolution, Url, is_image_subtitle};
+use hs_m3u8_hls::{CodecKind, Resolution, Url, codec_family, is_image_subtitle};
 use roxmltree::{Document, Node, ParsingOptions};
 
 use crate::segments::{self, Addressing};
 use crate::{Error, Feature};
 
 pub(crate) struct Mpd {
+    /// 根元素所在的行
+    pub line: u32,
     /// 再拉一次清单用的地址：写了 Location 的是它
     pub url: Url,
     pub live: bool,
@@ -17,8 +20,6 @@ pub(crate) struct Mpd {
     pub max_segment_us: Option<u64>,
     /// 有内容（有认得的 Representation，时长不为 0）的 Period，按播放顺序
     pub periods: Vec<Period>,
-    /// 没列进来的 Representation 的格式，不重复
-    pub skipped_types: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -27,8 +28,11 @@ pub(crate) struct Period {
     pub start_us: u64,
     /// 微秒；清单里推不出时为 None
     pub duration_us: Option<u64>,
-    /// 不连续段序号：时间线相接的几个 Period 里第一个的起点，毫秒。直播里前面的 Period 滑出清单后，别的 Period 的不变
+    /// 不连续段序号：时间线相接的几个 Period 里第一个的起点，毫秒；直播里前面的滑出清单后，后面的沿用（见
+    /// [`crate::Presentation::follow`]）
     pub discontinuity: u64,
+    /// 时间线接着清单里的前一个 Period
+    pub joined: bool,
     /// 直播里按时钟推算的分片，取得到的是这一段里的；从 Period 的起点算起，微秒
     pub available_us: Option<Range<u64>>,
     pub representations: Vec<Representation>,
@@ -74,10 +78,16 @@ pub(crate) struct Representation {
     roles: Vec<String>,
     /// 有 ContentProtection 时为它的行号与 DRM 系统的标识
     pub protection: Option<(u32, String)>,
-    pub addressing: Addressing,
+    /// 写错的留到取这条轨时再报：别的轨照常
+    pub addressing: Result<Addressing, Error>,
 }
 
 impl Representation {
+    /// 编码的种类，见 [`codec_family`]。
+    pub(crate) fn codec(&self) -> Option<String> {
+        self.codecs.first().map(|c| codec_family(c))
+    }
+
     pub(crate) fn has_role(&self, role: &str) -> bool {
         self.roles.iter().any(|r| r == role)
     }
@@ -152,11 +162,11 @@ pub(crate) fn parse(text: &str, url: &Url, now: SystemTime) -> Result<Mpd, Error
     let nodes: Vec<Xml> = children(root, "Period").collect();
     let location = child(root, "Location").and_then(|n| n.text());
     let mut mpd = Mpd {
+        line: line(root),
         url: location.map_or(Ok(url.clone()), |text| join(root, url, text.trim()))?,
         live: root.attribute("type") == Some("dynamic"),
         max_segment_us: duration(root, "maxSegmentDuration")?,
         periods: Vec::new(),
-        skipped_types: Vec::new(),
     };
     let now = now.duration_since(UNIX_EPOCH).unwrap_or_default();
     let now_us = u64::try_from(now.as_micros()).unwrap_or(u64::MAX);
@@ -186,6 +196,7 @@ pub(crate) fn parse(text: &str, url: &Url, now: SystemTime) -> Result<Mpd, Error
             start_us: start,
             duration_us: length,
             discontinuity: start / 1000,
+            joined: false,
             available_us: live_since.map(|since| {
                 let elapsed = now_us.saturating_sub(since.saturating_add(start));
                 let first = depth.map_or(0, |depth| elapsed.saturating_sub(depth));
@@ -193,36 +204,70 @@ pub(crate) fn parse(text: &str, url: &Url, now: SystemTime) -> Result<Mpd, Error
             }),
             representations: Vec::new(),
         };
+        // 格式下不了的
+        let mut skipped: Vec<(Kind, String)> = Vec::new();
         for (set, adaptation_set) in children(node, "AdaptationSet").enumerate() {
             remote(adaptation_set)?;
             let base = base_url(adaptation_set, &base_url(node, &base)?)?;
             for representation in children(adaptation_set, "Representation") {
                 let levels = [representation, adaptation_set, node];
                 match read(levels, set, &base)? {
-                    Ok(representation) => period.representations.push(representation),
-                    Err(skipped) if mpd.skipped_types.contains(&skipped) => {}
-                    Err(skipped) => mpd.skipped_types.push(skipped),
+                    Listed::Yes(representation) => period.representations.push(*representation),
+                    Listed::Unsupported(kind, mime) => skipped.push((kind, mime)),
+                    Listed::Other => {}
                 }
             }
         }
+        require_playable(node, &period.representations, &skipped)?;
         make_ids_unique(&mut period.representations);
         if !period.representations.is_empty() && length != Some(0) {
             if let Some(previous) = mpd.periods.last()
                 && period.continues(previous)
             {
                 period.discontinuity = previous.discontinuity;
+                period.joined = true;
             }
             mpd.periods.push(period);
         }
         start += length.unwrap_or(0);
     }
-    if mpd.periods.is_empty() && !mpd.skipped_types.is_empty() {
-        return Err(Error::Unsupported {
-            line: 1,
-            what: Feature::MediaTypes(mpd.skipped_types),
-        });
-    }
     Ok(mpd)
+}
+
+/// 一个 Representation 列不列出来。
+enum Listed {
+    Yes(Box<Representation>),
+    /// 格式下不了；带它的种类与格式
+    Unsupported(Kind, String),
+    /// 不是正常播放的内容：缩略图、只有关键帧的、图形字幕、有必须理解而本库不认的性质的
+    Other,
+}
+
+/// `period` 里有视频（或音频）而全都下不了（`skipped`）时报错：不然下出的就少了画面或声音。混在视频里的音频也算有。
+fn require_playable(
+    period: Xml,
+    listed: &[Representation],
+    skipped: &[(Kind, String)],
+) -> Result<(), Error> {
+    let audio = |codec: &String| CodecKind::of(codec) == CodecKind::Audio;
+    for kind in [Kind::Video, Kind::Audio] {
+        let has = listed
+            .iter()
+            .any(|r| r.kind == kind || kind == Kind::Audio && r.codecs.iter().any(audio));
+        let mut types: Vec<String> = skipped
+            .iter()
+            .filter(|(k, _)| *k == kind)
+            .map(|(_, mime)| mime.clone())
+            .collect();
+        types.dedup();
+        if !has && !types.is_empty() {
+            return Err(Error::Unsupported {
+                line: line(period),
+                what: Feature::MediaTypes(types),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// 内容在另一个文件里的元素不支持；指向空内容的（`resolve-to-zero`）照常（它没有子元素，即什么都没有）。
@@ -239,20 +284,20 @@ fn remote(node: Xml) -> Result<(), Error> {
 
 /// id 重复的（不合规范）从第二个起在后面加上 `~` 与第几个，没写的当作空串。
 fn make_ids_unique(representations: &mut [Representation]) {
-    for i in 1..representations.len() {
-        let (earlier, rest) = representations.split_at_mut(i);
-        let id = rest[0].id.clone();
-        let mut n = 1;
-        while earlier.iter().any(|r| r.id == rest[0].id) {
-            n += 1;
-            rest[0].id = format!("{id}~{n}");
+    let mut taken: HashSet<String> = HashSet::new();
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for representation in representations {
+        let id = representation.id.clone();
+        while !taken.insert(representation.id.clone()) {
+            let count = counts.entry(id.clone()).or_insert(1);
+            *count += 1;
+            representation.id = format!("{id}~{count}");
         }
     }
 }
 
-/// 一个 Representation 与它的上级（`levels`，从内到外）；`base` 为上级的 BaseURL。不列的（缩略图、只有关键帧的、WebM、有
-/// 必须理解而本库不认的性质的）为它的格式。
-fn read(levels: [Xml; 3], set: usize, base: &Url) -> Result<Result<Representation, String>, Error> {
+/// 一个 Representation 与它的上级（`levels`，从内到外）；`base` 为上级的 BaseURL。
+fn read(levels: [Xml; 3], set: usize, base: &Url) -> Result<Listed, Error> {
     let [node, adaptation_set, _] = levels;
     let own = [node, adaptation_set];
     let attribute = |name| own.iter().find_map(|n| n.attribute(name));
@@ -263,19 +308,16 @@ fn read(levels: [Xml; 3], set: usize, base: &Url) -> Result<Result<Representatio
         .map(|c| c.trim().to_owned())
         .filter(|c| !c.is_empty())
         .collect();
-    let described = match mime {
-        "" => attribute("contentType").unwrap_or("没写格式"),
-        mime => mime,
-    };
     let essential = own.iter().flat_map(|n| children(*n, "EssentialProperty"));
     let understood = essential
         .filter_map(|p| p.attribute("schemeIdUri"))
         .all(|scheme| scheme.starts_with(CICP));
-    let kind = kind(attribute("contentType"), mime, &codecs)
-        .filter(|_| understood && !mime.ends_with("/webm"));
-    let Some(kind) = kind else {
-        return Ok(Err(described.to_owned()));
+    let Some(kind) = kind(attribute("contentType"), mime, &codecs).filter(|_| understood) else {
+        return Ok(Listed::Other);
     };
+    if mime.ends_with("/webm") {
+        return Ok(Listed::Unsupported(kind, mime.to_owned()));
+    }
     let size = |name| -> Result<Option<u32>, Error> {
         match number(node, name)? {
             Some(value) => Ok(Some(value)),
@@ -290,11 +332,11 @@ fn read(levels: [Xml; 3], set: usize, base: &Url) -> Result<Result<Representatio
         .iter()
         .find_map(|n| child(*n, "AudioChannelConfiguration"));
     let label = own.iter().find_map(|n| child(*n, "Label"));
-    Ok(Ok(Representation {
+    Ok(Listed::Yes(Box::new(Representation {
         id: node.attribute("id").unwrap_or_default().to_owned(),
         set,
         kind,
-        bandwidth: number(node, "bandwidth")?,
+        bandwidth: number(node, "bandwidth").ok().flatten(),
         codecs,
         resolution,
         frame_rate: attribute("frameRate").and_then(frame_rate),
@@ -310,8 +352,8 @@ fn read(levels: [Xml; 3], set: usize, base: &Url) -> Result<Result<Representatio
             .filter_map(|n| n.attribute("value").map(str::to_owned))
             .collect(),
         protection: protection(&own),
-        addressing: segments::addressing(levels, &base_url(node, base)?)?,
-    }))
+        addressing: base_url(node, base).and_then(|base| segments::addressing(levels, &base)),
+    })))
 }
 
 /// 内容的种类；不是视频、音频、字幕的（如缩略图）与图形字幕为 None。

@@ -1326,7 +1326,7 @@ class IntegrityFailure:
     @typing.final
     class NotWebVtt(IntegrityFailure):
         r"""
-        字幕分片不是 WebVTT 文本
+        字幕分片不是认得的字幕（WebVTT、TTML）
         """
         __match_args__ = ("detail",)
         @property
@@ -1637,7 +1637,7 @@ class LiveEnd:
     @typing.final
     class EndList(LiveEnd):
         r"""
-        所有轨出现 EXT-X-ENDLIST
+        所有轨出现 EXT-X-ENDLIST（DASH 的清单变为 `type="static"`）
         """
         __match_args__ = ()
         def __new__(cls) -> LiveEnd.EndList: ...
@@ -2814,7 +2814,7 @@ class Probe:
     @property
     def live(self) -> builtins.bool:
         r"""
-        是否直播：有任一条轨没有 EXT-X-ENDLIST。新开的下载按同一判定走直播或点播；探测不读任务目录，续录
+        是否直播：有任一条轨没有 EXT-X-ENDLIST（DASH 为 `type="dynamic"`）。新开的下载按同一判定走直播或点播；探测不读任务目录，续录
         中途直播已结束的，下载仍按直播继续
         """
     def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
@@ -3790,7 +3790,7 @@ class Source:
     @property
     def url(self) -> builtins.str:
         r"""
-        主播放列表或媒体播放列表的地址，只支持 http/https；读到的是解析后的规范写法（主机名小写、补上路径 `/`、百分号编
+        主播放列表、媒体播放列表或 DASH 清单（MPD）的地址，只支持 http/https；读到的是解析后的规范写法（主机名小写、补上路径 `/`、百分号编
         码等），可能与传入的不同。续传时可以与上次的不同（换了令牌、主机或路径）：续传先核对这次取到的与已下载的是同一份
         内容：点播每条轨已完成的字节数最多的至多 16 个不连续段组，各取已完成的分片里字节数最大的重新下载（取不到的换次大
         的），与已存的逐字节比较，分片都已下完、地址与所选的轨也与上次相同时不核对；直播见 `LiveOptions`。不是时报
@@ -3882,7 +3882,7 @@ class SourceUnsupported:
     @typing.final
     class NoTargetDuration(SourceUnsupported):
         r"""
-        直播播放列表既没有 EXT-X-TARGETDURATION 也没有分片，无法确定刷新间隔
+        直播播放列表没有分片，也没写分片最长多久，无法确定刷新间隔
         """
         __match_args__ = ("url",)
         @property
@@ -4339,7 +4339,7 @@ class StreamReport:
 
 class SubtitleChoice:
     r"""
-    取哪些字幕（WebVTT 分段字幕；fMP4 里的字幕与隐藏字幕不支持：自动选到的跳过并列在 `Selected.skipped_subtitles`，
+    取哪些字幕（WebVTT 与 TTML，文本的或在 fMP4 里；图形字幕与隐藏字幕不支持：自动选到的跳过并列在 `Selected.skipped_subtitles`，
     点名的报错）。变体没有引用字幕组时，`Default`、`All`、`PreferLanguages`、`PreferFirstLanguage` 不选，`These` 抛
     `SelectError`（按语言为 `SelectFailure.NoSubtitleGroup`，按下标为 `NotVariantSubtitle`，按身份为
     `SubtitleNotFound`）。
@@ -4634,7 +4634,7 @@ class SubtitleSupport:
     @typing.final
     class Supported(SubtitleSupport):
         r"""
-        分段的 WebVTT 文本，下得了
+        下得了：WebVTT 或 TTML，文本的或在 fMP4 里
         """
         __match_args__ = ()
         def __new__(cls) -> SubtitleSupport.Supported: ...
@@ -4858,7 +4858,7 @@ class TrackInfo:
     @property
     def ended(self) -> builtins.bool:
         r"""
-        有 EXT-X-ENDLIST：点播，或已结束的直播
+        有 EXT-X-ENDLIST（DASH 为 `type="static"`）：点播，或已结束的直播
         """
     @property
     def segments(self) -> builtins.int:

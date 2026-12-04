@@ -8,8 +8,11 @@ use roxmltree::Node;
 use crate::mpd::{Kind, Period, Representation, child, children, join, line, malformed, number};
 use crate::{Error, Index};
 
-/// 一个 Period 里一条轨最多列出的分片数：每秒一片的直播录满一周也到不了；防止清单写错的重复次数把内存占满。
-const MAX_SEGMENTS: u64 = 1_000_000;
+/// 一条轨最多列出的分片数：每秒一片的直播录满一周也到不了；防止清单写错的重复次数把内存占满。
+const MAX_SEGMENTS: usize = 1_000_000;
+
+/// 没写时移窗口多长的直播，按时钟推算时最多往回列这么多片。
+const MAX_WINDOW: u64 = 100_000;
 
 /// 按时长推算分片数时，不足这么多微秒的零头不另算一片：清单里的时长取整后会多出不到一帧。
 const ROUNDING_US: u64 = 50_000;
@@ -44,16 +47,17 @@ pub(crate) struct Explicit {
 
 #[derive(Debug, Clone)]
 enum Timing {
-    /// 每片的刻度数，不为 0
+    /// 每片的刻度数，不为 0；只有一片、没写时长的为最大值
     Even(u64),
     Timeline(Vec<Run>),
 }
 
-/// SegmentTimeline 的一个 S：从 `start` 起（没写时接着前一个）连着 `repeat` + 1 片，每片 `duration` 个刻度（不为 0）；
+/// SegmentTimeline 的一个 S：从 `start` 起（没写时接着前一个，第一个从 0 起）、编号从 `number` 起（没写时接着前一个）连着 `repeat` + 1 片，每片 `duration` 个刻度（不为 0）；
 /// `repeat` 为负时到下一个 S 或 Period 结束为止。
 #[derive(Debug, Clone)]
 struct Run {
     start: Option<u64>,
+    number: Option<u64>,
     duration: u64,
     repeat: i64,
 }
@@ -119,11 +123,11 @@ pub(crate) fn continues(
             Addressing::Whole(_) => None,
         }
     }
-    let (Some(a), Some(b), Some(duration)) = (
-        origin(&previous.addressing),
-        origin(&next.addressing),
-        duration_us,
-    ) else {
+    let (Ok(a), Ok(b), Some(duration)) = (&previous.addressing, &next.addressing, duration_us)
+    else {
+        return false;
+    };
+    let (Some(a), Some(b)) = (origin(a), origin(b)) else {
         return false;
     };
     previous.id == next.id
@@ -141,7 +145,7 @@ fn explicit(representation: Node, found: &[Node], base: &Url) -> Result<Explicit
         .attribute("id")
         .unwrap_or_default()
         .to_owned();
-    let bandwidth = number(representation, "bandwidth")?;
+    let bandwidth = number(representation, "bandwidth").ok().flatten();
     let init = match (attribute("initialization"), element("Initialization")) {
         (Some(template), _) => {
             let uri = expand(template, &id, bandwidth, None);
@@ -150,18 +154,28 @@ fn explicit(representation: Node, found: &[Node], base: &Url) -> Result<Explicit
         (None, Some(init)) => Some(resource(init, "sourceURL", "range", base)?),
         (None, None) => None,
     };
+    let media = match attribute("media") {
+        Some(template) => Media::Template(template.to_owned()),
+        None => {
+            let listed = found.iter().find(|n| child(**n, "SegmentURL").is_some());
+            let listed = listed.into_iter().flat_map(|n| children(*n, "SegmentURL"));
+            Media::List(
+                listed
+                    .map(|n| resource(n, "media", "mediaRange", base))
+                    .collect::<Result<_, _>>()?,
+            )
+        }
+    };
+    let single = match &media {
+        Media::Template(template) => !template.contains("$Number") && !template.contains("$Time"),
+        Media::List(list) => list.len() <= 1,
+    };
     let timing = match (element("SegmentTimeline"), value("duration")?) {
+        // 地址里没有编号与时刻：不管写了几片，都是同一个文件
+        _ if single => Timing::Even(u64::MAX),
         (Some(timeline), _) => Timing::Timeline(timeline_runs(timeline)?),
         (None, Some(duration)) if duration > 0 => Timing::Even(duration),
         _ => return Err(malformed(node, "没有写分片的时长")),
-    };
-    let media = match attribute("media") {
-        Some(template) => Media::Template(template.to_owned()),
-        None => Media::List(
-            children(node, "SegmentURL")
-                .map(|n| resource(n, "media", "mediaRange", base))
-                .collect::<Result<_, _>>()?,
-        ),
     };
     Ok(Explicit {
         line: line(node),
@@ -187,6 +201,7 @@ fn timeline_runs(timeline: Node) -> Result<Vec<Run>, Error> {
         .map(|s| {
             Ok(Run {
                 start: number(s, "t")?,
+                number: number(s, "n")?,
                 duration: number(s, "d")?
                     .filter(|d| *d > 0)
                     .ok_or_else(|| malformed(s, "S 没有写时长"))?,
@@ -260,9 +275,9 @@ fn expand(template: &str, id: &str, bandwidth: Option<u64>, at: Option<(u64, u64
 /// Period 的起点在 `representation` 的媒体时间线上的时刻，微秒。
 fn start_us(representation: &Representation) -> i64 {
     let us = match &representation.addressing {
-        Addressing::Explicit(explicit) => explicit.micros(explicit.offset),
-        Addressing::Indexed { offset_us, .. } => *offset_us,
-        Addressing::Whole(_) => 0,
+        Ok(Addressing::Explicit(explicit)) => explicit.micros(explicit.offset),
+        Ok(Addressing::Indexed { offset_us, .. }) => *offset_us,
+        Ok(Addressing::Whole(_)) | Err(_) => 0,
     };
     i64::try_from(us).unwrap_or(i64::MAX)
 }
@@ -291,13 +306,16 @@ pub(crate) fn list(
     };
     let mut push =
         |uri: &Url, byte_range, start_us: u64, duration_us, init: Option<InitSection>| {
+            if segments.len() >= MAX_SEGMENTS {
+                return false;
+            }
             if let Some(last) = segments.last_mut()
                 && (&last.uri, last.byte_range, last.discontinuity)
                     == (uri, byte_range, period.discontinuity)
             {
                 // 在前一个 Period 里的时长只算到边界
                 last.duration_us = last.duration_us.max(duration_us);
-                return;
+                return true;
             }
             segments.push(Segment {
                 sequence: start_us / 1000,
@@ -310,8 +328,9 @@ pub(crate) fn list(
                 gap: false,
                 local_offset_us,
             });
+            true
         };
-    match &representation.addressing {
+    match representation.addressing.as_ref().map_err(Error::clone)? {
         Addressing::Whole(uri) => {
             push(
                 uri,
@@ -332,7 +351,7 @@ pub(crate) fn list(
                 .duration_us
                 .map_or(u64::MAX, |d| offset_us.saturating_add(d));
             for s in &index.segments {
-                if s.start_us < end_us && s.start_us + s.duration_us > *offset_us {
+                if s.start_us < end_us && s.start_us.saturating_add(s.duration_us) > *offset_us {
                     let start_us = period
                         .start_us
                         .saturating_add(s.start_us)
@@ -349,7 +368,7 @@ pub(crate) fn list(
         }
         Addressing::Explicit(explicit) => {
             explicit.each(period, |uri, range, start_us, duration_us| {
-                push(&uri, range, start_us, duration_us, explicit.init.clone());
+                push(&uri, range, start_us, duration_us, explicit.init.clone())
             })?;
         }
     }
@@ -357,44 +376,60 @@ pub(crate) fn list(
 }
 
 impl Explicit {
-    /// 依次给出各分片的地址、字节范围、在呈现时间线上的起点与时长（微秒）。整个在 Period 之外的不给出。
+    /// 依次把各分片的地址、字节范围、在呈现时间线上的起点与时长（微秒）交给 `push`，它说收不下（false）时报错。整个在 Period
+    /// 之外的不给出。
     fn each(
         &self,
         period: &Period,
-        mut push: impl FnMut(Url, Option<ByteRange>, u64, u64),
+        mut push: impl FnMut(Url, Option<ByteRange>, u64, u64) -> bool,
     ) -> Result<(), Error> {
         let malformed = |what: &str| Error::Malformed {
             line: self.line,
             what: what.to_owned(),
         };
-        let after = |us: u64| self.offset.saturating_add(self.ticks(us));
+        let live = period.available_us.as_ref();
+        // 刻度比时长粗时往后取整：不丢末尾不足一个刻度的
+        let after = |us: u64| {
+            let ticks = u128::from(us) * u128::from(self.timescale);
+            let ticks = u64::try_from(ticks.div_ceil(1_000_000)).unwrap_or(u64::MAX);
+            self.offset.saturating_add(ticks)
+        };
         let period_end = period.duration_us.map(after);
         // 没写有几片时到 Period 结束为止，直播到已整个生成的为止
         let implied_end = |duration: u64| {
             let end = period
                 .duration_us
                 .map(|us| after(us.saturating_sub(ROUNDING_US).max(1)));
-            let live = period.available_us.as_ref();
-            let complete = live.map(|live| after(live.end).saturating_sub(duration - 1));
+            let complete = live.map(|live| {
+                let now = self.offset.saturating_add(self.ticks(live.end));
+                now.saturating_sub(duration - 1)
+            });
             end.into_iter().chain(complete).min()
         };
         let even;
-        let (mut index, runs) = match &self.timing {
-            Timing::Timeline(runs) => (0, &runs[..]),
+        let (mut index, mut time, runs) = match &self.timing {
+            Timing::Timeline(runs) => (0, 0, &runs[..]),
             &Timing::Even(duration) => {
-                let live = period.available_us.as_ref();
-                let first = live.map_or(0, |live| self.ticks(live.start).div_ceil(duration));
+                let first = live.map_or(0, |live| {
+                    let latest = self.ticks(live.end) / duration;
+                    let first = self.ticks(live.start).div_ceil(duration);
+                    first.max(latest.saturating_sub(MAX_WINDOW))
+                });
+                let start = self.offset.saturating_add(first.saturating_mul(duration));
                 even = [Run {
-                    start: Some(self.offset.saturating_add(first.saturating_mul(duration))),
+                    start: None,
+                    number: None,
                     duration,
                     repeat: -1,
                 }];
-                (first, &even[..])
+                (first, start, &even[..])
             }
         };
-        let (mut time, mut listed) = (self.offset, 0);
         for (i, run) in runs.iter().enumerate() {
             time = run.start.unwrap_or(time);
+            if let Some(number) = run.number {
+                index = number.saturating_sub(self.start_number);
+            }
             let until = match u64::try_from(run.repeat) {
                 Ok(repeat) => {
                     let length = run.duration.saturating_mul(repeat.saturating_add(1));
@@ -409,28 +444,33 @@ impl Explicit {
                 return Err(malformed("推不出有多少个分片：没有写时长"));
             }
             let until = until.into_iter().chain(period_end).min();
+            // 整个在 Period 之前的一步跳过
+            let before = until.map_or(self.offset, |until| until.min(self.offset));
+            let skipped = before.saturating_sub(time) / run.duration;
+            time += skipped * run.duration;
+            index = index.saturating_add(skipped);
             while until.is_none_or(|until| time < until) {
                 let number = self.start_number.saturating_add(index);
                 if self.end_number.is_some_and(|end| number > end) {
                     return Ok(());
-                }
-                if listed >= MAX_SEGMENTS {
-                    return Err(malformed("分片太多"));
                 }
                 let end = time.saturating_add(run.duration);
                 if end > self.offset {
                     let Some((uri, range)) = self.locate(index, number, time)? else {
                         return Ok(());
                     };
-                    let shown_end = period_end.map_or(end, |p| end.min(p));
-                    let start_us = (period.start_us.saturating_add(self.micros(time)))
-                        .saturating_sub(self.micros(self.offset));
-                    let duration_us = self.micros(shown_end) - self.micros(time);
-                    push(uri, range, start_us, duration_us);
+                    let (offset_us, begin_us) = (self.micros(self.offset), self.micros(time));
+                    let mut end_us = self.micros(end);
+                    if let Some(length) = period.duration_us {
+                        end_us = end_us.min(offset_us.saturating_add(length));
+                    }
+                    let start_us = period.start_us.saturating_add(begin_us);
+                    let start_us = start_us.saturating_sub(offset_us);
+                    if !push(uri, range, start_us, end_us.saturating_sub(begin_us)) {
+                        return Err(malformed("分片太多"));
+                    }
                 }
-                time = end;
-                index += 1;
-                listed += 1;
+                (time, index) = (end, index.saturating_add(1));
             }
         }
         Ok(())

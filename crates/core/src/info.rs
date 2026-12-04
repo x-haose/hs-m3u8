@@ -169,7 +169,7 @@ pub struct Selected {
 /// 一条轨的媒体播放列表概况。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrackInfo {
-    /// 有 EXT-X-ENDLIST：点播，或已结束的直播
+    /// 有 EXT-X-ENDLIST（DASH 为 `type="static"`）：点播，或已结束的直播
     pub ended: bool,
     pub segments: usize,
     /// 来源标了 EXT-X-GAP 的分片数（含在 `segments` 里，下载时不取）

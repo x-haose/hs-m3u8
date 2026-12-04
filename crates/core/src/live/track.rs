@@ -2,16 +2,17 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::ControlFlow;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use hs_m3u8_hls::{MediaPlaylist, Segment};
+use tokio::sync::Mutex;
 use tokio::time::Instant;
 use url::Url;
 
 use super::session::Start;
 use super::window::{InitsToFetch, NewInits, Scope, Update, Window};
-use crate::dash::Numbering;
+use crate::dash::DashTrack;
 use crate::ident::Fingerprint;
 use crate::resolve::ResolvedTrack;
 use crate::workdir::SessionStart;
@@ -65,8 +66,8 @@ pub(super) struct Fetched {
 /// 发起一次刷新需要的信息。
 pub(super) struct RefreshRequest {
     pub url: Url,
-    /// 来源是 DASH 时给拉到的分片编序号；同一时间只有一个刷新在途，不会争用
-    pub numbering: Option<Arc<Mutex<Numbering>>>,
+    /// 来源是 DASH 时由它刷新，不拉 `url`；同一时间只有一个刷新在途，不会争用
+    pub dash: Option<Arc<Mutex<DashTrack>>>,
     /// 会话或起点还没定下时为 None：不知道哪些分片要录，不拉 init 段，拉到的播放列表先暂存
     pub inits: Option<InitsToFetch>,
 }
@@ -74,8 +75,8 @@ pub(super) struct RefreshRequest {
 /// 录制中的一条轨。
 pub(super) struct LiveTrack {
     url: Url,
-    /// 见 [`RefreshRequest::numbering`]
-    numbering: Option<Arc<Mutex<Numbering>>>,
+    /// 见 [`RefreshRequest::dash`]
+    dash: Option<Arc<Mutex<DashTrack>>>,
     /// 刷新间隔的基准：TARGETDURATION，为 0 或缺失时取播放列表中最长的分片时长
     target: Duration,
     refresh: Refresh,
@@ -125,10 +126,10 @@ impl LiveTrack {
         let target = target(&track.playlist).ok_or_else(|| {
             Error::Unsupported(Unsupported::NoTargetDuration(Box::new(url.clone())))
         })?;
-        let numbering = track.numbering.clone();
+        let dash = track.dash.clone();
         Ok(LiveTrack {
             url: url.clone(),
-            numbering: numbering.map(|n| Arc::new(Mutex::new(n))),
+            dash: dash.map(|dash| Arc::new(Mutex::new(dash))),
             target,
             refresh: Refresh::Waiting,
             role: Role::Undecided {
@@ -249,7 +250,7 @@ impl LiveTrack {
         self.last_started = Some(now);
         RefreshRequest {
             url: self.url.clone(),
-            numbering: self.numbering.clone(),
+            dash: self.dash.clone(),
             inits: self
                 .window()
                 .filter(|window| window.start_settled())
@@ -816,7 +817,7 @@ mod tests {
         let first = ResolvedTrack {
             url,
             playlist: playlists[0].clone(),
-            numbering: None,
+            dash: None,
         };
         let mut track = LiveTrack::new(&first, 0, now).unwrap();
         for playlist in playlists {

@@ -70,7 +70,7 @@ pub enum Error {
     #[error("选轨失败：{0}")]
     Select(hs_m3u8_hls::SelectError),
     /// 来源是直播，而 [`crate::JobRequest::live`] 为 None
-    #[error("来源是直播（播放列表没有 EXT-X-ENDLIST），请求没有开启直播录制")]
+    #[error("来源是直播，请求没有开启直播录制")]
     LiveNotEnabled,
     /// 只要的一段（[`crate::JobRequest::clip`]、[`crate::merge_files`]）从内容结束之后才开始；`duration` 为内容的总时长
     #[error("只要的一段从内容结束（{duration:?}）之后才开始")]
@@ -414,7 +414,7 @@ impl fmt::Display for Sent {
 pub enum Unsupported {
     #[error("播放列表 {} 没有分片", bare_url(.0))]
     EmptyPlaylist(Box<Url>),
-    #[error("直播播放列表 {} 既没有 EXT-X-TARGETDURATION 也没有分片，无法确定刷新间隔", bare_url(.0))]
+    #[error("直播播放列表 {} 没有分片，也没写分片最长多久，无法确定刷新间隔", bare_url(.0))]
     NoTargetDuration(Box<Url>),
     /// 播放列表 `url` 第 `line` 行（HLS 的 EXT-X-KEY，DASH 的 ContentProtection）用了本库解不了的加密（DRM、SAMPLE-AES
     /// 等）
@@ -639,8 +639,8 @@ pub enum IntegrityFailure {
     UnrecognizedSegment(String),
     #[error("不是 fMP4（开头 {0}）")]
     NotFmp4(String),
-    /// 字幕分片不是 WebVTT 文本
-    #[error("字幕分片不是 WebVTT：{0}")]
+    /// 字幕分片不是认得的字幕（WebVTT、TTML）
+    #[error("字幕分片无法解析：{0}")]
     NotWebVtt(hs_m3u8_subtitle::Error),
     /// fMP4 从第 `at` 字节起的顶层 box 的长度字段 `size` 小于 box 头的长度（8 字节，64 位长度时 16 字节）。没写完的
     /// 报 [`Error::Incomplete`]

@@ -93,6 +93,8 @@ pub(crate) struct Plan {
     /// 不连续段组，按播放顺序；每组为各轨在组内的分片下标范围（轨道顺序同 `tracks`）。音视频轨的范围都不为空，字幕轨在
     /// 这一组里没有分片时为空
     pub groups: Vec<Vec<Range<usize>>>,
+    /// 音视频轨的轨号
+    media: Vec<usize>,
     /// 见 [`Plan::digest`]
     digest: String,
     /// 只要一段时
@@ -243,6 +245,7 @@ impl Plan {
             .map(|group| ranges.iter().map(|r| r[group].clone()).collect())
             .collect();
         Ok(Plan {
+            media,
             digest,
             tracks: planned,
             groups,
@@ -267,11 +270,12 @@ impl Plan {
         })
     }
 
-    /// 检查同一组内每条轨的 init 段内容不变（地址可以不同）。`inits[t][i]` 为第 t 条轨
+    /// 检查同一组内每条音视频轨的 init 段内容不变（地址可以不同；字幕存成 WebVTT，合并不用 init 段）。`inits[t][i]` 为第 t 条轨
     /// `inits[i]` 的内容指纹。
     pub(crate) fn check_inits(&self, inits: &[Vec<Fingerprint>]) -> Result<(), Error> {
         for group in &self.groups {
-            for (index, range) in group.iter().enumerate() {
+            for &index in &self.media {
+                let range = &group[index];
                 let track = &self.tracks[index];
                 let content = |s: &Segment| track.init_index(s).map(|i| inits[index][i]);
                 let segments = &track.segments[range.clone()];
@@ -523,7 +527,7 @@ mod tests {
             vec![ResolvedTrack {
                 url: url.clone(),
                 playlist,
-                numbering: None,
+                dash: None,
             }],
             &[Streams::All],
             false,
@@ -543,7 +547,7 @@ mod tests {
             let track = ResolvedTrack {
                 url: url.clone(),
                 playlist,
-                numbering: None,
+                dash: None,
             };
             Plan::new(vec![track], &[Streams::All], false, None)
                 .unwrap()

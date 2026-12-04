@@ -334,7 +334,7 @@ pub struct Output {
     pub merged: Option<MergedOutput>,
     /// 生成的本地 HLS 目录（绝对路径，相对路径按开始任务时的当前目录补全）；没要 HLS 时为 None。入口为其中的
     /// `index.m3u8`：单轨时是媒体播放列表，有独立音频或字幕时是主播放列表（音频组 `audio`、字幕组 `subs`）；各轨的分片、
-    /// init 段与这条轨的 `index.m3u8` 在 `<轨道编号>/` 下，字幕为原 WebVTT 分片（`.vtt`）。内容与合并文件相同：只放各轨
+    /// init 段与这条轨的 `index.m3u8` 在 `<轨道编号>/` 下，字幕为 WebVTT 分片（`.vtt`）。内容与合并文件相同：只放各轨
     /// 都有的不连续段组，组内缺失的分片不标出、保留原时间戳
     pub hls: Option<PathBuf>,
     /// 另存的字幕文件，按所选字幕的顺序（见 [`crate::SubtitleOutput::files`]）；不另存或没选字幕时为空
@@ -475,7 +475,7 @@ pub enum TailCause {
 /// 本次运行的录制如何结束。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LiveEnd {
-    /// 所有轨出现 EXT-X-ENDLIST
+    /// 所有轨出现 EXT-X-ENDLIST（DASH 的清单变为 `type="static"`）
     EndList,
     /// 调用了 [`crate::JobControl::stop`]
     Stopped,

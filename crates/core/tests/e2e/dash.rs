@@ -3,7 +3,9 @@
 use std::path::Path;
 use std::time::Duration;
 
-use hs_m3u8_core::{Error, LiveEnd, Progress, Resource, Unsupported};
+use axum::http::StatusCode;
+use hs_m3u8_core::hls::Renditions;
+use hs_m3u8_core::{Error, LiveEnd, Progress, Resource, SubtitleFileFormat, Unsupported};
 use hs_m3u8_remux::{DiscontinuityGroup, Label, Streams, Track};
 
 use crate::live::live_request;
@@ -149,6 +151,80 @@ async fn live_windows_are_followed_to_the_end() {
     assert_output(&output, &whole(&dir));
     assert_eq!(output.missed, []);
     assert_eq!(output.live.unwrap().end, Some(LiveEnd::EndList));
+    // 两条轨共用拉到的清单
+    assert_eq!(server.hits("a.mpd"), 4);
+}
+
+/// 两个 Period 的内容不相接（init 段的地址不同），音频有一片跨在边界上、两边都列出：各自成一段，都合并进来。
+#[tokio::test(flavor = "multi_thread")]
+async fn a_segment_across_a_period_boundary_is_in_both() {
+    let dir = test_dir("dash_boundary");
+    let server = Server::start().await;
+    put_segments(&server);
+    for kind in ["video", "audio"] {
+        server.put(
+            &format!("{kind}/init2.mp4"),
+            fixture(&format!("fmp4_a/{kind}/init.mp4")),
+        );
+    }
+    let period = |init: &str, offset: usize, video: usize, audio: usize| {
+        let set = |kind: &str, first: usize, count: usize| {
+            format!(
+                "<AdaptationSet mimeType=\"{kind}/mp4\"><Representation id=\"{kind}\">\
+                 <SegmentTemplate initialization=\"{kind}/{init}\" media=\"{kind}/seg$Number$.m4s\" startNumber=\"{first}\" \
+                  presentationTimeOffset=\"{offset}\" timescale=\"2\"><SegmentTimeline><S t=\"{0}\" d=\"2\" r=\"{1}\"/></SegmentTimeline>\
+                 </SegmentTemplate></Representation></AdaptationSet>",
+                first * 2 + usize::from(kind == "audio" && first > 0),
+                count - 1
+            )
+        };
+        format!(
+            "<Period duration=\"PT1.5S\">{}{}</Period>",
+            set("video", video, 1),
+            set("audio", audio, 2)
+        )
+    };
+    let text = format!(
+        "<MPD>{}{}</MPD>",
+        period("init.mp4", 0, 0, 0),
+        period("init2.mp4", 3, 1, 1)
+    );
+    server.put("a.mpd", text);
+    let output = run(request(server.url("a.mpd"), &dir)).await.unwrap();
+    assert_eq!(output.segments, 6);
+    assert_eq!(output.missed, []);
+}
+
+/// 直播字幕（fMP4 里的 TTML）的 init 段取不到：只有字幕缺失，录制照常。
+#[tokio::test(flavor = "multi_thread")]
+async fn forbidden_subtitles_do_not_stop_a_live_recording() {
+    let dir = test_dir("dash_subtitle_init");
+    let server = Server::start().await;
+    put_segments(&server);
+    server.status("s/init.mp4", StatusCode::FORBIDDEN);
+    let subtitles = "<AdaptationSet mimeType=\"application/mp4\" codecs=\"stpp\" lang=\"en\"><Representation id=\"s\">\
+        <SegmentTemplate initialization=\"s/init.mp4\" media=\"s/$Number$\"><SegmentTimeline><S t=\"0\" d=\"1\"/></SegmentTimeline>\
+        </SegmentTemplate></Representation></AdaptationSet></Period>";
+    let with = |text: String| text.replace("</Period>", subtitles);
+    server.put_sequence(
+        "a.mpd",
+        vec![
+            with(mpd(LIVE, [0, 0], [1, 1])),
+            with(mpd("type=\"static\"", [0, 0], [2, 3])),
+        ],
+    );
+    let mut req = live_request(server.url("a.mpd"), &dir, Duration::from_secs(10));
+    req.source.preference.subtitles = Renditions::All;
+    req.output.subtitles.files = Some(SubtitleFileFormat::Srt);
+    let output = run(req).await.unwrap();
+
+    assert_eq!(output.segments, 5);
+    assert!(
+        output.missed.iter().all(|m| m.track == 2),
+        "{:?}",
+        output.missed
+    );
+    assert!(!output.missed.is_empty());
 }
 
 /// 中断后续录：窗口已前移，按分片认出录过的，接着同一个会话录。

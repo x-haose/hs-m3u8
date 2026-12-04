@@ -169,7 +169,7 @@ variants! {
             /// 播放列表的地址
             url: Address,
         },
-        /// 直播播放列表既没有 EXT-X-TARGETDURATION 也没有分片，无法确定刷新间隔
+        /// 直播播放列表没有分片，也没写分片最长多久，无法确定刷新间隔
         NoTargetDuration {
             /// 播放列表的地址
             url: Address,
@@ -332,7 +332,7 @@ variants! {
             /// 这个 box 的实际字节数
             size: u64,
         },
-        /// 字幕分片不是 WebVTT 文本
+        /// 字幕分片不是认得的字幕（WebVTT、TTML）
         NotWebVtt {
             /// 不是的原因
             detail: String,

@@ -58,7 +58,7 @@ pub(crate) fn merge_plan(
         .collect();
     let groups = common
         .iter()
-        .map(|key| merge_group(*key, &by_group, layout))
+        .map(|key| merge_group(*key, &by_group, streams, layout))
         .collect::<Result<Vec<_>, _>>()?;
     Ok(MergePlan {
         sessions: common
@@ -114,18 +114,20 @@ fn group_files(files: &[SegmentFile]) -> ByGroup<'_> {
     groups
 }
 
-/// 各条音视频轨都有的一组换成合并输入（字幕轨在这一组里没有分片时为空）；组内的分片引用了不同的 init 段时目录内容
-/// 矛盾。
+/// 各条音视频轨都有的一组换成合并输入（字幕轨在这一组里没有分片时为空）；音视频轨组内的分片引用了不同的 init 段
+/// 时目录内容矛盾（字幕的不用它）。
 fn merge_group(
     key: GroupKey,
     by_group: &[ByGroup<'_>],
+    streams: &[Streams],
     layout: &Layout,
 ) -> Result<Vec<GroupTrack>, Error> {
     let mut tracks = Vec::with_capacity(by_group.len());
     for (track, groups) in by_group.iter().enumerate() {
         let files: &[&SegmentFile] = groups.get(&key).map_or(&[], Vec::as_slice);
         let init = files.first().and_then(|f| f.name.init);
-        if files.iter().any(|f| f.name.init != init) {
+        let merged = streams[track] != Streams::Subtitles;
+        if merged && files.iter().any(|f| f.name.init != init) {
             return Err(Error::WorkDir {
                 path: layout.root().to_path_buf(),
                 problem: WorkDirProblem::Corrupt(format!(

@@ -22,6 +22,7 @@ fuzz_target!(|data: &[u8]| {
     let master = &presentation.master;
     let renditions = master.renditions.iter().filter_map(|r| r.uri.as_ref());
     for track in master.variants.iter().map(|v| &v.uri).chain(renditions) {
+        let track = &presentation.track(track).expect("列出的轨都在清单里");
         let Ok(files) = presentation.indexed(track) else {
             continue;
         };

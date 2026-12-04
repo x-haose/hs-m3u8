@@ -5,7 +5,7 @@ members = ["crates/core", "crates/dash", "crates/ffmpeg-sys", "crates/hls", "cra
 [workspace.package]
 # 发布到 crates.io 的各 Rust 包共用的版本（SemVer，接口未定型，所以是 0.x）；hs-m3u8-ffmpeg-sys 随 FFmpeg 单独编号，
 # Python 包的版本在 crates/py/Cargo.toml
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
@@ -17,13 +17,13 @@ unsafe_code = "forbid"
 [workspace.dependencies]
 # 工作区里的包：发布后按版本号依赖，仓库里按路径。各包一起发布、接口互相配套，所以要求精确的版本：升了包的版本而这里没
 # 跟着升时 cargo 报错，依赖方也不会混用不同的版本
-hs-m3u8-core = { path = "crates/core", version = "=0.2.0" }
-hs-m3u8-dash = { path = "crates/dash", version = "=0.2.0" }
+hs-m3u8-core = { path = "crates/core", version = "=0.3.0" }
+hs-m3u8-dash = { path = "crates/dash", version = "=0.3.0" }
 hs-m3u8-ffmpeg-sys = { path = "crates/ffmpeg-sys", version = "=0.2.0" }
-hs-m3u8-hls = { path = "crates/hls", version = "=0.2.0" }
-hs-m3u8-remux = { path = "crates/remux", version = "=0.2.0" }
-hs-m3u8-subtitle = { path = "crates/subtitle", version = "=0.2.0" }
-hs-m3u8-sysproxy = { path = "crates/sysproxy", version = "=0.2.0" }
+hs-m3u8-hls = { path = "crates/hls", version = "=0.3.0" }
+hs-m3u8-remux = { path = "crates/remux", version = "=0.3.0" }
+hs-m3u8-subtitle = { path = "crates/subtitle", version = "=0.3.0" }
+hs-m3u8-sysproxy = { path = "crates/sysproxy", version = "=0.3.0" }
 
 aes = "0.9.3"
 axum = "0.8.9"

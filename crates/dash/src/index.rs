@@ -66,6 +66,9 @@ pub fn read_index(head: &[u8]) -> Result<Index, IndexError> {
 const MAX_DEPTH: usize = 4;
 const MAX_BOXES: usize = 10_000;
 
+/// 一个文件最多几个分片：每秒一片也有十几天。
+const MAX_SEGMENTS: usize = 1_000_000;
+
 /// 从 `at` 起的 sidx 列出的分片，接在 `segments` 后面；指向下一级索引的接着读，`boxes_left` 为还能读几个。
 fn sidx(
     head: &[u8],
@@ -103,9 +106,12 @@ fn sidx(
         let duration = fields.u32()?;
         fields.u32()?;
         let length = u64::from(reference & 0x7FFF_FFFF);
+        if length == 0 || segments.len() >= MAX_SEGMENTS {
+            return Err(IndexError::Malformed);
+        }
         if reference >> 31 == 1 {
             sidx(head, offset, depth + 1, boxes_left, segments)?;
-        } else if length > 0 {
+        } else {
             segments.push(Indexed {
                 range: ByteRange { offset, length },
                 start_us: micros(time),

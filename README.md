@@ -167,7 +167,7 @@ source = Source(
 | 视频 | H.264、HEVC、AV1、VP9 | H.264、HEVC |
 | 音频 | AAC、AC-3、E-AC-3、MP3、MP2、FLAC、Opus、ALAC | AAC、AC-3、E-AC-3、MP3、MP2 |
 
-**不支持**：DRM（Widevine、PlayReady、FairPlay）、SAMPLE-AES、DASH 里的 WebM、图形字幕。遇到时明确报错，不会留下一个放不了的文件。
+**不支持**：DRM（Widevine、PlayReady、FairPlay）、SAMPLE-AES、DASH 里的 WebM、图形字幕与隐藏字幕。选到下不了的会报错；DASH 里有别的格式可选时，WebM 的那几档不列出来。
 
 <details>
 <summary><b>编码与合并的限制</b></summary>

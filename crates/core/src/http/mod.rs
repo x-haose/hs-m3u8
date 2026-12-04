@@ -696,13 +696,23 @@ impl Streaming {
         self.response.url()
     }
 
-    /// 服务器的当前时刻：Date 加上在缓存里放了多久（Age）；没有 Date 时为本机的。
+    /// 服务器的当前时刻：Date，或 Date 加上在缓存里放了多久（Age）——有的 CDN 保留源站的 Date，有的换成自己的——取离本机时钟近
+    /// 的；没有 Date 时为本机的。
     fn server_time(&self) -> SystemTime {
+        let now = SystemTime::now();
         let header = |name| self.headers().get(name)?.to_str().ok();
         let date = header(DATE).and_then(|date| httpdate::parse_http_date(date).ok());
+        let Some(date) = date else {
+            return now;
+        };
         let age = header(AGE).and_then(|age| age.trim().parse().ok());
-        date.and_then(|date| date.checked_add(Duration::from_secs(age.unwrap_or(0))))
-            .unwrap_or_else(SystemTime::now)
+        let aged = date.checked_add(Duration::from_secs(age.unwrap_or(0)));
+        let distance = |at: &SystemTime| {
+            let ahead = at.duration_since(now);
+            ahead.unwrap_or_else(|behind| behind.duration())
+        };
+        let candidates = [Some(date), aged].into_iter().flatten();
+        candidates.min_by_key(distance).unwrap_or(now)
     }
 
     /// 发出请求的地址（`on_request` 改写之后）

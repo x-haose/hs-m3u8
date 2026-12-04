@@ -1,17 +1,18 @@
 //! 字幕分片一律存成 WebVTT：fMP4 里的 wvtt、stpp 与 TTML 文件在落盘之前换过来，之后的对齐、合并、本地 HLS 只认一种格式。
 
+use hs_m3u8_hls::Segment;
 use hs_m3u8_remux::text_samples;
 use hs_m3u8_subtitle::{self as subtitle, Cue, parse, ttml, wvtt};
 
 use crate::IntegrityFailure;
 use crate::verify::ContentError;
 
-/// 把校验过结构的字幕分片 `data` 换成 WebVTT；`init` 为所用的 init 段（fMP4 的有），`offset_us` 见
-/// [`hs_m3u8_hls::Segment::local_offset_us`]。
+/// 把校验过结构的字幕分片 `data` 换成 WebVTT；`init` 为所用的 init 段（fMP4 的有），`segment` 为它
+/// 在清单里的那一项。
 pub(crate) fn to_webvtt(
     data: Vec<u8>,
     init: Option<&[u8]>,
-    offset_us: i64,
+    segment: &Segment,
 ) -> Result<Vec<u8>, ContentError> {
     let invalid = |e| ContentError::Invalid(IntegrityFailure::NotWebVtt(e));
     let data = match init {
@@ -20,16 +21,26 @@ pub(crate) fn to_webvtt(
             subtitle::webvtt(&cues).into_bytes()
         }
         None => match xml(&data) {
-            Some(text) => subtitle::webvtt(&ttml(text).map_err(invalid)?).into_bytes(),
+            Some(text) => {
+                let mut cues = ttml(text).map_err(invalid)?;
+                // 没写何时结束的到这个分片的结尾
+                let end_us = i64::try_from(segment.duration_us).unwrap_or(i64::MAX - 1);
+                for cue in cues.iter_mut().filter(|c| c.end_us == i64::MAX) {
+                    cue.end_us = end_us;
+                }
+                cues.retain(|c| c.end_us > c.start_us);
+                subtitle::webvtt(&cues).into_bytes()
+            }
             None => data,
         },
     };
+    let offset_us = segment.local_offset_us;
     let parsed = parse(&data).map_err(invalid)?;
     if offset_us == 0 || parsed.map.is_some() {
         return Ok(data);
     }
     // 本地 0 即媒体时间线上的 offset_us：写在头部，同 HLS 的分段 WebVTT
-    let ticks = offset_us.unsigned_abs() * 9 / 100;
+    let ticks = offset_us.unsigned_abs() / 100 * 9;
     let (mpegts, local_us) = if offset_us > 0 {
         (ticks, 0)
     } else {
@@ -55,9 +66,18 @@ fn fmp4_cues(init: &[u8], segment: &[u8]) -> Result<Vec<Cue>, ContentError> {
     let samples = text_samples(init, segment).map_err(|p| ContentError::of_fmp4(p, segment))?;
     let mut cues: Vec<Cue> = Vec::new();
     for sample in samples {
+        let (start_us, end_us) = (sample.start_us, sample.end_us);
         let found = match xml(sample.data) {
-            Some(text) => ttml(text),
-            None => wvtt(sample.data, sample.start_us, sample.end_us),
+            Some(text) => ttml(text).map(|mut found| {
+                // 只在样本显示的这段时间里有效
+                for cue in &mut found {
+                    cue.start_us = cue.start_us.max(start_us);
+                    cue.end_us = cue.end_us.min(end_us);
+                }
+                found.retain(|c| c.end_us > c.start_us);
+                found
+            }),
+            None => wvtt(sample.data, start_us, end_us),
         };
         cues.extend(found.map_err(invalid)?);
     }
@@ -105,8 +125,23 @@ mod tests {
         [moof(offset), boxed(b"mdat", &data)].concat()
     }
 
+    /// 10 秒的字幕分片。
+    fn listed(local_offset_us: i64) -> Segment {
+        Segment {
+            sequence: 0,
+            uri: hs_m3u8_hls::Url::parse("https://example.com/s").unwrap(),
+            duration_us: 10_000_000,
+            byte_range: None,
+            discontinuity: 0,
+            key: None,
+            init: None,
+            gap: false,
+            local_offset_us,
+        }
+    }
+
     fn converted(data: Vec<u8>, init: Option<&[u8]>, offset_us: i64) -> String {
-        String::from_utf8(to_webvtt(data, init, offset_us).unwrap()).unwrap()
+        String::from_utf8(to_webvtt(data, init, &listed(offset_us)).unwrap()).unwrap()
     }
 
     /// 跨样本的 cue 接成一条；空的样本没有 cue。
@@ -127,6 +162,11 @@ mod tests {
         let fmp4 = segment(2000, &[(2000, ttml.clone())]);
         assert_eq!(converted(fmp4, Some(&init()), 0), expected);
         assert_eq!(converted(ttml, None, 0), expected);
+        // 没写时间的：样本里的为样本显示的时间，文件里的到分片结尾
+        let untimed = b"<tt><body><p>a</p></body></tt>".to_vec();
+        let fmp4 = segment(2000, &[(1000, untimed.clone())]);
+        assert_eq!(converted(fmp4, Some(&init()), 0), expected);
+        assert!(converted(untimed, None, 0).contains("00:00:00.000 --> 00:00:10.000"));
     }
 
     /// 时刻 0 在媒体时间线上的位置写进头部；来源自己写了的不动。
@@ -145,7 +185,8 @@ mod tests {
 
     #[test]
     fn other_content_is_rejected() {
-        let failed = |data: &[u8], init: Option<&[u8]>| to_webvtt(data.to_vec(), init, 0).is_err();
+        let failed =
+            |data: &[u8], init: Option<&[u8]>| to_webvtt(data.to_vec(), init, &listed(0)).is_err();
         assert!(failed(b"<html>not found</html>", None));
         assert!(failed(b"not found", None));
         assert!(failed(&segment(0, &[(1, b"abc".to_vec())]), Some(&init())));

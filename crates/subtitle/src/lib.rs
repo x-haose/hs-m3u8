@@ -40,27 +40,29 @@ pub struct Cue {
 pub fn dedup(cues: &mut Vec<Cue>) {
     cues.sort_by_key(|c| c.start_us);
     let mut kept: Vec<Cue> = Vec::with_capacity(cues.len());
-    // 各种正文最近一条在 kept 里的位置
-    let mut latest: HashMap<String, usize> = HashMap::new();
     for cue in cues.drain(..) {
-        if let Some(previous) = latest.get(&cue.text).map(|&at| &mut kept[at])
-            && previous.end_us == cue.start_us
-            && previous.settings == cue.settings
-        {
-            previous.end_us = cue.end_us;
-            continue;
-        }
         let duplicate = kept
             .iter()
             .rev()
             .take_while(|k| k.start_us == cue.start_us)
             .any(|k| k.end_us == cue.end_us && k.text == cue.text);
         if !duplicate {
-            latest.insert(cue.text.clone(), kept.len());
             kept.push(cue);
         }
     }
-    *cues = kept;
+    // 各种正文最近一条的位置
+    let mut latest: HashMap<String, usize> = HashMap::new();
+    for cue in kept {
+        if let Some(previous) = latest.get(&cue.text).map(|&at| &mut cues[at])
+            && previous.end_us == cue.start_us
+            && previous.settings == cue.settings
+        {
+            previous.end_us = cue.end_us;
+            continue;
+        }
+        latest.insert(cue.text.clone(), cues.len());
+        cues.push(cue);
+    }
 }
 
 #[cfg(test)]
@@ -81,6 +83,7 @@ mod tests {
     fn touching_cues_with_the_same_text_are_joined() {
         let mut cues = vec![
             cue(0, 2, "a"),
+            cue(2, 4, "a"),
             cue(2, 4, "a"),
             cue(2, 4, "b"),
             cue(5, 6, "a"),

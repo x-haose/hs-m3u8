@@ -133,7 +133,7 @@ variants! {
 }
 
 variants! {
-    /// 取哪些字幕（WebVTT 分段字幕；fMP4 里的字幕与隐藏字幕不支持：自动选到的跳过并列在 `Selected.skipped_subtitles`，
+    /// 取哪些字幕（WebVTT 与 TTML，文本的或在 fMP4 里；图形字幕与隐藏字幕不支持：自动选到的跳过并列在 `Selected.skipped_subtitles`，
     /// 点名的报错）。变体没有引用字幕组时，`Default`、`All`、`PreferLanguages`、`PreferFirstLanguage` 不选，`These` 抛
     /// `SelectError`（按语言为 `SelectFailure.NoSubtitleGroup`，按下标为 `NotVariantSubtitle`，按身份为
     /// `SubtitleNotFound`）。
