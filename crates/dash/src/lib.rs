@@ -88,6 +88,8 @@ pub struct Track {
     codec: Option<String>,
     resolution: Option<Resolution>,
     channels: Option<String>,
+    /// 如主音轨、解说
+    roles: Vec<String>,
     bandwidth: Option<u64>,
 }
 
@@ -169,6 +171,7 @@ impl Presentation {
             codec: found.codec(),
             resolution: found.resolution,
             channels: found.channels.clone(),
+            roles: found.roles.clone(),
             bandwidth: found.bandwidth,
         })
     }
@@ -226,7 +229,8 @@ impl Presentation {
     }
 }
 
-/// `period` 里与 `track` 最接近的同类 Representation：依次看语言、编码种类、分辨率、声道、id 是否相同，再看码率差多少。
+/// `period` 里与 `track` 最接近的同类 Representation：依次看语言、角色、编码种类、分辨率、声道是否相同，再看码率差
+/// 多少、id 是否相同。
 fn closest<'a>(period: &'a Period, track: &Track) -> Option<&'a Representation> {
     let bandwidth = |bandwidth: Option<u64>| bandwidth.unwrap_or(0);
     period
@@ -237,11 +241,12 @@ fn closest<'a>(period: &'a Period, track: &Track) -> Option<&'a Representation> 
         .min_by_key(|r| {
             (
                 r.language != track.language,
+                r.roles != track.roles,
                 r.codec() != track.codec,
                 r.resolution != track.resolution,
                 r.channels != track.channels,
-                r.id != track.id,
                 bandwidth(r.bandwidth).abs_diff(bandwidth(track.bandwidth)),
+                r.id != track.id,
             )
         })
 }

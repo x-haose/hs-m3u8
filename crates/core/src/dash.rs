@@ -2,10 +2,12 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use hs_m3u8_dash::{self as dash, Feature, Index, IndexError, Presentation, Track};
 use hs_m3u8_hls::{Encryption, MediaPlaylist, Segment};
 use tokio::sync::Mutex;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
@@ -42,6 +44,8 @@ pub(crate) struct SharedManifest(Mutex<Latest>);
 struct Latest {
     /// 第几份，从 0 起
     generation: u64,
+    /// 开始拉取的时刻
+    started: Instant,
     presentation: Arc<Presentation>,
 }
 
@@ -49,6 +53,7 @@ impl SharedManifest {
     pub(crate) fn new(presentation: Presentation) -> Arc<Self> {
         Arc::new(SharedManifest(Mutex::new(Latest {
             generation: 0,
+            started: Instant::now(),
             presentation: Arc::new(presentation),
         })))
     }
@@ -86,7 +91,7 @@ pub(crate) struct DashTrack {
 }
 
 impl DashTrack {
-    /// 刷新：清单有没用过的一份时用它，没有时拉一份新的；失败不重试。
+    /// 刷新：清单有没用过、拉了还不到半片的一份时用它，没有时拉一份新的；失败不重试。
     pub(crate) async fn refresh(
         &mut self,
         http: &Http,
@@ -95,12 +100,15 @@ impl DashTrack {
     ) -> Result<MediaPlaylist, Error> {
         let presentation = {
             let mut latest = self.manifest.0.lock().await;
-            if latest.generation == self.seen {
+            let stale = latest.started.elapsed() >= self.numbering.longest / 2;
+            if latest.generation == self.seen || stale {
+                let started = Instant::now();
                 let url = &latest.presentation.url;
                 let mut fetched = resolve::fetch_dash(http, hooks, url, cancel).await?;
                 fetched.follow(&latest.presentation);
                 *latest = Latest {
-                    generation: self.seen + 1,
+                    generation: latest.generation + 1,
+                    started,
                     presentation: Arc::new(fetched),
                 };
             }
@@ -209,7 +217,7 @@ async fn read_index(http: &Http, file: &Url, cancel: &CancellationToken) -> Resu
 
 /// 给一条轨的分片编从 0 起、连续的序号：[`Presentation::media`] 给出的序号是起点的毫秒数，同一分片前后相同而不连续，直播的窗
 /// 口与缺失靠连续的序号判断。在清单里认出编过的分片，排在它们后面的接着编，中间隔着的按时长折成缺的片数；排在前面而没编过的
-/// 不要（窗口比开始录时往前多列了几片）。
+/// 不要（窗口比开始录时往前多列了几片，或跨在 Period 边界上的那片在前一个 Period 滑出后起点变了）。
 ///
 /// 简化：一片编过的也认不出时，时间往后的接着编，往前的整份不要（服务器给了很旧的清单）。来源重新开始、时间从头来的也是这
 /// 样，录制因停滞而结束，已录到的照常合并；见到这样重新开始的来源时再另起会话。
@@ -221,6 +229,8 @@ pub(crate) struct Numbering {
     last: Option<(u64, Numbered)>,
     /// 上一份清单离编过的太远，这一份仍是时才当真（见 [`Numbering::apply`]）
     jumped: bool,
+    /// 最近一份清单里最长的分片
+    longest: Duration,
 }
 
 #[derive(Clone, Copy)]
@@ -241,16 +251,14 @@ fn identity(segment: &Segment) -> Fingerprint {
 }
 
 impl Numbering {
-    /// `segment` 编过的序号。同一片在两份清单里算出的起点可以差不到一片：跨在 Period 边界上的，前一个 Period 滑出清单后从边
-    /// 界算起。`longest_ms` 为最长的一片。
-    fn find(&self, segment: &Segment, longest_ms: u64) -> Option<u64> {
+    /// `segment` 编过的序号：同一段里同名、起点差不到半片的。
+    fn find(&self, segment: &Segment) -> Option<u64> {
         let same = self
             .known
             .get(&(segment.discontinuity, identity(segment)))?;
-        let found = same
-            .iter()
-            .find(|n| n.start_ms.abs_diff(segment.sequence) <= longest_ms)?;
-        Some(found.sequence)
+        let apart = |n: &Numbered| n.start_ms.abs_diff(segment.sequence);
+        let nearest = same.iter().min_by_key(|n| apart(n))?;
+        (apart(nearest) <= segment.duration_us / 2000).then_some(nearest.sequence)
     }
 
     /// 给刚从清单得到的 `playlist` 编序号。时间突然往后跳、与编过的接不上的清单（如一台时钟快了的服务器给的），连着两份都是才当
@@ -258,11 +266,8 @@ impl Numbering {
     pub(crate) fn apply(&mut self, playlist: &mut MediaPlaylist) {
         let longest_us = playlist.segments.iter().map(|s| s.duration_us).max();
         let longest_ms = (longest_us.unwrap_or(0) / 1000).max(1);
-        let found: Vec<Option<u64>> = playlist
-            .segments
-            .iter()
-            .map(|s| self.find(s, longest_ms))
-            .collect();
+        self.longest = Duration::from_millis(longest_ms);
+        let found: Vec<Option<u64>> = playlist.segments.iter().map(|s| self.find(s)).collect();
         let newer = match (found.iter().rposition(Option::is_some), &self.last) {
             (Some(at), _) => at + 1,
             (None, None) => 0,
@@ -306,42 +311,46 @@ impl Numbering {
         playlist.media_sequence = playlist.segments.first().map_or(0, |s| s.sequence);
     }
 
-    /// 见 [`continue_from`]：按两边都有的分片改成接着那时的序号，比那时的第一个分片还早的不要；返回不连续段的编号要怎样改。没有
-    /// 都有的分片时不变。
+    /// 见 [`continue_from`]：改成接着那时的序号，比那时的第一个分片还早的不要；返回不连续段的编号要怎样改。两边同名的分片给出序
+    /// 号差多少，取对得上最多片的那个（所在的段也相同的优先：各 Period 各自从头编号时会重名）；一片也对不上时从录过的最后一片之
+    /// 后接着编。
     fn continue_from(
         &mut self,
         recorded: &[Recorded],
         playlist: &mut MediaPlaylist,
     ) -> Vec<(u64, u64)> {
-        // 身份只含地址的最后一段，各 Period 里可能重名：两边都只有一个的才算
-        let mut counts: HashMap<Fingerprint, usize> = HashMap::new();
-        for id in playlist.segments.iter().map(identity) {
-            *counts.entry(id).or_default() += 1;
-        }
-        let mut known: HashMap<Fingerprint, Option<&Recorded>> = HashMap::new();
+        let mut known: HashMap<Fingerprint, Vec<&Recorded>> = HashMap::new();
         for r in recorded {
-            known
-                .entry(r.id)
-                .and_modify(|same| *same = None)
-                .or_insert(Some(r));
+            known.entry(r.id).or_default().push(r);
         }
+        let shift_of = |r: &Recorded, s: &Segment| i128::from(r.sequence) - i128::from(s.sequence);
+        let same = |s: &Segment| known.get(&identity(s)).into_iter().flatten().copied();
+        let segments = &playlist.segments;
+        // 序号差 → 所在的段也相同的片数、全部片数
+        let mut votes: HashMap<i128, (usize, usize)> = HashMap::new();
+        for segment in segments {
+            for r in same(segment) {
+                let vote = votes.entry(shift_of(r, segment)).or_default();
+                vote.0 += usize::from(r.discontinuity == segment.discontinuity);
+                vote.1 += 1;
+            }
+        }
+        let best = votes.into_iter().max_by_key(|&(shift, vote)| (vote, shift));
+        let last = recorded.iter().map(|r| r.sequence).max();
+        let shift = match (best, last, segments.first()) {
+            (Some((shift, _)), ..) => shift,
+            (None, Some(last), Some(first)) => i128::from(last) + 1 - i128::from(first.sequence),
+            _ => return Vec::new(),
+        };
         let mut groups = Vec::new();
-        let mut shift = None;
-        for segment in &playlist.segments {
-            let id = identity(segment);
-            if let Some(Some(recorded)) = known.get(&id)
-                && counts[&id] == 1
-            {
-                shift = Some(i128::from(recorded.sequence) - i128::from(segment.sequence));
-                let group = (segment.discontinuity, recorded.discontinuity);
+        for segment in segments {
+            for r in same(segment).filter(|r| shift_of(r, segment) == shift) {
+                let group = (segment.discontinuity, r.discontinuity);
                 if !groups.contains(&group) {
                     groups.push(group);
                 }
             }
         }
-        let Some(shift) = shift else {
-            return groups;
-        };
         let moved = |sequence: &mut u64| {
             let shifted = u64::try_from(i128::from(*sequence) + shift);
             shifted.map(|shifted| *sequence = shifted).is_ok()
@@ -468,5 +477,35 @@ mod tests {
             apply(&mut numbering, &[(5, 14, "c"), (5, 16, "d")]),
             [33, 34]
         );
+    }
+
+    /// 地址最后一段都相同的靠起点区分。
+    #[test]
+    fn segments_with_the_same_name_are_told_apart_by_their_start() {
+        let mut numbering = Numbering::default();
+        assert_eq!(apply(&mut numbering, &[(0, 0, "a")]), [0]);
+        assert_eq!(apply(&mut numbering, &[(0, 0, "a"), (0, 2, "a")]), [0, 1]);
+        assert_eq!(apply(&mut numbering, &[(0, 2, "a"), (0, 4, "a")]), [1, 2]);
+    }
+
+    /// 续录时别的 Period 里重名的不算；录过而没有重叠的从最后一片之后接着编。
+    #[test]
+    fn resumed_numbers_ignore_names_reused_in_other_periods() {
+        let resumed = |segments: &[(u64, u64, &str)]| {
+            let mut numbering = Numbering::default();
+            let mut first = playlist(segments);
+            numbering.apply(&mut first);
+            let recorded = [("1", 0), ("2", 1)].map(|(name, sequence)| Recorded {
+                id: identity(&playlist(&[(0, 0, name)]).segments[0]),
+                sequence,
+                discontinuity: 0,
+            });
+            let groups = numbering.continue_from(&recorded, &mut first);
+            let sequences: Vec<u64> = first.segments.iter().map(|s| s.sequence).collect();
+            (groups, sequences)
+        };
+        let reused = resumed(&[(0, 2, "2"), (0, 4, "3"), (6, 6, "1")]);
+        assert_eq!(reused, (vec![(0, 0)], vec![1, 2, 3]));
+        assert_eq!(resumed(&[(0, 20, "11")]), (vec![], vec![2]));
     }
 }

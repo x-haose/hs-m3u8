@@ -75,7 +75,7 @@ pub(crate) struct Representation {
     pub language: Option<String>,
     pub label: Option<String>,
     pub channels: Option<String>,
-    roles: Vec<String>,
+    pub roles: Vec<String>,
     /// 有 ContentProtection 时为它的行号与 DRM 系统的标识
     pub protection: Option<(u32, String)>,
     /// 写错的留到取这条轨时再报：别的轨照常

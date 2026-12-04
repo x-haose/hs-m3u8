@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use roxmltree::{Document, Node};
 
-use crate::{Cue, Error};
+use crate::{Cue, Error, plain_text};
 
 /// 帧与刻度的换算。
 struct Clock {
@@ -95,13 +95,14 @@ impl<'a> Reader<'a> {
         let end = [end, duration].into_iter().flatten().fold(end_us, i64::min);
         if matches!(node.tag_name().name(), "p" | "span") {
             let mut text = String::new();
-            self.text(node, &mut text);
+            self.text(node, true, &mut text);
             let lines: Vec<&str> = text
                 .lines()
                 .map(str::trim)
                 .filter(|l| !l.is_empty())
                 .collect();
-            if !lines.is_empty() && end > start {
+            let shown = plain_text(&lines.join("\n"));
+            if !shown.trim().is_empty() && end > start {
                 self.cues.push(Cue {
                     start_us: start,
                     end_us: end,
@@ -129,15 +130,20 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// 把 `node` 里的文字接在 `out` 后面，不含有自己的时间的 span：换行只认 `br`，其余空白合成一个空格。
-    fn text(&self, node: Node<'a, 'a>, out: &mut String) {
+    /// 把 `node` 里的文字接在 `out` 后面，不含有自己的时间的 span：换行只认 `br`，其余空白合成一个空格。样式继承自上级，
+    /// 写在最外层（`outermost`）的标签里。
+    fn text(&self, node: Node<'a, 'a>, outermost: bool, out: &mut String) {
         let tags = [
             ("i", "fontStyle", &["italic", "oblique"][..]),
             ("b", "fontWeight", &["bold"]),
             ("u", "textDecoration", &["underline"]),
         ];
         let tags = tags.map(|(tag, name, values)| {
-            let value = self.style(node, name);
+            let value = if outermost {
+                node.ancestors().find_map(|n| self.style(n, name))
+            } else {
+                self.style(node, name)
+            };
             (tag, value.is_some_and(|value| values.contains(&value)))
         });
         for (tag, _) in tags.iter().filter(|(_, on)| *on) {
@@ -147,7 +153,7 @@ impl<'a> Reader<'a> {
             match child.tag_name().name() {
                 "br" => out.push('\n'),
                 "span" if is_timed(child) => {}
-                "span" => self.text(child, out),
+                "span" => self.text(child, false, out),
                 _ => {
                     for c in child
                         .text()
@@ -265,7 +271,8 @@ mod tests {
     fn timed_spans_become_their_own_cues() {
         let found = cues(
             "<body><div end=\"3s\"><p begin=\"1s\"><span begin=\"0s\" end=\"1s\">a</span>\
-             <span begin=\"1s\">b</span> c</p><p begin=\"x\">d</p></div></body>",
+             <span begin=\"1s\">b</span> c</p><p begin=\"x\">d</p>\
+             <p tts:fontStyle=\"italic\"> <span begin=\"2s\">e</span> </p></div></body>",
         );
         let cue = |start, end, text: &str| (start, end, text.to_owned());
         assert_eq!(
@@ -273,7 +280,8 @@ mod tests {
             [
                 cue(1000, 3000, "c"),
                 cue(1000, 2000, "a"),
-                cue(2000, 3000, "b")
+                cue(2000, 3000, "b"),
+                cue(2000, 3000, "<i>e</i>"),
             ]
         );
     }

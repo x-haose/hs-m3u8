@@ -151,8 +151,6 @@ async fn live_windows_are_followed_to_the_end() {
     assert_output(&output, &whole(&dir));
     assert_eq!(output.missed, []);
     assert_eq!(output.live.unwrap().end, Some(LiveEnd::EndList));
-    // 两条轨共用拉到的清单
-    assert_eq!(server.hits("a.mpd"), 4);
 }
 
 /// 两个 Period 的内容不相接（init 段的地址不同），音频有一片跨在边界上、两边都列出：各自成一段，都合并进来。
@@ -247,4 +245,77 @@ async fn interrupted_recordings_continue() {
     assert_output(&output, &whole(&dir));
     assert_eq!(output.missed, []);
     assert_eq!(output.live.unwrap().session_count, 1);
+}
+
+fn boxed(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+    [&(body.len() as u32 + 8).to_be_bytes()[..], kind, body].concat()
+}
+
+fn full(kind: &[u8; 4], fields: &[u32]) -> Vec<u8> {
+    let body: Vec<u8> = fields.iter().flat_map(|f| f.to_be_bytes()).collect();
+    boxed(kind, &body)
+}
+
+/// fMP4 字幕轨（stpp）的 init 段，时间基为毫秒。
+fn subtitle_init() -> Vec<u8> {
+    let mdia = boxed(b"mdia", &full(b"mdhd", &[0, 0, 0, 1000, 0]));
+    let trak = boxed(b"trak", &[full(b"tkhd", &[0, 0, 0, 1]), mdia].concat());
+    let mvex = boxed(b"mvex", &full(b"trex", &[0, 1, 1, 0, 0, 0]));
+    boxed(b"moov", &[trak, mvex].concat())
+}
+
+/// 第 `second` 秒的字幕分片，长一秒，文字为 `t<second>`。
+fn subtitle_segment(second: u32) -> Vec<u8> {
+    let text = format!("<tt><body><p>t{second}</p></body></tt>").into_bytes();
+    let moof = |offset: u32| {
+        let traf = [
+            full(b"tfhd", &[0x02_0000, 1]),
+            full(b"tfdt", &[0, second * 1000]),
+            full(b"trun", &[0x301, 1, offset, 1000, text.len() as u32]),
+        ];
+        boxed(b"moof", &boxed(b"traf", &traf.concat()))
+    };
+    let offset = moof(0).len() as u32 + 8;
+    [moof(offset), boxed(b"mdat", &text)].concat()
+}
+
+/// 带 fMP4 字幕的直播中断后续录，字幕录过的那片已滑出窗口：音视频与字幕都接着同一个会话录。
+#[tokio::test(flavor = "multi_thread")]
+async fn recordings_continue_with_fmp4_subtitles() {
+    let dir = test_dir("dash_subtitle_resume");
+    let server = Server::start().await;
+    put_segments(&server);
+    server.put("s/init.mp4", subtitle_init());
+    for second in 0..3 {
+        server.put(&format!("s/{second}"), subtitle_segment(second));
+    }
+    let with_subtitles = |manifest: String, first: usize, count: usize| {
+        let set = format!(
+            "<AdaptationSet mimeType=\"application/mp4\" codecs=\"stpp\" lang=\"en\"><Representation id=\"s\">\
+             <SegmentTemplate initialization=\"s/init.mp4\" media=\"s/$Time$\"><SegmentTimeline>\
+             <S t=\"{first}\" d=\"1\" r=\"{}\"/></SegmentTimeline></SegmentTemplate></Representation></AdaptationSet></Period>",
+            count - 1
+        );
+        manifest.replace("</Period>", &set)
+    };
+    server.put("a.mpd", with_subtitles(mpd(LIVE, [0, 0], [1, 2]), 0, 1));
+    let mut req = live_request(server.url("a.mpd"), &dir, Duration::from_secs(10));
+    req.source.preference.subtitles = Renditions::All;
+    req.output.subtitles.files = Some(SubtitleFileFormat::Srt);
+    let job = engine().start(req.clone()).unwrap();
+    let done = |p: &Progress| p.tracks.iter().map(|t| t.segments.done).sum::<usize>() == 4;
+    job.control().progress().wait_for(done).await.unwrap();
+    job.control().cancel();
+    assert!(matches!(job.wait().await, Err(Error::Cancelled)));
+
+    let ended = mpd("type=\"static\"", [0, 1], [2, 2]);
+    server.put("a.mpd", with_subtitles(ended, 1, 2));
+    let output = run(req).await.unwrap();
+
+    assert_eq!((output.segments, output.missed), (5, vec![]));
+    let live = output.live.unwrap();
+    assert_eq!((live.session_count, live.unrecorded_tails), (1, vec![]));
+    let srt = std::fs::read_to_string(&output.subtitle_files[0].path).unwrap();
+    let texts: Vec<&str> = srt.lines().filter(|l| l.starts_with('t')).collect();
+    assert_eq!(texts, ["t0", "t1", "t2"]);
 }

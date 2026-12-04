@@ -493,8 +493,10 @@ impl Window {
                 return Ok(());
             }
         };
-        let merged = init.filter(|_| !scope.subtitles);
-        self.claim_group(scope.track, discontinuity, merged)?;
+        if !scope.subtitles {
+            self.claim_group(scope.track, discontinuity, init)?;
+        }
+        self.max_discontinuity = self.max_discontinuity.max(Some(discontinuity));
         let name = SegmentName {
             session: scope.session,
             start: self.start,
@@ -527,10 +529,6 @@ impl Window {
                 discontinuity,
             }));
         }
-        self.max_discontinuity = Some(
-            self.max_discontinuity
-                .map_or(discontinuity, |m| m.max(discontinuity)),
-        );
         Ok(())
     }
 }
