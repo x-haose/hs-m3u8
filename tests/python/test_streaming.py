@@ -175,6 +175,27 @@ def test_declared_default_is_second(server: Server, tmp_path: Path, suffix: str,
         check_tone(single, 0, 800)
 
 
+def test_commentary_without_stream_language(server: Server, tmp_path: Path) -> None:
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        pytest.skip("生成部分标注语言的 TS 需要 FFmpeg")
+    args = [ffmpeg, "-v", "error", "-i", str(SAMPLES / "dual0.ts"), "-map", "0", "-c", "copy"]
+    args.extend(["-metadata:s:a:1", "language=und", "-f", "mpegts", "-"])
+    server.put("commentary.ts", subprocess.run(args, capture_output=True, check=True, timeout=20).stdout)
+    server.put("av.m3u8", "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\ncommentary.ts\n#EXT-X-ENDLIST\n")
+    server.put(
+        "master.m3u8",
+        '#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="Original",LANGUAGE="en"\n'
+        '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="Commentary",LANGUAGE="en",DEFAULT=YES\n'
+        '#EXT-X-STREAM-INF:BANDWIDTH=500000,AUDIO="a"\nav.m3u8\n',
+    )
+    for i, audio in enumerate([h.AudioChoice.Default(), h.AudioChoice.Index(1), h.AudioChoice.All()]):
+        output = tmp_path / f"commentary{i}.mp4"
+        asyncio.run(download(request(server.url("master.m3u8"), output, audio=audio)))
+        assert audio_tracks(output) == (["aac,0,eng"] if i == 2 else []) + ["aac,1,eng"]
+        assert abs(frequency(output, int(i == 2)) - 800) < 3
+
+
 def test_muxed_in_master(server: Server, tmp_path: Path) -> None:
     serve(server)
     server.put(
@@ -250,6 +271,33 @@ def test_offline_audio_selection(server: Server, tmp_path: Path, *, all_audio: b
     assert all(server.hits(f"dual{i}.ts") == 1 for i in range(6))
     assert audio_tracks(output) == (["aac,1,eng", "aac,0,zho"] if all_audio else ["aac,1,zho"])
     check_tone(output, int(all_audio), 800)
+
+
+def test_live_reselect(server: Server, tmp_path: Path) -> None:
+    serve(server)
+    manifest = (SAMPLES / "multi.m3u8").read_text().replace("#EXT-X-PLAYLIST-TYPE:VOD\n", "")
+    server.put("live.m3u8", manifest.replace("#EXT-X-ENDLIST\n", ""))
+    work = tmp_path / "work"
+    output = tmp_path / "recorded.mp4"
+
+    def select(index: int, *, reselect: bool) -> h.JobRequest:
+        req = request(server.url("live.m3u8"), output, audio=h.AudioChoice.Muxed(index))
+        options = h.OutputOptions(req.output.target, work_dir=work, keep_work_dir=True)
+        live = h.LiveOptions(max_duration=timedelta(seconds=12))
+        return h.JobRequest(req.source, options, live=live, reselect=reselect, concurrency=1)
+
+    with pytest.raises(h.SelectError):
+        asyncio.run(download(select(2, reselect=False)))
+    assert list(work.rglob("*.seg"))
+    asyncio.run(download(select(1, reselect=True)))
+    assert audio_tracks(output) == ["aac,1,zho"]
+    check_tone(output, 0, 800)
+    recorded = (work / "job.json").read_bytes()
+    invalid = select(2, reselect=True)
+    options = h.OutputOptions(h.Target.Mp4(tmp_path / "invalid.mp4"), work_dir=work)
+    with pytest.raises(h.SelectError):
+        asyncio.run(download(h.JobRequest(invalid.source, options, live=invalid.live, reselect=True)))
+    assert (work / "job.json").read_bytes() == recorded
 
 
 def test_retry_another_container(server: Server, tmp_path: Path) -> None:
@@ -442,7 +490,7 @@ def test_largest_cached_part_is_truncated(server: Server, tmp_path: Path) -> Non
     assert server.hits("seg2.ts") == 2
 
 
-@pytest.mark.parametrize("action", ["offline", "resume", "token"])
+@pytest.mark.parametrize("action", ["offline", "resume", "token", "limit"])
 def test_interrupted_live_gap(server: Server, tmp_path: Path, action: str) -> None:
     serve(server)
     manifest = (SAMPLES / "list.m3u8").read_text().replace("#EXT-X-PLAYLIST-TYPE:VOD\n", "")
@@ -465,6 +513,9 @@ def test_interrupted_live_gap(server: Server, tmp_path: Path, action: str) -> No
         if action == "offline":
             return await h.Engine().merge_recorded(req.output).wait()
         server.put("live.m3u8", manifest)
+        if action == "limit":
+            live = h.LiveOptions(max_duration=timedelta(seconds=10))
+            return await download(h.JobRequest(req.source, req.output, live=live))
         if action == "token":
             # 最新片已过期，前一片的缓存截断，须用更早的完整片核对来源。
             server.status("seg3.ts", 404)

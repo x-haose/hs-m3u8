@@ -15,8 +15,8 @@ pub(crate) struct SelectionRecord {
     pub variant: VariantRecord,
     /// 用变体流里混着的音频（见 [`Selection::muxed_audio`]）
     pub muxed_audio: bool,
-    /// 所选的内嵌音频及其在同组无 URI 声明中的序号，按选的顺序
-    pub embedded_audio: Vec<(usize, RenditionRecord)>,
+    /// 按选的顺序，每项为同组无 URI 声明中的序号、语言是否重复、所选声明
+    pub embedded_audio: Vec<(usize, bool, RenditionRecord)>,
     /// 有独立媒体播放列表的音频，按轨号
     pub audio: Vec<RenditionRecord>,
     /// 字幕，按轨号（在音频之后）
@@ -72,14 +72,13 @@ impl SelectionRecord {
                 .iter()
                 .map(|index| {
                     let kind = RenditionKind::Audio;
-                    let (ordinal, (i, r)) = hs_m3u8_hls::renditions(master, kind)
-                        .filter(|(_, r)| {
-                            r.uri.is_none() && Some(&r.group) == variant.audio.as_ref()
-                        })
-                        .enumerate()
-                        .find(|(_, (i, _))| i == index)
+                    let group = || hs_m3u8_hls::renditions(master, kind)
+                        .filter(|(_, r)| r.uri.is_none() && Some(&r.group) == variant.audio.as_ref());
+                    let (ordinal, (i, r)) = group().enumerate().find(|(_, (i, _))| i == index)
                         .expect("选出的内嵌音频在变体引用的音频组里");
-                    (ordinal, RenditionRecord::of(master, kind, i, r))
+                    let repeated = group().any(|(j, other)| i != j &&
+                        matches!((&r.language, &other.language), (Some(a),Some(b)) if hs_m3u8_remux::same_language(a, b)));
+                    (ordinal, repeated, RenditionRecord::of(master, kind, i, r))
                 })
                 .collect(),
             audio: renditions(RenditionKind::Audio, &selection.audio),
@@ -125,7 +124,7 @@ impl SelectionRecord {
             embedded_audio: self
                 .embedded_audio
                 .iter()
-                .map(|(_, r)| {
+                .map(|(_, _, r)| {
                     let (index, found) =
                         r.key
                             .find(master, RenditionKind::Audio, variant.audio.as_deref()?)?;
@@ -259,7 +258,13 @@ impl AudioStreams {
                 declarations: selection
                     .embedded_audio
                     .iter()
-                    .map(|(i, r)| (*i, r.label()))
+                    .map(
+                        |(ordinal, repeated_language, r)| hs_m3u8_remux::AudioDeclaration {
+                            ordinal: *ordinal,
+                            repeated_language: *repeated_language,
+                            label: r.label(),
+                        },
+                    )
                     .collect(),
             };
         }

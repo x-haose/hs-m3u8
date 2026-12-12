@@ -152,7 +152,7 @@ pub(crate) async fn record(
     merge: Option<(Vec<Streams>, Container)>,
 ) -> Result<Outcome, Error> {
     let dir = ctx.dir;
-    let stored = dir.scan(tracks.len()).await?;
+    let mut stored = dir.scan(tracks.len()).await?;
     ctx.fetcher
         .observed
         .recorded(dir, &stored, ctx.cancel)
@@ -167,14 +167,30 @@ pub(crate) async fn record(
         .map(|s| *s != Streams::Subtitles)
         .collect();
     let phase = initial_phase(&stored, dir, media.clone())?;
+    continue_numbering(&mut tracks, &stored).await;
+    // 会话与序号沿用全部记录。录制时长和合并预检只计完整分片，最终合并时重新扫描并统一扣除缺失。
+    for (track, files) in stored.segments.iter_mut().enumerate() {
+        files.retain(|f| ctx.fetcher.observed.missing(track, f.name).is_none());
+    }
     let (merge, batches) = match merge {
         Some((streams, container)) => {
-            let (check, batches) = merge_check(streams, container, &stored, dir)?;
+            let reselect = streams != dir.record().streams();
+            let (check, mut batches) = merge_check(streams, container, &stored, dir)?;
+            if reselect {
+                // 重新选流须先核对已有录制，再允许会话判定改记离线合并选项。
+                tasks::check_merge(
+                    check.streams().to_vec(),
+                    container,
+                    std::mem::take(&mut batches),
+                    dir.layout().root().to_path_buf(),
+                    ctx.cancel,
+                )
+                .await?;
+            }
             (Some(check), batches)
         }
         None => (None, Vec::new()),
     };
-    continue_numbering(&mut tracks, &stored).await;
     let states = live_tracks(&tracks, &stored, now)?;
     let mut recorder = Recorder::new(&ctx, options, states, phase, merge, media);
     recorder.start_merge_check(batches);

@@ -85,22 +85,24 @@ fn select(
 /// 按语言匹配声明，同语言有多路或没有语言时按声明序号区分。语言矛盾或两项指向同一路时不能用别的流代替。
 fn declared_audio(
     streams: &[Stream<'_>],
-    declarations: &[(usize, Label)],
+    declarations: &[crate::AudioDeclaration],
     all: bool,
     at: Origin,
 ) -> Result<Vec<(usize, Label)>, Error> {
     let languages: Vec<_> = streams.iter().map(audio_language).collect();
     let mut selected = Vec::new();
     let mut used = vec![false; streams.len()];
-    for &(ordinal, ref label) in declarations {
+    for declaration in declarations {
+        let ordinal = declaration.ordinal;
+        let label = &declaration.label;
         let matches = |i: usize| matches!((&label.language, &languages[i]), (Some(a), Some(b)) if crate::iso639::same_language(a,b));
         let mut candidates = (0..streams.len()).filter(|&i| matches(i));
         let index = match (candidates.next(), candidates.next()) {
-            (Some(i), None) => i,
-            (Some(_), Some(_)) if ordinal < streams.len() && matches(ordinal) => ordinal,
-            (None, _)
-                if ordinal < streams.len()
-                    && (label.language.is_none() || languages[ordinal].is_none()) =>
+            (Some(i), None) if !declaration.repeated_language => i,
+            _ if ordinal < streams.len()
+                && (label.language.is_none()
+                    || languages[ordinal].is_none()
+                    || matches(ordinal)) =>
             {
                 ordinal
             }

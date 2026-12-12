@@ -66,8 +66,8 @@ pub enum Error {
     /// 合并完整文件时，输出与这个输入是同一个文件（含经符号链接、硬链接）：换上输出时会把它替换掉
     #[error("输出与{at}是同一个文件")]
     OutputIsInput { at: Origin },
-    /// 独立音频轨没有音频，或合并完整文件时输入里没有指定的这类流
-    #[error("{at}里没有{kind}流")]
+    /// 指定的流不存在，或输入里的流与所选声明无法一一对应
+    #[error("{at}里找不到与所选轨道匹配的{kind}流")]
     MissingStream { at: Origin, kind: StreamKind },
     #[error("{at}的音频序号 {index} 超出范围，共 {count} 路音频")]
     AudioIndexOutOfRange {

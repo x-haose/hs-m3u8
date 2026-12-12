@@ -65,7 +65,7 @@ pub use crate::codecs::{Codec, Container};
 pub use crate::error::{Error, FfmpegError, Origin, Unsupported};
 pub use crate::files::{FileInput, merge_files};
 pub use crate::hls::{check, remux};
-pub use crate::iso639::language_aliases;
+pub use crate::iso639::{language_aliases, same_language};
 pub use crate::text_samples::{TextSample, text_samples};
 pub use crate::timeline::Timeline;
 
@@ -129,15 +129,25 @@ pub enum Streams {
         video: bool,
         index: usize,
     },
-    /// 取输入内有声明的音频。每项为声明在该输入内的序号（从 0 起）与标注，语言优先于序号。
+    /// 取输入内有声明的音频。语言能唯一确定输入流时按语言匹配，缺失或重复时按声明序号匹配。
     /// `all` 时按输入顺序取全部音频，包括没有声明的；否则按给出的顺序取。`video` 为真时也取第一路视频
     DeclaredAudio {
         video: bool,
         all: bool,
-        declarations: Vec<(usize, Label)>,
+        declarations: Vec<AudioDeclaration>,
     },
     /// 整条轨是 WebVTT 字幕分片（HLS 的 SUBTITLES rendition），不经 FFmpeg 读；只用于 [`remux`]
     Subtitles,
+}
+
+/// 同一输入中选定的一路音频。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioDeclaration {
+    /// 在该输入的全部声明中从 0 起的序号
+    pub ordinal: usize,
+    /// 同一输入还有其他声明使用该语言，即使只选一路也须按序号区分
+    pub repeated_language: bool,
+    pub label: Label,
 }
 
 impl Streams {

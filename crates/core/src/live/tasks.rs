@@ -165,7 +165,7 @@ impl Tasks {
 }
 
 /// 见 [`Tasks::check_merge`]：按顺序核对各批，批与批之间看取消信号，取消时返回 [`Error::Cancelled`]。
-async fn check_merge(
+pub(super) async fn check_merge(
     streams: Vec<Streams>,
     container: Container,
     batches: Vec<Batch>,

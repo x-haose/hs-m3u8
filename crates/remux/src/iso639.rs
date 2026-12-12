@@ -516,7 +516,7 @@ pub fn language_aliases(tag: &str) -> Vec<String> {
 }
 
 /// 输入流通常只标三字母语言码，清单还可以带地区、文字等子标签。
-pub(crate) fn same_language(a: &str, b: &str) -> bool {
+pub fn same_language(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b) || matches!((iso639_2(a), iso639_2(b)), (Some(x), Some(y)) if x == y)
 }
 

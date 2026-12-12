@@ -439,7 +439,9 @@ fn open(
                 url: previous.url_digest != record.url_digest,
                 tracks: previous.changed_tracks(&record),
             };
-            if change.url || change.tracks.contains(&true) {
+            let reselect_audio =
+                matches!(record.kind, RecordKind::Live) && previous.streams() != record.streams();
+            if change.url || change.tracks.contains(&true) || reselect_audio {
                 (previous, Some(Pending { record, change }), tails)
             } else {
                 if previous != record {

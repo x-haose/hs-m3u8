@@ -223,8 +223,8 @@ impl HlsRecord {
                 || !self.changed_tracks(current).contains(&true));
         // 直播离线合并只能按记录选流，续录不能用未经核对的选流方式覆盖已有记录。
         let changed_live_audio = matches!(self.kind, RecordKind::Live)
-            && (check == SelectionCheck::SameLayout
-                || self.preference_digest != current.preference_digest)
+            && check == SelectionCheck::SameTracks
+            && self.preference_digest != current.preference_digest
             && self.streams() != current.streams();
         if !same_tracks || changed_live_audio {
             return Some(WorkDirProblem::TracksMismatch);
@@ -383,7 +383,7 @@ struct SelectionFile {
     variant: VariantFile,
     muxed_audio: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    embedded_audio: Vec<(usize, RenditionFile)>,
+    embedded_audio: Vec<(usize, bool, RenditionFile)>,
     audio: Vec<RenditionFile>,
     subtitles: Vec<RenditionFile>,
 }
@@ -719,7 +719,7 @@ impl From<&SelectionRecord> for SelectionFile {
             embedded_audio: record
                 .embedded_audio
                 .iter()
-                .map(|(i, r)| (*i, rendition(r)))
+                .map(|(i, repeated, r)| (*i, *repeated, rendition(r)))
                 .collect(),
             audio: record.audio.iter().map(rendition).collect(),
             subtitles: record.subtitles.iter().map(rendition).collect(),
@@ -764,7 +764,7 @@ impl From<SelectionFile> for SelectionRecord {
             embedded_audio: file
                 .embedded_audio
                 .into_iter()
-                .map(|(i, r)| (i, rendition(r)))
+                .map(|(i, repeated, r)| (i, repeated, rendition(r)))
                 .collect(),
             audio: file.audio.into_iter().map(rendition).collect(),
             subtitles: file.subtitles.into_iter().map(rendition).collect(),
