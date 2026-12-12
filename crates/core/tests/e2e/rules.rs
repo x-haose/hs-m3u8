@@ -165,6 +165,7 @@ async fn resume_checks_the_recorded_track_without_reordering() {
     );
     server.put("0.ts", fixture("ts_long/seg0.ts"));
     let mut req = request(server.url("index"), &dir);
+
     req.source.rules.video = Some("duration>=1.5,bitrate<=200".parse().unwrap());
     assert!(matches!(run(req.clone()).await, Err(Error::Segment { .. })));
     assert_eq!(server.hits("v"), 1);
@@ -190,6 +191,57 @@ async fn resume_checks_the_recorded_track_without_reordering() {
     server.put("1.ts", fixture("ts_long/seg1.ts"));
     run(req).await.unwrap();
     assert_eq!(server.hits("better"), 0);
+}
+
+#[tokio::test]
+async fn duration_reads_only_viable_candidates() {
+    let server = Server::start().await;
+    server.put("master", HLS);
+    for name in ["small", "c"] {
+        server.put(name, "#EXTM3U\n#EXTINF:2,\ns.ts\n#EXT-X-ENDLIST\n");
+    }
+    let mut s = Source::new(server.url("master"));
+    s.preference.variant = VariantChoice::Index(0);
+    s.rules.video = Some("duration>1".parse().unwrap());
+    engine().probe(&s).await.unwrap();
+    assert_eq!(server.hits("large"), 0);
+    s.preference.variant = VariantChoice::Best;
+    s.rules.audio = Some("lang=ja".parse().unwrap());
+    assert!(matches!(engine().probe(&s).await, Err(Error::Select(_))));
+    assert_eq!((server.hits("small"), server.hits("large")), (1, 0));
+
+    server.put("index.mpd",r#"<MPD><Period duration="PT10S"><AdaptationSet mimeType="video/mp4">
+      <Representation id="short" bandwidth="600"><SegmentTemplate media="high-$Number$.m4s" duration="2" endNumber="2"/></Representation>
+      <Representation id="full" bandwidth="500"><SegmentTemplate media="low-$Number$.m4s" duration="2" endNumber="5"/></Representation>
+    </AdaptationSet></Period></MPD>"#);
+    let mut s = Source::new(server.url("index.mpd"));
+    s.rules.video = Some("duration>=8".parse().unwrap());
+    let probe = engine().probe(&s).await.unwrap();
+    assert_eq!(probe.master.unwrap().selected.variant.index, 1);
+    assert_eq!(probe.tracks[0].segments, 5);
+}
+
+#[tokio::test]
+async fn period_and_bitrate_filter_before_matching_segments() {
+    let server = Server::start().await;
+    server.put("index.mpd",r#"<MPD>
+    <Period id="ad" duration="PT1S"><AdaptationSet mimeType="video/webm"><Representation id="ad" bandwidth="100"/></AdaptationSet></Period>
+    <Period id="film" duration="PT4S"><AdaptationSet mimeType="video/mp4">
+      <Representation id="v" bandwidth="400"><SegmentTemplate media="film-$Number$.m4s" duration="2"/></Representation>
+    </AdaptationSet></Period>
+    <Period id="last" duration="PT2S"><AdaptationSet mimeType="video/mp4">
+      <Representation id="hi" bandwidth="450"><SegmentTemplate media="hi-$Number$.m4s" duration="1"/></Representation>
+      <Representation id="lo" bandwidth="200"><SegmentTemplate media="lo-$Number$.m4s" duration="2"/></Representation>
+    </AdaptationSet></Period></MPD>"#);
+    let mut s = Source::new(server.url("index.mpd"));
+    assert!(matches!(
+        engine().probe(&s).await,
+        Err(Error::Unsupported(_))
+    ));
+    s.rules = TrackRules::parse(Some("bitrate<=400"), None, None, Some("id!=ad")).unwrap();
+    let probe = engine().probe(&s).await.unwrap();
+    assert_eq!(probe.master.unwrap().periods[0].index, 1);
+    assert_eq!(probe.tracks[0].segments, 3);
 }
 
 #[test]

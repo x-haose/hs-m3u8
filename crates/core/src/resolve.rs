@@ -43,7 +43,7 @@ pub(crate) struct Resolved {
     /// 来源是主播放列表时为它与其中所选的轨；来源本身是媒体播放列表时为 None
     pub master: Option<Chosen>,
     /// 见 [`crate::JobRequest::audio_only`]
-    audio_only: bool,
+    pub audio_only: bool,
     pub audio_streams: AudioStreams,
 }
 
@@ -102,22 +102,18 @@ pub(crate) async fn list_tracks(
         http,
         &source.hooks,
         &source.url,
+        source.rules.period.as_ref(),
         Attempts::Retrying,
         &cancel,
     )
     .await?;
-    let (playlist, dash) = match first {
+    let (playlist, mut dash) = match first {
         Manifest::Hls(Playlist::Media(media)) => {
             source.rules.single(&media)?;
             return Ok(None);
         }
         Manifest::Hls(Playlist::Master(master)) => {
             source.rules.hls()?;
-            if source.rules.needs_duration() {
-                return Err(Error::InvalidInput(
-                    "HLS 时长条件需要读取子清单，请使用 probe".into(),
-                ));
-            }
             (master, None)
         }
         Manifest::Dash(p) => {
@@ -125,14 +121,22 @@ pub(crate) async fn list_tracks(
             (p.master.clone(), Some(p))
         }
     };
-    let durations = Durations::new(dash.as_ref());
+    if source.rules.needs_duration() {
+        return Err(Error::InvalidInput(
+            "轨道时长条件需要读取分片列表，请使用 probe".into(),
+        ));
+    }
+    let durations = Durations {
+        dash: dash.is_some(),
+        ..Default::default()
+    };
     let selection = source.rules.choose(
         &playlist,
         &with_language_aliases(&source.preference),
         &durations,
     )?;
-    if let Some(p) = dash.as_ref() {
-        source.rules.check_parts(p, &selection, &durations)?;
+    if let Some(p) = dash.as_mut() {
+        source.rules.align_selection(p, &selection)?;
     }
     let record = SelectionRecord::of(&selection, &playlist);
     Ok(Some(crate::MasterInfo::of(&Chosen {
@@ -155,7 +159,15 @@ pub(crate) async fn resolve(
     scope: SubtitleScope,
     cancel: &CancellationToken,
 ) -> Result<Option<Resolved>, Error> {
-    let first = load_playlist(http, &source.hooks, &source.url, Attempts::Retrying, cancel).await?;
+    let first = load_playlist(
+        http,
+        &source.hooks,
+        &source.url,
+        source.rules.period.as_ref(),
+        Attempts::Retrying,
+        cancel,
+    )
+    .await?;
     resolve_playlist(http, source, first, recorded, audio_only, scope, cancel).await
 }
 
@@ -183,7 +195,7 @@ pub(crate) async fn resolve_playlist(
         cache: HashMap::new(),
         cancel,
     };
-    let (master, dash) = match first {
+    let (master, mut dash) = match first {
         Manifest::Hls(Playlist::Media(playlist)) => {
             source.rules.single(&playlist)?;
             if recorded.is_none()
@@ -211,6 +223,8 @@ pub(crate) async fn resolve_playlist(
             (p.master.clone(), Some(p))
         }
     };
+    let audio_only =
+        audio_only || source.rules.audio.is_some() && dash.as_ref().is_some_and(|p| !p.has_video());
     let previous = match recorded {
         Some(record) => match record.find(&master, audio_only) {
             Some(s) => Some(s),
@@ -218,15 +232,27 @@ pub(crate) async fn resolve_playlist(
         },
         None => None,
     };
-    let mut durations = Durations::new(dash.as_ref());
-    if dash.is_none() && source.rules.needs_duration() {
-        for url in source.rules.duration_urls(&master, previous.as_ref()) {
-            if !reader.cache.contains_key(&url) {
+    let mut durations = Durations {
+        dash: dash.is_some(),
+        ..Default::default()
+    };
+    if source.rules.needs_duration() {
+        for url in source
+            .rules
+            .duration_urls(&master, previous.as_ref(), &source.preference)?
+        {
+            let us = if let Some(p) = dash.as_mut() {
+                source.rules.align(p, &[&url])?;
+                let track = p.track(&url).expect("时长候选来自同一份 MPD");
+                duration(&dash::media(http, p, &track, Attempts::Retrying, cancel).await?)
+            } else {
                 let track = reader.read(&url).await?;
-                if let Some(us) = duration(&track.playlist) {
-                    durations.hls.insert(url.clone(), us);
-                }
-                reader.cache.insert(url, track);
+                let us = duration(&track.playlist);
+                reader.cache.insert(url.clone(), track);
+                us
+            };
+            if let Some(us) = us {
+                durations.by_url.insert(url, us);
             }
         }
     }
@@ -242,8 +268,8 @@ pub(crate) async fn resolve_playlist(
         )?,
     };
     let periods = dash.iter().flat_map(Presentation::periods).collect();
-    if let Some(p) = dash {
-        source.rules.check_parts(&p, &selection, &durations)?;
+    if let Some(mut p) = dash {
+        source.rules.align_selection(&mut p, &selection)?;
         reader.manifest = Some(SharedManifest::new(p));
     }
     let strict = source.rules.subtitles.is_some();
@@ -287,6 +313,15 @@ pub(crate) async fn resolve_playlist(
         subtitle_support.push((subtitle.index, support));
     }
     selection.subtitles.retain(|s| kept.contains(&s.index));
+    // 多条轨道同时匹配时，后续 Period 需要分配互不重复的 Representation。
+    if durations.dash && source.rules.needs_duration() {
+        for track in &tracks {
+            if let Some(us) = duration(&track.playlist) {
+                durations.by_url.insert(track.url.clone(), us);
+            }
+        }
+        source.rules.verify(&master, &selection, &durations)?;
+    }
     let record = match recorded {
         Some(record) => record.clone(),
         None => SelectionRecord::of(&selection, &master),
@@ -479,7 +514,7 @@ pub(crate) async fn fetch_media(
     attempts: Attempts,
     cancel: &CancellationToken,
 ) -> Result<MediaPlaylist, Error> {
-    match load_playlist(http, hooks, url, attempts, cancel).await? {
+    match load_playlist(http, hooks, url, None, attempts, cancel).await? {
         Manifest::Hls(Playlist::Media(media)) => Ok(media),
         Manifest::Hls(Playlist::Master(_)) | Manifest::Dash(_) => Err(Error::NotMediaPlaylist {
             url: Box::new(url.clone()),
@@ -494,7 +529,7 @@ pub(crate) async fn fetch_dash(
     url: &Url,
     cancel: &CancellationToken,
 ) -> Result<Presentation, Error> {
-    match load_playlist(http, hooks, url, Attempts::Once, cancel).await? {
+    match load_playlist(http, hooks, url, None, Attempts::Once, cancel).await? {
         Manifest::Dash(presentation) => Ok(*presentation),
         Manifest::Hls(_) => Err(Error::Playlist {
             url: Box::new(url.clone()),
@@ -508,6 +543,7 @@ async fn load_playlist(
     http: &Http,
     hooks: &Arc<dyn Hooks>,
     url: &Url,
+    period: Option<&crate::TrackRule>,
     attempts: Attempts,
     cancel: &CancellationToken,
 ) -> Result<Manifest, Error> {
@@ -516,13 +552,14 @@ async fn load_playlist(
         Attempts::Retrying => http.get(purpose, url, None, permit, cancel).await?,
         Attempts::Once => http.get_once(purpose, url, None, permit, cancel).await?,
     };
-    parse_playlist(hooks, response).await
+    parse_playlist(hooks, response, period).await
 }
 
 /// 解析拉到的播放列表（HLS 的，或 DASH 的 MPD），先经 `on_playlist` 回调；相对地址按重定向之后的地址解析。
 pub(crate) async fn parse_playlist(
     hooks: &Arc<dyn Hooks>,
     response: Response,
+    period: Option<&crate::TrackRule>,
 ) -> Result<Manifest, Error> {
     let Response {
         url: final_url,
@@ -547,10 +584,8 @@ pub(crate) async fn parse_playlist(
             },
             Some(_) => malformed(hls::Malformed::NotUtf8),
         })?;
-        let presentation = hs_m3u8_dash::parse(text, &final_url, server_time);
-        return presentation
-            .map(|p| Manifest::Dash(Box::new(p)))
-            .map_err(|e| dash::error(&final_url, e));
+        let p = crate::TrackRules::parse_dash(period, text, &final_url, server_time)?;
+        return Ok(Manifest::Dash(Box::new(p)));
     }
     let parsed = match &rewritten {
         Some(text) => hls::parse(text, &final_url),

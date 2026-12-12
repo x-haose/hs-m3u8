@@ -103,6 +103,8 @@ pub struct Presentation {
     max_segment_us: Option<u64>,
     /// 有内容的各 Period，按播放顺序
     periods: Vec<Period>,
+    /// 主 Period 的轨道 ID 到各段实际使用的 Representation 下标。只用于显式约束的静态轨道。
+    matched: HashMap<String, Vec<usize>>,
     /// 最长的 Period 的下标
     main: usize,
     /// 再拉一次清单用的地址
@@ -112,17 +114,36 @@ pub struct Presentation {
 /// 解析 MPD。`url` 为它的最终地址（跟随重定向之后），相对地址按它解析；`now` 为服务器的当前时刻，按时钟推算分片的直播用它
 /// 定下哪些取得到。
 pub fn parse(text: &str, url: &Url, now: SystemTime) -> Result<Presentation, Error> {
-    let mpd = mpd::parse(text, url, now)?;
+    let mpd = mpd::parse(text, url, now, |_| true)?;
+    presentation(mpd)
+}
+
+/// 先按原序号、ID 和时长筛选，再解析保留段的轨道。无内容命中时为 None。
+pub fn parse_periods(
+    text: &str,
+    url: &Url,
+    now: SystemTime,
+    keep: impl FnMut(&PeriodInfo) -> bool,
+) -> Result<Option<Presentation>, Error> {
+    let mpd = mpd::parse(text, url, now, keep)?;
+    if mpd.periods.is_empty() {
+        return Ok(None);
+    }
+    presentation(mpd).map(Some)
+}
+
+fn presentation(mpd: mpd::Mpd) -> Result<Presentation, Error> {
     let main = longest(&mpd.periods).ok_or_else(|| Error::Malformed {
         line: mpd.line,
         what: "没有内容".to_owned(),
     })?;
-    let master = master(&mpd.periods[main], &mpd.url);
+    let master = master(&mpd.periods[main], &mpd.url, false);
     Ok(Presentation {
         master,
         live: mpd.live,
         max_segment_us: mpd.max_segment_us,
         periods: mpd.periods,
+        matched: HashMap::new(),
         main,
         url: mpd.url,
     })
@@ -155,40 +176,89 @@ impl Presentation {
         })
     }
 
-    /// 按原序号保留 Period。跨过删去的部分时重新开始不连续段。没有留下任何内容时返回 None。
-    pub fn retain_periods(mut self, indexes: &[usize]) -> Option<Self> {
-        let mut last = None;
-        let mut group = 0;
-        self.periods.retain_mut(|p| {
-            if !indexes.contains(&p.index) {
-                last = None;
-                return false;
-            }
-            p.joined &= last == Some(p.discontinuity);
-            last = Some(p.discontinuity);
-            if !p.joined {
-                group = p.start_us / 1000;
-            }
-            p.discontinuity = group;
-            true
-        });
-        self.main = longest(&self.periods)?;
-        self.master = master(&self.periods[self.main], &self.url);
-        Some(self)
+    /// 主 Period 是否有视频，按媒体类型判断，不依赖 CODECS 是否完整。
+    pub fn has_video(&self) -> bool {
+        self.periods[self.main]
+            .representations
+            .iter()
+            .any(|r| r.kind == Kind::Video)
     }
 
-    /// 各 Period 的可选轨和实际参与拼接的轨道 ID。没有匹配的 Period 也列出。
-    pub fn corresponding<'a>(
-        &'a self,
-        track: &'a Track,
-    ) -> impl Iterator<Item = (usize, MasterPlaylist, Option<&'a str>)> + 'a {
-        self.periods.iter().map(move |p| {
-            (
-                p.index,
-                master(p, &self.url),
-                closest(p, track).map(|r| r.id.as_str()),
-            )
-        })
+    /// 纯音频 MPD 需要按语言或角色选轨时，列出独立音轨。变体仍保留，下载时只读取选中的音轨。
+    pub fn separate_audio(&mut self) {
+        if !self.has_video() {
+            self.master = master(&self.periods[self.main], &self.url, true);
+        }
+    }
+
+    /// 静态 MPD 中，为选中的轨道确定每段的实际来源。每个 Period 先按类型筛出允许的 ID，再在其中找最近且未占用的轨道。
+    /// 整组匹配成功后才生效，分片索引和媒体分片共用同一对应关系。
+    pub fn align(
+        &mut self,
+        addresses: &[&Url],
+        mut allowed: impl FnMut(
+            usize,
+            &MasterPlaylist,
+            RenditionKind,
+        ) -> Result<HashSet<String>, hs_m3u8_hls::SelectError>,
+    ) -> Result<(), hs_m3u8_hls::SelectError> {
+        use hs_m3u8_hls::SelectError;
+        if addresses.is_empty() || self.periods.len() == 1 {
+            return Ok(());
+        }
+        let tracks = addresses
+            .iter()
+            .map(|addr| self.track(addr).ok_or(SelectError::VariantNotFound))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut matched = HashMap::<String, Vec<usize>>::new();
+        for (i, period) in self.periods.iter().enumerate() {
+            let mut eligible = HashMap::new();
+            let view = (i != self.main).then(|| master(period, &self.url, true));
+            for track in &tracks {
+                let kind = match track.kind {
+                    Kind::Video => RenditionKind::Video,
+                    Kind::Audio => RenditionKind::Audio,
+                    Kind::Subtitles => RenditionKind::Subtitles,
+                };
+                let at = if let Some(view) = &view {
+                    if kind == RenditionKind::Video
+                        && !period.representations.iter().any(|r| r.kind == Kind::Video)
+                    {
+                        return Err(SelectError::Unmatched {
+                            kind: format!("Period #{}", period.index),
+                            candidates: vec!["缺少视频声明".into()],
+                        });
+                    }
+                    let ids = match eligible.entry(kind) {
+                        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(e) => {
+                            e.insert(allowed(period.index, view, kind)?)
+                        }
+                    };
+                    let index =
+                        closest(period, track, |r| ids.contains(&r.id)).ok_or_else(|| {
+                            SelectError::Unmatched {
+                                kind: format!("Period #{} {kind:?}", period.index),
+                                candidates: vec![format!(
+                                    "轨道 {:?} 没有独立的对应轨道，剩余候选 ID {ids:?}",
+                                    track.id
+                                )],
+                            }
+                        })?;
+                    ids.remove(&period.representations[index].id);
+                    index
+                } else {
+                    period
+                        .representations
+                        .iter()
+                        .position(|r| r.id == track.id)
+                        .expect("轨道来自主 Period")
+                };
+                matched.entry(track.id.clone()).or_default().push(at);
+            }
+        }
+        self.matched = matched;
+        Ok(())
     }
 
     /// 直播里接着上次拉到的 `previous`：两边都有的 Period 沿用那时的不连续段序号，接着它们的新 Period 也一样。时间线相接的几个
@@ -269,10 +339,15 @@ impl Presentation {
     /// 轨 `track` 在各 Period 里对应的 Representation。没有同类内容的 Period 不在其中；字幕另要语言相同。
     fn parts(&self, track: &Track) -> Result<Vec<(&Period, &Representation)>, Error> {
         let mut parts = Vec::new();
-        for period in &self.periods {
-            let Some(found) = closest(period, track) else {
-                continue;
+        for (i, period) in self.periods.iter().enumerate() {
+            let at = match self.matched.get(&track.id) {
+                Some(indexes) => indexes[i],
+                None => match closest(period, track, |_| true) {
+                    Some(index) => index,
+                    None => continue,
+                },
             };
+            let found = &period.representations[at];
             if let Some((line, scheme)) = &found.protection {
                 return Err(Error::Unsupported {
                     line: *line,
@@ -289,14 +364,19 @@ impl Presentation {
 
 /// `period` 里与 `track` 最接近的同类 Representation：依次看语言、角色、编码种类、分辨率、声道是否相同，再看码率差
 /// 多少、id 是否相同。
-fn closest<'a>(period: &'a Period, track: &Track) -> Option<&'a Representation> {
+fn closest(
+    period: &Period,
+    track: &Track,
+    allowed: impl Fn(&Representation) -> bool,
+) -> Option<usize> {
     let bandwidth = |bandwidth: Option<u64>| bandwidth.unwrap_or(0);
     period
         .representations
         .iter()
-        .filter(|r| r.kind == track.kind)
-        .filter(|r| r.kind != Kind::Subtitles || r.language == track.language)
-        .min_by_key(|r| {
+        .enumerate()
+        .filter(|(_, r)| r.kind == track.kind && allowed(r))
+        .filter(|(_, r)| r.kind != Kind::Subtitles || r.language == track.language)
+        .min_by_key(|(_, r)| {
             (
                 r.language != track.language,
                 r.roles != track.roles,
@@ -307,19 +387,25 @@ fn closest<'a>(period: &'a Period, track: &Track) -> Option<&'a Representation> 
                 r.id != track.id,
             )
         })
+        .map(|(i, _)| i)
 }
 
-/// 轨的地址。
+/// 地址片段会对非 ASCII 字符编码并去掉制表符与换行，先转义字面百分号与这些控制字符，保持 ID 唯一。
 fn track_address(url: &Url, representation: &Representation) -> Url {
     let mut url = url.clone();
-    url.set_fragment(Some(&representation.id));
+    let id = representation
+        .id
+        .replace('%', "%25")
+        .replace('\t', "%09")
+        .replace('\n', "%0A")
+        .replace('\r', "%0D");
+    url.set_fragment(Some(&id));
     url
 }
 
 /// 由 `period` 列出可选的轨。没有视频时各音频为变体。
-///
-/// 简化：只有音频的清单不按语言选（变体没有语言）；见到多语言的纯音频来源时，变体改为引用音频组。
-fn master(period: &Period, url: &Url) -> MasterPlaylist {
+/// 纯音频来源在 separate_audio 时也列为独立音轨，供按语言和角色筛选。
+fn master(period: &Period, url: &Url, separate_audio: bool) -> MasterPlaylist {
     let of_kind = |kind| {
         period
             .representations
@@ -336,9 +422,9 @@ fn master(period: &Period, url: &Url) -> MasterPlaylist {
                 .codecs
                 .iter()
                 .any(|c| CodecKind::of(c) == CodecKind::Audio);
-            let group = has_video && has_audio && !muxed;
+            let group = has_audio && if has_video { !muxed } else { separate_audio };
             let mut codecs = r.codecs.clone();
-            if group {
+            if group && has_video {
                 // 同 HLS：含所引用的组里各音频的编码
                 for codec in &audio_codecs {
                     if !codecs.contains(codec) {
@@ -363,7 +449,7 @@ fn master(period: &Period, url: &Url) -> MasterPlaylist {
             }
         })
         .collect();
-    let audio = of_kind(Kind::Audio).filter(|_| has_video);
+    let audio = of_kind(Kind::Audio).filter(|_| has_video || separate_audio);
     let renditions = audio
         .chain(of_kind(Kind::Subtitles))
         .map(|r| {

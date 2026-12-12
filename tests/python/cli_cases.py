@@ -56,11 +56,46 @@ def test_hard_conditions_and_fallback(server: Server, tmp_path: Path) -> None:
     check_tone(tmp_path / "zho.mkv", 0, 400)
 
 
+def test_dash_audio_identity(server: Server, tmp_path: Path) -> None:
+    serve(server)
+    source = (SAMPLES / "dash/test.mpd").read_text().replace(' codecs="avc1.64000c"', "")
+    parts = source.split("<AdaptationSet ")
+    for i, name in [(1, "%E4%B8%AD"), (2, "中")]:
+        parts[i + 1] = (
+            parts[i + 1]
+            .replace(f'<Representation id="{i}"', f'<Representation id="{name}"')
+            .replace("$RepresentationID$", str(i))
+        )
+    url = server.url("dash/mix.mpd")
+    server.put("dash/mix.mpd", "<AdaptationSet ".join(parts))
+    path = tmp_path / "mix.mkv"
+    run(url, "--video-rule", "height<=180", "--audio-rule", "id=中", "-o", path)
+    check_tone(path, 0, 800)
+    assert server.hits("dash/init-stream1.m4s") == 0
+    server.put("dash/mix.mpd", "<AdaptationSet ".join([parts[0], *parts[2:]]))
+    audio = tmp_path / "audio.mkv"
+    result = run(url, "--audio-rule", "lang=zh", "-o", audio)
+    assert [s["kind"] for s in result["merged"]["streams"]] == ["audio"]
+    check_tone(audio, 0, 800)
+
+
+def test_declared_audio_needs_merge(server: Server, tmp_path: Path) -> None:
+    serve(server)
+    server.put(
+        "master.m3u8",
+        '#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="Chinese",LANGUAGE="zh"\n'
+        '#EXT-X-STREAM-INF:BANDWIDTH=500000,AUDIO="a"\nmulti.m3u8\n',
+    )
+    error = run(server.url("master.m3u8"), "--audio-rule", "lang=zh", "--hls", tmp_path / "out", code=2)
+    assert error["kind"] == "invalid_input"
+    assert server.hits("dual0.ts") == 0
+
+
 def test_forced_subtitles(server: Server, tmp_path: Path) -> None:
     serve(server)
     server.put(
         "master.m3u8",
-        '#EXTM3U\n#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="s",NAME="Full",LANGUAGE="zh",URI="full.m3u8"\n'
+        '#EXTM3U\n#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="s",NAME="Full",CHARACTERISTICS="forced",FORCED=NO,LANGUAGE="zh",URI="full.m3u8"\n'
         '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="s",NAME="Signs",FORCED=YES,LANGUAGE="zh",URI="signs.m3u8"\n'
         '#EXT-X-STREAM-INF:BANDWIDTH=500000,SUBTITLES="s"\nlist.m3u8\n',
     )
@@ -138,12 +173,16 @@ def test_base_url_and_unused(server: Server, tmp_path: Path) -> None:
 
 def test_resume_and_compare_python(server: Server, tmp_path: Path) -> None:
     serve(server)
-    url = server.url("list.m3u8")
+    server.put(
+        "master.m3u8",
+        '#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="English",LANGUAGE="en"\n#EXT-X-STREAM-INF:BANDWIDTH=500000,AUDIO="a"\nlist.m3u8\n',
+    )
+    url = server.url("master.m3u8")
     segment = (SAMPLES / "seg2.ts").read_bytes()
     server.put("seg2.ts", segment[:53016])
     output = tmp_path / "resume.mkv"
     args = ["download", url, "--attempts", "2", "--retry-delay", "0", "-o", str(output)]
-    error = run(*args, code=3)
+    error = run(*args, "--audio-rule", "lang=EN", code=3)
     assert error["retryable"]
     assert error["kind"] == "incomplete"
     assert error["incomplete_range"] == {"start": 5, "end": 6}
@@ -151,7 +190,7 @@ def test_resume_and_compare_python(server: Server, tmp_path: Path) -> None:
     assert not output.exists()
     assert len(list(tmp_path.rglob("*.seg"))) == 5
     server.put("seg2.ts", segment)
-    result = run(*args)
+    result = run(*args, "--audio-rule", "lang=en")
     assert server.hits("seg2.ts") == 3
     assert sum(server.hits(f"seg{i}.ts") for i in range(6)) == 9
     library = tmp_path / "library.mkv"

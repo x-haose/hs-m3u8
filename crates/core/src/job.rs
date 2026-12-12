@@ -108,6 +108,20 @@ pub(crate) async fn run(
         }
     });
     request.check_selection(selection.as_ref())?;
+    if resolved.audio_only {
+        task.output.require_no_hls()?;
+    }
+    if task.output.merged().is_none()
+        && request.source.rules.audio.is_some()
+        && resolved
+            .master
+            .as_ref()
+            .is_some_and(|m| !m.selection.embedded_audio.is_empty())
+    {
+        return Err(Error::InvalidInput(
+            "本地 HLS 保留原始分片，按规则筛选内封音频需要指定合并文件".into(),
+        ));
+    }
     let kinds = track_kinds(&resolved.streams());
     task.progress.send_modify(|p| {
         p.selected = selection;
@@ -170,7 +184,7 @@ async fn run_live(
         preference_digest,
         url_digest: url_digest(&task.request.source.url),
         selection: resolved.selection_record(),
-        audio_only: task.request.audio_only,
+        audio_only: resolved.audio_only,
         audio_streams: resolved.audio_streams,
         kind: RecordKind::Live,
     };
@@ -260,7 +274,7 @@ async fn run_vod(
         preference_digest,
         url_digest: url_digest(&task.request.source.url),
         selection,
-        audio_only: task.request.audio_only,
+        audio_only: resolved.audio_only,
         audio_streams: resolved.audio_streams,
         kind: RecordKind::Vod {
             plan_digest: planner(0)?.digest(),

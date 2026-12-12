@@ -157,7 +157,7 @@ fn renamed(groups: &[(u64, u64)], group: u64) -> u64 {
 }
 
 /// `presentation` 里的轨 `track` 的分片；`attempts` 为读分片索引失败时再不再试。
-async fn media(
+pub(crate) async fn media(
     http: &Http,
     presentation: &Presentation,
     track: &Track,

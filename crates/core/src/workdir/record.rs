@@ -250,7 +250,25 @@ pub(crate) fn preference_digest(source: &crate::Source) -> String {
     if source.rules == crate::TrackRules::default() {
         legacy
     } else {
-        digest_hex(format!("{legacy}\nrules {}\n", json(&source.rules)))
+        let mut rules = source.rules.clone();
+        for rule in [&mut rules.audio, &mut rules.subtitles]
+            .into_iter()
+            .flatten()
+        {
+            for condition in rule
+                .require
+                .iter_mut()
+                .chain(&mut rule.exclude)
+                .chain(&mut rule.prefer)
+            {
+                if let crate::Condition::Language(tags) = condition {
+                    for tag in tags {
+                        tag.make_ascii_lowercase();
+                    }
+                }
+            }
+        }
+        digest_hex(format!("{legacy}\nrules {}\n", json(&rules)))
     }
 }
 
