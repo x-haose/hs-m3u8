@@ -350,9 +350,8 @@ async fn fetch(
     progress.send_modify(|p| {
         for (item, len, timeline) in done {
             let id = ItemInfo::of(&item);
-            if let Some(len) = fetcher.cached(item, len, timeline) {
-                p.count_segment(id.track, id.name.duration_us, len);
-            }
+            fetcher.cached(item, len, timeline);
+            p.count_segment(id.track, id.name.duration_us, len);
         }
     });
     for item in pending {

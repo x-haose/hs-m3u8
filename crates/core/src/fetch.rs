@@ -113,7 +113,7 @@ pub(crate) struct Fetcher {
     limit: usize,
     pending: VecDeque<Item>,
     running: JoinSet<(Item, Result<Written, Error>)>,
-    /// 按轨、会话与序号核对相邻分片，完成顺序不限。只有明显偏短的才保留请求，等核对后再计入进度。
+    /// 按轨、会话与序号核对相邻分片，完成顺序不限。仅明显偏短的保留请求，确认缺失后扣除相应进度。
     observed: HashMap<(usize, u32, u64), (SegmentName, Timeline)>,
     short: Vec<(Item, u64, u32)>,
     /// 任务取消令牌的子令牌；[`Fetcher::abort`] 只取消下载，不影响任务的其他部分
@@ -169,32 +169,24 @@ impl Fetcher {
 
     /// 下一项的结果；没有排队也没有在途的项时为 None。
     pub(crate) async fn next(&mut self) -> Option<Finished> {
-        loop {
-            let joined = self.running.join_next().await?;
-            self.fill();
-            let (item, result) = match joined {
-                Ok(finished) => finished,
-                Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
-                Err(_) => unreachable!("下载项不会被单独中止；运行时关闭时驱动方也不再被轮询"),
-            };
-            let id = ItemInfo::of(&item);
-            match result {
-                Err(error) => return Some((id, Err(error))),
-                Ok(written) => {
-                    if let Some(len) = self.observe(item, written) {
-                        return Some((id, Ok(len)));
-                    }
-                }
-            }
-        }
+        let joined = self.running.join_next().await?;
+        self.fill();
+        let (item, result) = match joined {
+            Ok(finished) => finished,
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            Err(_) => unreachable!("下载项不会被单独中止；运行时关闭时驱动方也不再被轮询"),
+        };
+        let id = ItemInfo::of(&item);
+        Some((
+            id,
+            result.map(|written| {
+                self.observe(item, written.len, written.timeline, written.tried);
+                written.len
+            }),
+        ))
     }
 
-    fn observe(&mut self, item: Item, written: Written) -> Option<u64> {
-        let Written {
-            len,
-            timeline,
-            tried,
-        } = written;
+    fn observe(&mut self, item: Item, len: u64, timeline: Option<Timeline>, tried: u32) {
         if let Some(timeline) = timeline {
             let name = item.name;
             let short = timeline.short(name.duration_us);
@@ -202,35 +194,19 @@ impl Fetcher {
                 .insert((item.track, name.session, name.sequence), (name, timeline));
             if short {
                 self.short.push((item, len, tried));
-                // 直播当前的末片可能一直没有下一片，录制进度与停滞判定按已落盘的算。
-                return (self.ctx.permit == Permit::Live).then_some(len);
             }
         }
-        Some(len)
     }
 
-    /// 裁切试读过的首片可能已在本次下载中核对过一次，只计入最终计划的进度。
-    pub(crate) fn cached(
-        &mut self,
-        item: Item,
-        len: u64,
-        timeline: Option<Timeline>,
-    ) -> Option<u64> {
+    /// 裁切试读过的首片可能已在本次下载中核对过一次，沿用首次请求的重试次数。
+    pub(crate) fn cached(&mut self, item: Item, len: u64, timeline: Option<Timeline>) {
         let name = item.name;
-        if self
+        if !self
             .observed
             .contains_key(&(item.track, name.session, name.sequence))
         {
-            return (!timeline.is_some_and(|t| t.short(name.duration_us))).then_some(len);
+            self.observe(item, len, timeline, 0);
         }
-        self.observe(
-            item,
-            Written {
-                len,
-                timeline,
-                tried: 0,
-            },
-        )
     }
 
     /// 相邻片都到齐后核对。缺片、换 init 段或跨不连续段时，没有可比的时间线。
@@ -255,9 +231,7 @@ impl Fetcher {
                 && n.init == next_name.init
                 && let Some(at) = this.missing_before(next, n.duration_us)
             {
-                missing.push((item, tried, at, this, len));
-            } else if self.ctx.permit != Permit::Live {
-                finish(ItemInfo::of(&item), Ok(len), None)?;
+                missing.push((item, tried, at, (this, next), len));
             }
         }
         missing.sort_by_key(|(i, ..)| (i.track, i.name.session, i.name.sequence));
@@ -268,9 +242,7 @@ impl Fetcher {
                     .map_err(io_error("删除", &path))
             })
             .await??;
-            if self.ctx.permit == Permit::Live {
-                progress.send_modify(|p| p.remove_segment(item.track, item.name.duration_us, *len));
-            }
+            progress.send_modify(|p| p.remove_segment(item.track, item.name.duration_us, *len));
         }
         if missing.iter().any(|(_, tried, ..)| *tried == 0) {
             before_refetch.await?;
@@ -489,7 +461,7 @@ async fn fetch_segment(
     init: Option<&Path>,
     cancel: &CancellationToken,
     tried: &mut u32,
-    short: Option<&Timeline>,
+    short: Option<(&Timeline, &Timeline)>,
 ) -> Result<(Vec<u8>, Option<Timeline>), Error> {
     assert!(!segment.gap, "EXT-X-GAP 的分片在排入下载与核对之前已排除");
     let key = match &segment.key {
@@ -547,10 +519,8 @@ async fn fetch_segment(
                     return Ok((data, None));
                 }
                 let timeline = Timeline::read(&data, init);
-                if let Some(short) = short
-                    && timeline
-                        .as_ref()
-                        .is_none_or(|t| !t.repairs(short, segment.duration_us))
+                if let Some((short, next)) = short
+                    && timeline.as_ref().is_none_or(|t| !t.repairs(short, next))
                 {
                     return Err(Error::Incomplete {
                         url: Box::new(segment.uri.clone()),

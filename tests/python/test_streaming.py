@@ -211,3 +211,29 @@ def test_variable_rate_across_timestamp_wrap(server: Server, tmp_path: Path) -> 
     assert result.merged is not None
     assert result.merged.report.streams[0].packets == 62
     assert [server.hits(f"{i}.ts") for i in range(2)] == [1, 1]
+
+
+@pytest.mark.parametrize("length", [48504, 90052])
+def test_sparse_audio_timestamps(server: Server, tmp_path: Path, length: int) -> None:
+    serve(server)
+    full = (SAMPLES / "seg2.ts").read_bytes()
+    server.put("seg2.ts", full, first=full[:length])
+    result = asyncio.run(download(request(server.url("list.m3u8"), tmp_path / "result.mkv")))
+    assert server.hits("seg2.ts") == 2
+    assert result.merged is not None
+    assert result.merged.report.streams[0].packets == 300
+
+
+@pytest.mark.parametrize("fault", ["truncated", "overlap"])
+def test_invalid_repair(server: Server, tmp_path: Path, fault: str) -> None:
+    serve(server)
+    full = (SAMPLES / "seg2.ts").read_bytes()
+    partial = full[:53016]
+    retry = partial + (SAMPLES / "seg3.ts").read_bytes() if fault == "overlap" else full[:101520]
+    server.put("seg2.ts", retry, first=partial)
+    output = tmp_path / "result.mkv"
+    with pytest.raises(h.IncompleteError):
+        asyncio.run(download(request(server.url("list.m3u8"), output)))
+    assert server.hits("seg2.ts") == 2
+    assert not output.exists()
+    assert not list(tmp_path.rglob("*-fresh-2-*.seg"))

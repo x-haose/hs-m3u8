@@ -42,7 +42,7 @@ impl Span {
         self.duration + self.step
     }
 
-    // 容许清单取整、音视频交错与变帧率。TS 至少要看到三个间隔，片尾空档再留两倍最长间隔。
+    // 容许清单取整与变帧率。TS 至少有一路看到了三个间隔，片尾空档再留两倍最长间隔。
     fn short(&self, declared: u64) -> bool {
         (self.step == 0 || self.samples >= 4)
             && declared.saturating_sub(self.end()) > (2 * self.step).max(100_000)
@@ -83,18 +83,36 @@ impl Timeline {
 
     /// 片内各流都比清单声明的时长明显短，须再核对下一片的起点。
     pub fn short(&self, declared_us: u64) -> bool {
-        !self.streams.is_empty() && self.streams.values().all(|s| s.short(declared_us))
+        self.streams.values().any(|s| s.short(declared_us))
+            && self
+                .streams
+                .values()
+                .all(|s| declared_us.saturating_sub(s.end()) > 100_000)
     }
 
     /// 补取的分片须保留已识别的流及起点，并填上原有空档。缺失计时信息不能证明补取成功。
-    pub fn repairs(&self, short: &Self, declared_us: u64) -> bool {
+    pub fn repairs(&self, short: &Self, next: &Self) -> bool {
         self.format == short.format
             && short.streams.iter().all(|(id, old)| {
-                self.streams.get(id).is_some_and(|s| {
-                    s.start == old.start
-                        && s.end() > old.end()
-                        && declared_us.saturating_sub(s.end()) <= (2 * old.step).max(100_000)
-                })
+                let (Some(s), Some(after)) = (self.streams.get(id), next.streams.get(id)) else {
+                    return false;
+                };
+                let distance = if self.format.is_some() {
+                    delta(old.start, after.start)
+                } else {
+                    after.start.saturating_sub(old.start)
+                };
+                // 已确认的截断，补取后末包应在下一片起点之前并覆盖到该起点。
+                // TS 末包可能只有部分帧，按原片最大间隔容许交错，拒绝用跨片跳时填空。
+                s.start == old.start
+                    && s.end() > old.end()
+                    && if self.format == Some(Format::Ts) {
+                        s.duration < distance
+                            && s.step <= old.step * 2 + 1
+                            && distance.saturating_sub(s.end()) <= old.step / 2
+                    } else {
+                        distance.abs_diff(s.end()) <= 1_000
+                    }
             })
     }
 
@@ -112,7 +130,7 @@ impl Timeline {
                 after.start.checked_sub(s.start)?
             };
             if distance.abs_diff(declared_us) > 100_000
-                || distance.saturating_sub(s.end()) <= 2 * s.step
+                || distance.saturating_sub(s.end()) <= 100_000
             {
                 return None;
             }

@@ -222,7 +222,7 @@ impl Progress {
         }
     }
 
-    /// 直播已落盘的音视频分片经相邻时间戳核对后确认截断，从录制进度扣除。
+    /// 已落盘的音视频分片经相邻时间戳核对后确认截断，从进度扣除。
     pub(crate) fn remove_segment(&mut self, track: usize, duration_us: u64, len: u64) {
         self.segments_of(track, |s| s.done -= 1);
         self.tracks[track].bytes -= len;
