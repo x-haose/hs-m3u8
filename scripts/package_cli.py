@@ -21,6 +21,8 @@ def digest(path: Path) -> str:
 HEADER_SIZE = 64
 PE_HEADER_SIZE = 24
 PE32_PLUS_MIN_SIZE = 112
+PE_SECTION_SIZE = 40
+ELF64_PROGRAM_HEADER_SIZE = 56
 PE_EXECUTABLE = 0x0002
 PE_DLL = 0x2000
 
@@ -45,12 +47,16 @@ def binary_target(binary: Path) -> str:
                 stream.seek(offset)
                 pe = stream.read(PE_HEADER_SIZE)
                 if pe.startswith(b"PE\0\0\x64\x86") and len(pe) == PE_HEADER_SIZE:
+                    sections = int.from_bytes(pe[6:8], "little")
                     optional = int.from_bytes(pe[20:22], "little")
                     flags = int.from_bytes(pe[22:24], "little")
                     # x64 PE32+ 的可执行映像，排除 DLL 和截断的可选头。
                     if (
                         flags & (PE_DLL | PE_EXECUTABLE) == PE_EXECUTABLE
-                        and PE32_PLUS_MIN_SIZE <= optional < length - offset - PE_HEADER_SIZE
+                        and offset >= HEADER_SIZE
+                        and optional >= PE32_PLUS_MIN_SIZE
+                        and sections > 0
+                        and offset + PE_HEADER_SIZE + optional + sections * PE_SECTION_SIZE < length
                         and stream.read(2) == b"\x0b\x02"
                     ):
                         return "x86_64-pc-windows-msvc"
@@ -68,7 +74,9 @@ def elf_target(header: bytes, length: int) -> str | None:
         or not any(header[24:32])
         or not count
         or offset < len(header)
-        or offset + 56 * count >= length
+        or int.from_bytes(header[52:54], "little") != HEADER_SIZE
+        or int.from_bytes(header[54:56], "little") != ELF64_PROGRAM_HEADER_SIZE
+        or offset + ELF64_PROGRAM_HEADER_SIZE * count >= length
     ):
         return None
     return {b"\x3e\x00": "x86_64-unknown-linux-gnu", b"\xb7\x00": "aarch64-unknown-linux-gnu"}.get(header[18:20])
