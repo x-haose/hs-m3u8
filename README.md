@@ -31,6 +31,8 @@ asyncio.run(download("https://example.com/master.m3u8", "downloads/video.mp4"))
 
 给一个地址和一个保存路径，就下载最高清的一档，原样合并成 MP4，不重新编码。中断了再运行一次，只补没下完的部分。`.mpd` 地址用法相同。
 
+独立命令行程序见 [CLI 使用说明](crates/cli/README.md)，支持本地清单、断点续传、录制和按行输出 JSON。
+
 ## 能做什么
 
 | 功能 | 说明 |
