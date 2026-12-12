@@ -13,13 +13,13 @@ fn clip(c: h::Clip) -> Value {
 }
 
 fn variant(v: &h::VariantInfo) -> Value {
-    json!({"index":v.index,"bandwidth":v.bandwidth,"resolution":v.resolution.map(|r|json!({"width":r.width,"height":r.height})),
+    json!({"index":v.index,"id":crate::tracks::variant_id(v),"roles":v.roles,"name":v.name,"bandwidth":v.bandwidth,"resolution":v.resolution.map(|r|json!({"width":r.width,"height":r.height})),
            "codecs":v.codecs,"frame_rate_milli":v.frame_rate,"video_range":v.video_range,
            "audio_group":v.audio_group,"subtitle_group":v.subtitle_group})
 }
 
 fn audio(a: &h::AudioInfo) -> Value {
-    json!({"index":a.index,"group":a.group,"name":a.name,"language":a.language,"default":a.default,
+    json!({"index":a.index,"id":crate::tracks::rendition_id(&a.key),"roles":a.roles,"codecs":a.codecs,"group":a.group,"name":a.name,"language":a.language,"default":a.default,
         "channels":a.channels,"bandwidth":a.bandwidth,"alternate":a.alternate,"separate":a.separate})
 }
 
@@ -30,7 +30,7 @@ fn subtitle(s: &h::SubtitleInfo) -> Value {
         SubtitleSupport::Unsupported(fmt) => ("unsupported", Some(format!("{fmt:?}"))),
         SubtitleSupport::Unreadable(problem) => ("unreadable", Some(format!("{problem:?}"))),
     };
-    json!({"index":s.index,"group":s.group,"name":s.name,"language":s.language,"default":s.default,
+    json!({"index":s.index,"id":crate::tracks::rendition_id(&s.key),"roles":s.roles,"codecs":s.codecs,"bandwidth":s.bandwidth,"group":s.group,"name":s.name,"language":s.language,"default":s.default,
         "autoselect":s.autoselect,"forced":s.forced,"support":support,"detail":detail})
 }
 
@@ -45,7 +45,8 @@ fn selection(s: &h::Selected) -> Value {
 
 pub fn probe(p: &h::Probe) -> Value {
     let master = p.master.as_ref().map(|m| {
-        json!({"variants":list(&m.variants,variant),"audio":list(&m.audio,audio),
+        json!({"periods":list(&m.periods,|p|json!({"index":p.index,"id":p.id,"duration_us":p.duration_us})),
+        "embedded_audio":m.embedded_audio,"variants":list(&m.variants,variant),"audio":list(&m.audio,audio),
         "subtitles":list(&m.subtitles,subtitle),"selected":selection(&m.selected)})
     });
     let tracks = list(&p.tracks, |t| {
@@ -210,7 +211,12 @@ fn classify(e: &Error, event: &mut Value) -> (&'static str, u8) {
         Error::InvalidInput(_) => ("invalid_input", 2),
         Error::OutputExists(_) => ("output_exists", 2),
         Error::OutputOccupied { .. } => ("output_occupied", 2),
-        Error::Select(_) => ("selection", 2),
+        Error::Select(e) => {
+            if let h::hls::SelectError::Unmatched { kind, candidates } = e {
+                event["selection"] = json!({"kind":kind,"candidates":candidates});
+            }
+            ("selection", 2)
+        }
         Error::ClipBeyondEnd { .. } | Error::ClipLive => ("clip", 2),
         Error::LiveNotEnabled => ("live_not_enabled", 2),
         Error::Unsupported(Unsupported::Merge(_)) => ("merge_unsupported", 2),

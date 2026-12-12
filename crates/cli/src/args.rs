@@ -94,6 +94,34 @@ const OPTIONS: &[(&str, &str, &str, &str, &str)] = &[
         "Subtitles, off by default",
     ),
     (
+        "video-rule",
+        "EXPR",
+        SOURCE,
+        "视频硬条件，如 'height<=720,codec=avc1'",
+        "Video requirements, e.g. 'height<=720,codec=avc1'",
+    ),
+    (
+        "audio-rule",
+        "EXPR",
+        SOURCE,
+        "音轨条件，如 'lang=zh|en,?role=main,each=best'",
+        "Audio, e.g. 'lang=zh|en,?role=main,each=best'",
+    ),
+    (
+        "subtitle-rule",
+        "EXPR",
+        SOURCE,
+        "字幕条件，如 'lang=zh,role=forced'",
+        "Subtitles, e.g. 'lang=zh,role=forced'",
+    ),
+    (
+        "period",
+        "EXPR",
+        SOURCE,
+        "静态 DASH，如 'id!=ad' 或 'index=0'",
+        "Static DASH, e.g. 'id!=ad' or 'index=0'",
+    ),
+    (
         "header",
         "NAME:VALUE",
         SOURCE,
@@ -499,6 +527,10 @@ pub fn parse(json: &mut bool) -> Result<Args> {
         && let Some(name) = [
             "json",
             "variant",
+            "video-rule",
+            "audio-rule",
+            "subtitle-rule",
+            "period",
             "max-height",
             "compatible",
             "audio",
@@ -615,6 +647,11 @@ impl Args {
                 }
             }
             if group == SOURCE {
+                s.push_str(if en {
+                    "\nEXPR  Comma means AND, | lists alternatives. Prefix ? to prefer or ! to exclude.\nUse = != < <= > >=. No match exits 2. Use each=best|N|all per language, take=best|N|all overall.\nid index name lang codec role channels resolution width height fps bitrate (bit/s) duration (s)\nRoles  main dub commentary description forced. Use one syntax per audio or subtitle group.\n"
+                }else{
+                    "\nEXPR  逗号分隔条件，| 表示任选，前缀 ? 表示偏好，! 表示排除。硬条件无匹配时退出 2。\n可用 = != < <= > >=。每种语言加 each=best|N|all，总数用 take=best|N|all。\nid index name lang codec role channels resolution width height fps bitrate（bit/s）duration（秒）\n角色 main 主声、dub 配音、commentary 解说、description 口述影像、forced 强制字幕。\n同类音轨或字幕的 EXPR 与 RULE 互斥。\n"
+                });
                 s.push_str("\nRULE  default | none | all | index:0,2 | lang:en,zh | first:zh,en | require:en,zh\n");
                 s.push_str(if en {
                     "zh,en = first:zh,en (one in preference order). lang selects all matches.\nNo match for first/lang uses default audio or no subtitles.\nrequire matches exact tags in a declared group. Without an audio group,\nin-band audio is checked at merge. Choose muxed:N by audio order from 0.\n--variant excludes --compatible and --max-height. The short-edge limit is\na preference. If all exceed it the smallest wins. Unknown sizes impose no cap.\n"

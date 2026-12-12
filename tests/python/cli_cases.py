@@ -14,7 +14,8 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from conftest import Server
-from test_streaming import SAMPLES, check_tone, download, frames, request, serve
+from test_advanced_selection import roles
+from test_streaming import SAMPLES, check_tone, decode, download, frames, request, serve
 
 if TYPE_CHECKING or sys.platform != "win32":
     import pty
@@ -37,6 +38,39 @@ def run(*args: str | Path, code: int = 0, cwd: Path | None = None) -> dict[str, 
     else:
         assert result["type"] in {"probe", "result"}
     return result
+
+
+def test_hard_conditions_and_fallback(server: Server, tmp_path: Path) -> None:
+    url = roles(server)
+    for switch, value in [("--audio-rule", "lang=ja"), ("--video-rule", "height<=90"), ("--period", "id=absent")]:
+        error = run(url, switch, value, code=2, cwd=tmp_path)
+        assert error["kind"] == "selection"
+        assert not error["retryable"]
+        assert value in error["selection"]["candidates"][0]
+    assert not list(tmp_path.iterdir())
+    assert server.hits("dash/init-stream0.m4s") == 0
+    picked = run("probe", url, "--video-rule", "?height<=90", "--audio-rule", "lang=zh,role!=commentary")["master"]
+    assert picked["periods"] == [{"index": 0, "id": "0", "duration_us": 12000000}]
+    assert picked["selected"]["audio"][0]["roles"] == ["main"]
+    run(url, "--audio-rule", "role=commentary", "--template", tmp_path / "{language}.mkv")
+    check_tone(tmp_path / "zho.mkv", 0, 400)
+
+
+def test_forced_subtitles(server: Server, tmp_path: Path) -> None:
+    serve(server)
+    server.put(
+        "master.m3u8",
+        '#EXTM3U\n#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="s",NAME="Full",LANGUAGE="zh",URI="full.m3u8"\n'
+        '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="s",NAME="Signs",FORCED=YES,LANGUAGE="zh",URI="signs.m3u8"\n'
+        '#EXT-X-STREAM-INF:BANDWIDTH=500000,SUBTITLES="s"\nlist.m3u8\n',
+    )
+    server.put("signs.m3u8", "#EXTM3U\n#EXT-X-TARGETDURATION:12\n#EXTINF:12,\nsigns.vtt\n#EXT-X-ENDLIST\n")
+    server.put("signs.vtt", "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nSigns\n")
+    path = tmp_path / "signs.mkv"
+    run(server.url("master.m3u8"), "--video-rule", "duration>=12", "--subtitle-rule", "lang=zh,role=forced", "-o", path)
+    assert server.hits("full.m3u8") == 0
+    assert server.hits("list.m3u8") == 1
+    assert b"Signs" in decode(path, "-map", "0:s:0", "-f", "srt")
 
 
 def test_template_config_and_metadata(tmp_path: Path) -> None:

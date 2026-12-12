@@ -215,7 +215,7 @@ fn expand(pattern: &str, selected: &h::Selected, source: &mut Source) -> Result<
             .collect::<Result<Vec<_>>>()?;
         name = name.replace("{language}", &languages.join("+"));
         // All 也控制每个独立输入内部的取流方式，逐项指定会只取每个输入的第一路。
-        if source.preference.audio != Renditions::All {
+        if source.rules.audio.is_none() && source.preference.audio != Renditions::All {
             source.preference.audio =
                 Renditions::These(selected.audio.iter().map(h::AudioInfo::choice).collect());
         }
@@ -268,6 +268,17 @@ impl Args {
         self.time("connect-timeout", &mut http.timeouts.connect)?;
         self.time("read-timeout", &mut http.timeouts.read_idle)?;
         self.time("timeout", &mut http.timeouts.request)?;
+        for (legacy, rule) in [("audio", "audio-rule"), ("subtitles", "subtitle-rule")] {
+            if self.has(legacy) && self.has(rule) {
+                return Err(invalid(format!("--{legacy} 与 --{rule} 互斥")));
+            }
+        }
+        s.rules = h::TrackRules::parse(
+            self.get("video-rule"),
+            self.get("audio-rule"),
+            self.get("subtitle-rule"),
+            self.get("period"),
+        )?;
         let pref = &mut s.preference;
         if self.has("compatible") || self.has("max-height") {
             if self.has("variant") {
@@ -402,7 +413,13 @@ impl Args {
             if self.has("template") && name.is_some() {
                 return Err(invalid("--template 与 -o 冲突"));
             }
-            let tracks = if local {
+            let tracks = if s.rules.needs_duration() {
+                if local {
+                    engine.probe_local(&s, base.clone()).await?.master
+                } else {
+                    engine.probe(&s).await?.master
+                }
+            } else if local {
                 engine.list_tracks_local(&s, base.clone()).await?
             } else {
                 engine.list_tracks(&s).await?

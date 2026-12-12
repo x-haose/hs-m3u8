@@ -17,11 +17,46 @@ fn row(selected: bool, index: usize, main: &str, detail: &str) -> String {
     format!("{mark}{index:>3}  {main}{separator}{}\n", safe(detail))
 }
 
+pub fn variant_id(v: &h::VariantInfo) -> Option<&str> {
+    match &v.key {
+        h::hls::VariantKey::Stable { id, .. } => Some(id),
+        _ => None,
+    }
+}
+pub fn rendition_id(k: &h::hls::RenditionKey) -> Option<&str> {
+    match k {
+        h::hls::RenditionKey::Stable { id, .. } => Some(id),
+        _ => None,
+    }
+}
+fn attributes(id: Option<&str>, roles: &[String], codecs: &[String]) -> String {
+    let mut attrs = String::new();
+    if let Some(id) = id {
+        attrs.push_str(&format!("  id={id}"));
+    }
+    if !roles.is_empty() {
+        attrs.push_str(&format!("  role={}", roles.join("|")));
+    }
+    if !codecs.is_empty() {
+        attrs.push_str(&format!("  {}", codecs.join(",")));
+    }
+    attrs
+}
+
 pub fn table(m: &h::MasterInfo) -> String {
     let pick = &m.selected;
     let mut lines = String::from(
         "* 已选   编号从 0 开始\n变体  分辨率 / 帧率     码率(bit/s) 编码 动态范围 音频组 字幕组\n",
     );
+    for p in &m.periods {
+        lines.push_str(&format!(
+            "Period #{}  {}  {}\n",
+            p.index,
+            safe(p.id.as_deref().unwrap_or("-")),
+            p.duration_us
+                .map_or_else(|| "-".into(), |us| format!("{} s", us as f64 / 1e6))
+        ));
+    }
     let rate = |n: Option<u64>| n.map_or_else(|| "-".to_string(), |v| v.to_string());
     for v in &m.variants {
         let mut size = v
@@ -35,12 +70,14 @@ pub fn table(m: &h::MasterInfo) -> String {
             v.index,
             &size,
             &format!(
-                "{}  {}  {}  {}  {}",
+                "{}  {}  {}  {}  {}{} {}",
                 rate(v.bandwidth),
                 v.codecs.join(","),
                 v.video_range.as_deref().unwrap_or("SDR"),
                 v.audio_group.as_deref().unwrap_or("-"),
-                v.subtitle_group.as_deref().unwrap_or("-")
+                v.subtitle_group.as_deref().unwrap_or("-"),
+                attributes(variant_id(v), &v.roles, &[]),
+                v.name.as_deref().unwrap_or("")
             ),
         ));
     }
@@ -57,13 +94,14 @@ pub fn table(m: &h::MasterInfo) -> String {
                 a.name.as_deref().unwrap_or("-")
             ),
             &format!(
-                "{}  {}  {}  {}{}{}",
+                "{}  {}  {}  {}{}{}{}",
                 a.group,
                 a.channels.as_deref().unwrap_or("-"),
                 rate(a.bandwidth),
                 if a.separate { "独立" } else { "内封" },
                 if a.default { " 默认" } else { "" },
-                if a.alternate { " 备选" } else { "" }
+                if a.alternate { " 备选" } else { "" },
+                attributes(rendition_id(&a.key), &a.roles, &a.codecs)
             ),
         ));
     }
@@ -89,8 +127,9 @@ pub fn table(m: &h::MasterInfo) -> String {
                 s.name.as_deref().unwrap_or("-")
             ),
             &format!(
-                "{}  {status}{}{}{}",
+                "{}  {status}{}{}{}{}",
                 s.group,
+                attributes(rendition_id(&s.key), &s.roles, &s.codecs),
                 if s.forced { " 强制" } else { "" },
                 if s.default { " 默认" } else { "" },
                 if pick.skipped_subtitles.iter().any(|x| x.index == s.index) {
