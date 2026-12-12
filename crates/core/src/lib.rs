@@ -150,7 +150,7 @@ pub async fn merge_files(
 }
 
 /// DASH 清单用到的不支持的特性（[`Unsupported::Dash`]）。
-pub use hs_m3u8_dash::Feature as DashFeature;
+pub use hs_m3u8_dash::{Feature as DashFeature, PeriodInfo};
 
 /// 公开接口用到的播放列表解析与选轨类型。
 pub mod hls {

@@ -49,6 +49,7 @@ pub(crate) struct Resolved {
 
 /// 主播放列表与其中所选的轨。
 pub(crate) struct Chosen {
+    pub periods: Vec<crate::PeriodInfo>,
     pub playlist: MasterPlaylist,
     /// 最终所选：自动选到而下不了的字幕已去掉
     pub selection: Selection,
@@ -135,6 +136,7 @@ pub(crate) async fn list_tracks(
     }
     let record = SelectionRecord::of(&selection, &playlist);
     Ok(Some(crate::MasterInfo::of(&Chosen {
+        periods: dash.iter().flat_map(Presentation::periods).collect(),
         playlist,
         selection,
         record,
@@ -239,6 +241,7 @@ pub(crate) async fn resolve_playlist(
             &durations,
         )?,
     };
+    let periods = dash.iter().flat_map(Presentation::periods).collect();
     if let Some(p) = dash {
         source.rules.check_parts(&p, &selection, &durations)?;
         reader.manifest = Some(SharedManifest::new(p));
@@ -291,6 +294,7 @@ pub(crate) async fn resolve_playlist(
     Ok(Some(Resolved {
         tracks,
         master: Some(Chosen {
+            periods,
             playlist: master,
             selection,
             record,

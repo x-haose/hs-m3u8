@@ -14,6 +14,8 @@ use crate::resolve::{self, Chosen};
 /// 一个变体的属性。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VariantInfo {
+    pub name: Option<String>,
+    pub roles: Vec<String>,
     /// 主播放列表里第几个变体，也是在 [`MasterInfo::variants`] 里的位置；只对这一份主播放列表有效，开始任务按
     /// [`VariantInfo::choice`] 选
     pub index: usize,
@@ -45,6 +47,8 @@ impl VariantInfo {
 /// 一个音频 rendition 的属性。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioInfo {
+    pub codecs: Vec<String>,
+    pub roles: Vec<String>,
     /// 主播放列表里第几个音频 rendition（只数音频），也是在 [`MasterInfo::audio`] 里的位置；只对这一份主播放列表
     /// 有效，开始任务按 [`AudioInfo::choice`] 选
     pub index: usize,
@@ -75,6 +79,9 @@ impl AudioInfo {
 /// 一个字幕 rendition 的属性。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubtitleInfo {
+    pub codecs: Vec<String>,
+    pub roles: Vec<String>,
+    pub bandwidth: Option<u64>,
     /// 主播放列表里第几个字幕 rendition（只数字幕），也是在 [`MasterInfo::subtitles`] 里的位置；只对这一份主播放列表
     /// 有效，开始任务按 [`SubtitleInfo::choice`] 选
     pub index: usize,
@@ -140,6 +147,8 @@ pub enum SubtitleFormat {
 /// 主播放列表里可选的轨与选中的轨。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MasterInfo {
+    /// 筛选后保留的 DASH Period，按播放顺序
+    pub periods: Vec<crate::PeriodInfo>,
     /// 按出现顺序
     pub variants: Vec<VariantInfo>,
     /// 音频 rendition，按出现顺序
@@ -189,6 +198,7 @@ impl MasterInfo {
     pub(crate) fn of(chosen: &Chosen) -> Self {
         let master = &chosen.playlist;
         MasterInfo {
+            periods: chosen.periods.clone(),
             variants: (0..master.variants.len())
                 .map(|i| variant_info(master, i))
                 .collect(),
@@ -255,6 +265,8 @@ fn variant_info(master: &MasterPlaylist, index: usize) -> VariantInfo {
     let variant = &master.variants[index];
     VariantInfo {
         index,
+        name: variant.name.clone(),
+        roles: variant.roles.clone(),
         bandwidth: variant.bandwidth,
         resolution: variant.resolution,
         codecs: variant.codecs.clone(),
@@ -273,6 +285,8 @@ fn audio_info(master: &MasterPlaylist, index: usize) -> AudioInfo {
         .expect("下标在范围内");
     AudioInfo {
         index,
+        roles: rendition.roles.clone(),
+        codecs: rendition.codecs.clone(),
         group: rendition.group.clone(),
         name: rendition.name.clone(),
         language: rendition.language.clone(),
@@ -293,11 +307,14 @@ fn subtitle_info(chosen: &Chosen, index: usize) -> SubtitleInfo {
         .expect("下标在范围内");
     SubtitleInfo {
         index,
+        roles: rendition.roles.clone(),
+        codecs: rendition.codecs.clone(),
         group: rendition.group.clone(),
         name: rendition.name.clone(),
         language: rendition.language.clone(),
         default: rendition.default,
         autoselect: rendition.autoselect,
+        bandwidth: rendition.bandwidth,
         forced: rendition.forced,
         support: chosen
             .subtitle_support

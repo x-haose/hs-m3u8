@@ -7,7 +7,7 @@ use hs_m3u8_core as core;
 use pyo3::PyTraverseError;
 use pyo3::gc::PyVisit;
 use pyo3::prelude::*;
-use pyo3::types::{PyString, PyTuple};
+use pyo3::types::PyTuple;
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 
 use super::{HttpOptions, Preference};
@@ -28,6 +28,14 @@ pub struct Source {
     pub url: Address,
     /// 选轨偏好
     pub preference: Preference,
+    /// 视频条件，如 height<=720,?codec=avc1。问号表示偏好。
+    pub video_rule: Option<String>,
+    /// 音频条件，如 lang=zh|en,role!=commentary,each=best。
+    pub audio_rule: Option<String>,
+    /// 字幕条件，如 role=forced。
+    pub subtitle_rule: Option<String>,
+    /// 静态 DASH 的 Period 条件，如 id!=ad。
+    pub period: Option<String>,
     /// 发请求的方式
     pub http: HttpOptions,
     /// 站点适配回调；None 时不做改动
@@ -35,6 +43,16 @@ pub struct Source {
 }
 
 impl Source {
+    fn rules(&self) -> Result<core::TrackRules, core::Error> {
+        let rules = core::TrackRules::parse(
+            self.video_rule.as_deref(),
+            self.audio_rule.as_deref(),
+            self.subtitle_rule.as_deref(),
+            self.period.as_deref(),
+        )?;
+        rules.validate(&self.preference.to_core())?;
+        Ok(rules)
+    }
     /// 回调对象的身份：回调一般不定义按值比较。
     fn hooks_identity(&self) -> Option<*mut pyo3::ffi::PyObject> {
         self.hooks.as_ref().map(Py::as_ptr)
@@ -45,6 +63,10 @@ impl PartialEq for Source {
     fn eq(&self, other: &Self) -> bool {
         self.url == other.url
             && self.preference == other.preference
+            && self.video_rule == other.video_rule
+            && self.audio_rule == other.audio_rule
+            && self.subtitle_rule == other.subtitle_rule
+            && self.period == other.period
             && self.http == other.http
             && self.hooks_identity() == other.hooks_identity()
     }
@@ -56,6 +78,10 @@ impl Hash for Source {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.url.hash(state);
         self.preference.hash(state);
+        self.video_rule.hash(state);
+        self.audio_rule.hash(state);
+        self.subtitle_rule.hash(state);
+        self.period.hash(state);
         self.http.hash(state);
         self.hooks_identity().hash(state);
     }
@@ -73,6 +99,10 @@ impl Source {
         preference = Preference::core_default(),
         http = HttpOptions::from(core::HttpOptions::default()),
         hooks = None,
+        video_rule=None,
+        audio_rule=None,
+        subtitle_rule=None,
+        period=None,
     ))]
     fn new(
         py: Python<'_>,
@@ -80,27 +110,41 @@ impl Source {
         preference: Preference,
         http: HttpOptions,
         hooks: Option<Py<Hooks>>,
+        video_rule: Option<String>,
+        audio_rule: Option<String>,
+        subtitle_rule: Option<String>,
+        period: Option<String>,
     ) -> PyResult<Self> {
         core::Source::check_url(&url.0).map_err(|error| to_pyerr(py, error))?;
-        Ok(Source {
+        let source = Source {
             url,
             preference,
             http,
             hooks,
-        })
+            video_rule,
+            audio_rule,
+            subtitle_rule,
+            period,
+        };
+        source.rules().map_err(|e| to_pyerr(py, e))?;
+        Ok(source)
     }
 
-    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-        let hooks = match &self.hooks {
-            Some(hooks) => hooks.bind(py).repr()?.to_string(),
-            None => "None".to_owned(),
-        };
-        Ok(format!(
-            "Source(url={}, preference={}, http={}, hooks={hooks})",
-            PyString::new(py, &self.url.bare()).repr()?,
-            Bound::new(py, self.preference.clone())?.repr()?,
-            Bound::new(py, self.http.clone())?.repr()?,
-        ))
+    fn __repr__(slf: &Bound<'_, Self>) -> PyResult<String> {
+        crate::record::fields_repr(
+            slf.as_any(),
+            "Source",
+            &[
+                ("url", true),
+                ("preference", false),
+                ("http", false),
+                ("hooks", false),
+                ("video_rule", false),
+                ("audio_rule", false),
+                ("subtitle_rule", false),
+                ("period", false),
+            ],
+        )
     }
 
     #[gen_stub(skip)]
@@ -114,6 +158,10 @@ impl Source {
                 preference,
                 http,
                 hooks,
+                video_rule,
+                audio_rule,
+                subtitle_rule,
+                period,
             }),
         )
     }
@@ -135,7 +183,7 @@ impl Source {
         Ok(core::Source {
             url: self.url.0.clone(),
             preference: self.preference.to_core(),
-            rules: core::TrackRules::default(),
+            rules: self.rules().map_err(|e| to_pyerr(py, e))?,
             http: self.http.to_core(),
             hooks,
         })

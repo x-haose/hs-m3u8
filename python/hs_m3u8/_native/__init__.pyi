@@ -63,6 +63,7 @@ __all__ = [
     "OutputExistsError",
     "OutputOccupiedError",
     "OutputOptions",
+    "PeriodInfo",
     "PlaylistError",
     "Preference",
     "Probe",
@@ -310,13 +311,23 @@ class AudioInfo:
         同一条音频另有更高码率的（只有 DASH）：自动选择时不考虑，要它就逐个指定
         """
     @property
+    def roles(self) -> typing.Optional[builtins.tuple[builtins.str, ...]]:
+        r"""
+        清单声明的角色或特征值，未声明时为 None。名称推断出的角色不在其中
+        """
+    @property
+    def codecs(self) -> typing.Optional[builtins.tuple[builtins.str, ...]]:
+        r"""
+        编码标识。清单未声明或无法确定所属轨道时为 None
+        """
+    @property
     def rendition_key(self) -> RenditionKey.Stable | RenditionKey.Attributes:
         r"""
         身份，同 `key`，写成音频与字幕共用的 `RenditionKey`（用在 `RenditionChoice.Matching` 里）。
         """
     def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
     def __hash__(self) -> builtins.int: ...
-    def __new__(cls, *, index: builtins.int, group: builtins.str, name: typing.Optional[builtins.str], language: typing.Optional[builtins.str], default: builtins.bool, separate: builtins.bool, key: AudioKey, channels: typing.Optional[builtins.str] = None, bandwidth: typing.Optional[builtins.int] = None, alternate: builtins.bool = False) -> AudioInfo:
+    def __new__(cls, *, index: builtins.int, group: builtins.str, name: typing.Optional[builtins.str], language: typing.Optional[builtins.str], default: builtins.bool, separate: builtins.bool, key: AudioKey, channels: typing.Optional[builtins.str] = None, bandwidth: typing.Optional[builtins.int] = None, alternate: builtins.bool = False, roles: typing.Optional[collections.abc.Sequence[builtins.str]] = None, codecs: typing.Optional[collections.abc.Sequence[builtins.str]] = None) -> AudioInfo:
         r"""
         各参数即同名属性。
         """
@@ -1903,6 +1914,16 @@ class MasterInfo:
     主播放列表里可选的轨与选中的轨。
     """
     @property
+    def periods(self) -> builtins.tuple[PeriodInfo, ...]:
+        r"""
+        按播放顺序保留的 DASH Period，HLS 为空
+        """
+    @property
+    def embedded_audio(self) -> builtins.tuple[builtins.int, ...]:
+        r"""
+        选中的无独立地址的音频声明序号
+        """
+    @property
     def variants(self) -> builtins.tuple[VariantInfo, ...]:
         r"""
         各变体，按出现顺序
@@ -1925,7 +1946,7 @@ class MasterInfo:
     def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
     def __hash__(self) -> builtins.int: ...
     def __repr__(self) -> builtins.str: ...
-    def __new__(cls, *, variants: collections.abc.Sequence[VariantInfo], audio: collections.abc.Sequence[AudioInfo], selected: Selected, subtitles: typing.Optional[collections.abc.Sequence[SubtitleInfo]] = None) -> MasterInfo:
+    def __new__(cls, *, variants: collections.abc.Sequence[VariantInfo], audio: collections.abc.Sequence[AudioInfo], selected: Selected, subtitles: typing.Optional[collections.abc.Sequence[SubtitleInfo]] = None, periods: typing.Optional[collections.abc.Sequence[PeriodInfo]] = None, embedded_audio: typing.Optional[collections.abc.Sequence[builtins.int]] = None) -> MasterInfo:
         r"""
         各参数即同名属性；`subtitles` 为 None 时为空。
         """
@@ -2753,6 +2774,34 @@ class OutputOptions:
         """
 
 @typing.final
+class PeriodInfo:
+    r"""
+    筛选后保留的 DASH Period，序号取自原 MPD，从 0 起。
+    """
+    @property
+    def index(self) -> builtins.int:
+        r"""
+        原 MPD 的 Period 序号，从 0 起
+        """
+    @property
+    def id(self) -> typing.Optional[builtins.str]:
+        r"""
+        Period 的 id 属性，未声明时为 None
+        """
+    @property
+    def duration(self) -> typing.Optional[datetime.timedelta]:
+        r"""
+        从 MPD 得到的时长，无法确定时为 None
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __hash__(self) -> builtins.int: ...
+    def __new__(cls, *, index: builtins.int, id: typing.Optional[builtins.str], duration: typing.Optional[datetime.timedelta]) -> PeriodInfo:
+        r"""
+        各参数即同名属性。
+        """
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
 class PlaylistError(SourceError):
     r"""
     内容不是合法的播放列表；用了不支持的加密是 `SourceUnsupportedError`，结尾截断的是 `IncompleteError`。
@@ -3480,9 +3529,15 @@ class SelectFailure:
         """
         __match_args__ = ("kind", "candidates",)
         @property
-        def kind(self) -> builtins.str: ...
+        def kind(self) -> builtins.str:
+            r"""
+            未匹配的轨道类型、轨道组合或 Period
+            """
         @property
-        def candidates(self) -> builtins.tuple[builtins.str, ...]: ...
+        def candidates(self) -> builtins.tuple[builtins.str, ...]:
+            r"""
+            候选属性和被排除的原因。没有候选时说明缺少的声明
+            """
         def __new__(cls, *, kind: builtins.str, candidates: collections.abc.Sequence[builtins.str]) -> SelectFailure.Unmatched: ...
     
     @typing.final
@@ -3830,6 +3885,26 @@ class Source:
         选轨偏好
         """
     @property
+    def video_rule(self) -> typing.Optional[builtins.str]:
+        r"""
+        视频条件，如 height<=720,?codec=avc1。问号表示偏好。
+        """
+    @property
+    def audio_rule(self) -> typing.Optional[builtins.str]:
+        r"""
+        音频条件，如 lang=zh|en,role!=commentary,each=best。
+        """
+    @property
+    def subtitle_rule(self) -> typing.Optional[builtins.str]:
+        r"""
+        字幕条件，如 role=forced。
+        """
+    @property
+    def period(self) -> typing.Optional[builtins.str]:
+        r"""
+        静态 DASH 的 Period 条件，如 id!=ad。
+        """
+    @property
     def http(self) -> HttpOptions:
         r"""
         发请求的方式
@@ -3841,7 +3916,7 @@ class Source:
         """
     def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
     def __hash__(self) -> builtins.int: ...
-    def __new__(cls, url: builtins.str, *, preference: Preference = ..., http: HttpOptions = ..., hooks: typing.Optional[Hooks] = None) -> Source:
+    def __new__(cls, url: builtins.str, *, preference: Preference = ..., http: HttpOptions = ..., hooks: typing.Optional[Hooks] = None, video_rule: typing.Optional[builtins.str] = None, audio_rule: typing.Optional[builtins.str] = None, subtitle_rule: typing.Optional[builtins.str] = None, period: typing.Optional[builtins.str] = None) -> Source:
         r"""
         `preference`、`http` 默认取 `Preference()`、`HttpOptions()`；`url` 解析不了或不是 http/https 时抛
         `InvalidInputError`。
@@ -4573,9 +4648,24 @@ class SubtitleInfo:
         r"""
         身份，开始任务按它选（`choice()`）
         """
+    @property
+    def roles(self) -> typing.Optional[builtins.tuple[builtins.str, ...]]:
+        r"""
+        清单声明的角色或特征值，未声明时为 None。名称推断出的角色不在其中
+        """
+    @property
+    def codecs(self) -> typing.Optional[builtins.tuple[builtins.str, ...]]:
+        r"""
+        编码标识。清单未声明或无法确定所属轨道时为 None
+        """
+    @property
+    def bandwidth(self) -> typing.Optional[builtins.int]:
+        r"""
+        码率，bit/s，清单未声明时为 None
+        """
     def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
     def __hash__(self) -> builtins.int: ...
-    def __new__(cls, *, index: builtins.int, group: builtins.str, name: typing.Optional[builtins.str], language: typing.Optional[builtins.str], default: builtins.bool, autoselect: builtins.bool, forced: builtins.bool, support: SubtitleSupport, key: RenditionKey) -> SubtitleInfo:
+    def __new__(cls, *, index: builtins.int, group: builtins.str, name: typing.Optional[builtins.str], language: typing.Optional[builtins.str], default: builtins.bool, autoselect: builtins.bool, forced: builtins.bool, support: SubtitleSupport, key: RenditionKey, roles: typing.Optional[collections.abc.Sequence[builtins.str]] = None, codecs: typing.Optional[collections.abc.Sequence[builtins.str]] = None, bandwidth: typing.Optional[builtins.int] = None) -> SubtitleInfo:
         r"""
         各参数即同名属性。
         """
@@ -5202,9 +5292,19 @@ class VariantInfo:
         r"""
         VIDEO-RANGE 原样，如 `SDR`、`HLG`、`PQ`；来源没写时为 None，即 SDR
         """
+    @property
+    def name(self) -> typing.Optional[builtins.str]:
+        r"""
+        变体的名称，清单未声明时为 None
+        """
+    @property
+    def roles(self) -> typing.Optional[builtins.tuple[builtins.str, ...]]:
+        r"""
+        清单声明的角色或特征值，未声明时为 None。名称推断出的角色不在其中
+        """
     def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
     def __hash__(self) -> builtins.int: ...
-    def __new__(cls, *, index: builtins.int, bandwidth: typing.Optional[builtins.int], resolution: typing.Optional[Resolution], codecs: collections.abc.Sequence[builtins.str], audio_group: typing.Optional[builtins.str], key: VariantKey, subtitle_group: typing.Optional[builtins.str] = None, frame_rate: typing.Optional[builtins.float] = None, video_range: typing.Optional[builtins.str] = None) -> VariantInfo:
+    def __new__(cls, *, index: builtins.int, bandwidth: typing.Optional[builtins.int], resolution: typing.Optional[Resolution], codecs: collections.abc.Sequence[builtins.str], audio_group: typing.Optional[builtins.str], key: VariantKey, subtitle_group: typing.Optional[builtins.str] = None, frame_rate: typing.Optional[builtins.float] = None, video_range: typing.Optional[builtins.str] = None, name: typing.Optional[builtins.str] = None, roles: typing.Optional[collections.abc.Sequence[builtins.str]] = None) -> VariantInfo:
         r"""
         各参数即同名属性。
         """

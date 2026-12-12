@@ -46,6 +46,10 @@ record! {
         pub frame_rate: Option<FrameRate> = None,
         /// VIDEO-RANGE 原样，如 `SDR`、`HLG`、`PQ`；来源没写时为 None，即 SDR
         pub video_range: Option<String> = None,
+        /// 变体的名称，清单未声明时为 None
+        pub name: Option<String> = None,
+        /// 清单声明的角色或特征值，未声明时为 None。名称推断出的角色不在其中
+        pub roles: Option<Seq<String>> = None,
     }
 }
 
@@ -86,6 +90,10 @@ record! {
         pub bandwidth: Option<u64> = None,
         /// 同一条音频另有更高码率的（只有 DASH）：自动选择时不考虑，要它就逐个指定
         pub alternate: bool = false,
+        /// 清单声明的角色或特征值，未声明时为 None。名称推断出的角色不在其中
+        pub roles: Option<Seq<String>> = None,
+        /// 编码标识。清单未声明或无法确定所属轨道时为 None
+        pub codecs: Option<Seq<String>> = None,
     }
 }
 
@@ -151,6 +159,12 @@ record! {
         pub support: SubtitleSupport,
         /// 身份，开始任务按它选（`choice()`）
         pub key: RenditionKey,
+        /// 清单声明的角色或特征值，未声明时为 None。名称推断出的角色不在其中
+        pub roles: Option<Seq<String>> = None,
+        /// 编码标识。清单未声明或无法确定所属轨道时为 None
+        pub codecs: Option<Seq<String>> = None,
+        /// 码率，bit/s，清单未声明时为 None
+        pub bandwidth: Option<u64> = None,
     }
 }
 
@@ -277,9 +291,25 @@ impl Selected {
 }
 
 record! {
+    /// 筛选后保留的 DASH Period，序号取自原 MPD，从 0 起。
+    pub struct PeriodInfo {
+        /// 原 MPD 的 Period 序号，从 0 起
+        pub index: usize,
+        /// Period 的 id 属性，未声明时为 None
+        pub id: Option<String>,
+        /// 从 MPD 得到的时长，无法确定时为 None
+        pub duration: Option<Duration>,
+    }
+}
+
+record! {
     @custom_new
     /// 主播放列表里可选的轨与选中的轨。
     pub struct MasterInfo {
+        /// 按播放顺序保留的 DASH Period，HLS 为空
+        pub periods: Seq<PeriodInfo>,
+        /// 选中的无独立地址的音频声明序号
+        pub embedded_audio: Seq<usize>,
         /// 各变体，按出现顺序
         pub variants: Seq<VariantInfo>,
         /// 各音频 rendition，按出现顺序
@@ -296,14 +326,18 @@ record! {
 impl MasterInfo {
     /// 各参数即同名属性；`subtitles` 为 None 时为空。
     #[new]
-    #[pyo3(signature = (*, variants, audio, selected, subtitles = None))]
+    #[pyo3(signature = (*, variants, audio, selected, subtitles = None, periods = None, embedded_audio = None))]
     fn new(
         variants: Seq<VariantInfo>,
         audio: Seq<AudioInfo>,
         selected: Selected,
         subtitles: Option<Seq<SubtitleInfo>>,
+        periods: Option<Seq<PeriodInfo>>,
+        embedded_audio: Option<Seq<usize>>,
     ) -> Self {
         MasterInfo {
+            periods: periods.unwrap_or_default(),
+            embedded_audio: embedded_audio.unwrap_or_default(),
             variants,
             audio,
             selected,
@@ -366,6 +400,8 @@ impl Resolution {
 impl From<core::VariantInfo> for VariantInfo {
     fn from(v: core::VariantInfo) -> Self {
         VariantInfo {
+            name: v.name,
+            roles: (!v.roles.is_empty()).then_some(Seq(v.roles)),
             index: v.index,
             bandwidth: v.bandwidth,
             resolution: v.resolution.map(Resolution::from),
@@ -382,6 +418,8 @@ impl From<core::VariantInfo> for VariantInfo {
 impl From<core::AudioInfo> for AudioInfo {
     fn from(a: core::AudioInfo) -> Self {
         AudioInfo {
+            roles: (!a.roles.is_empty()).then_some(Seq(a.roles)),
+            codecs: (!a.codecs.is_empty()).then_some(Seq(a.codecs)),
             index: a.index,
             group: a.group,
             name: a.name,
@@ -399,12 +437,15 @@ impl From<core::AudioInfo> for AudioInfo {
 impl From<core::SubtitleInfo> for SubtitleInfo {
     fn from(s: core::SubtitleInfo) -> Self {
         SubtitleInfo {
+            roles: (!s.roles.is_empty()).then_some(Seq(s.roles)),
+            codecs: (!s.codecs.is_empty()).then_some(Seq(s.codecs)),
             index: s.index,
             group: s.group,
             name: s.name,
             language: s.language,
             default: s.default,
             autoselect: s.autoselect,
+            bandwidth: s.bandwidth,
             forced: s.forced,
             support: match s.support {
                 core::SubtitleSupport::NotRead => SubtitleSupport::NotRead {},
@@ -462,6 +503,16 @@ impl From<core::MasterInfo> for MasterInfo {
         MasterInfo {
             variants: m.variants.into_iter().map(VariantInfo::from).collect(),
             audio: m.audio.into_iter().map(AudioInfo::from).collect(),
+            periods: m
+                .periods
+                .into_iter()
+                .map(|p| PeriodInfo {
+                    index: p.index,
+                    id: p.id,
+                    duration: p.duration_us.map(Duration::from_micros),
+                })
+                .collect(),
+            embedded_audio: Seq(m.embedded_audio),
             selected: m.selected.into(),
             subtitles: m.subtitles.into_iter().map(SubtitleInfo::from).collect(),
         }
@@ -500,6 +551,7 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<SubtitleFormat>()?;
     module.add_class::<SubtitleProblem>()?;
     module.add_class::<Selected>()?;
+    module.add_class::<PeriodInfo>()?;
     module.add_class::<MasterInfo>()?;
     module.add_class::<TrackInfo>()?;
     module.add_class::<Probe>()?;

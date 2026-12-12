@@ -27,7 +27,12 @@ variants! {
     pub enum SelectFailure {
         /// 硬条件未命中。候选含清单序号和拒绝原因。
         #[pyo3(constructor = (*, kind, candidates))]
-        Unmatched {kind:String, candidates:Seq<String>},
+        Unmatched {
+            /// 未匹配的轨道类型、轨道组合或 Period
+            kind: String,
+            /// 候选属性和被排除的原因。没有候选时说明缺少的声明
+            candidates: Seq<String>,
+        },
         /// 主播放列表里没有变体
         NoVariants {},
         /// `VariantChoice.Index` 的下标超出范围
