@@ -62,6 +62,7 @@ pub(super) struct Download {
     pub connections: usize,
     /// 分段下载各请求带的 If-Range（见 [`super::headers::validator`]）
     pub validator: Option<String>,
+    pub expected: Option<super::Expected>,
     pub progress: watch::Sender<FileProgress>,
     /// 任务的取消
     pub cancel: CancellationToken,
@@ -101,7 +102,7 @@ async fn whole(
                 Some(stream) => stream,
                 None => {
                     let request = RangeRequest::whole();
-                    download
+                    let stream = download
                         .http
                         .open(
                             Purpose::File,
@@ -110,7 +111,9 @@ async fn whole(
                             Permit::Vod,
                             &download.cancel,
                         )
-                        .await?
+                        .await?;
+                    super::check_type(download.expected.as_ref(), stream.headers(), &download.url)?;
+                    stream
                 }
             };
             // 从头再来：上次写的可能比这次的长，先清掉
@@ -204,6 +207,7 @@ async fn ranged(
         chunk,
         connections,
         validator,
+        expected,
         progress,
         cancel,
     } = download;
@@ -213,6 +217,7 @@ async fn ranged(
         url,
         chunk,
         validator,
+        expected,
         progress,
         shared: Mutex::new(Shared {
             schedule: Schedule::new(missing, connections),
@@ -370,6 +375,7 @@ struct Ctx {
     url: Url,
     chunk: Option<u64>,
     validator: Option<String>,
+    expected: Option<super::Expected>,
     progress: watch::Sender<FileProgress>,
     file: Arc<File>,
     /// 数据文件
@@ -538,7 +544,14 @@ impl Ctx {
                     )
                     .await;
                     match opened {
-                        Ok(opened) => opened,
+                        Ok(opened) => {
+                            super::check_type(
+                                self.expected.as_ref(),
+                                opened.stream.headers(),
+                                &self.url,
+                            )?;
+                            opened
+                        }
                         Err(failure) if self.throttled(id, &failure) => {
                             return Ok(Outcome::Throttled);
                         }

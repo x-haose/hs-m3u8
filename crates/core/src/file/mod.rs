@@ -67,8 +67,9 @@ pub struct FileInfo {
 ///
 /// - 支持范围请求且有验证器（强 ETag，没有时 Last-Modified）时请求带 If-Range，回了整个文件、或响应带的验证器与它不同
 ///   即对不上；
-/// - `length` 有值而总长度不同即对不上；
-/// - 两者都没有时，`content_type` 不是 text/html 而响应是即对不上。
+/// - `length` 有值而总长度不同即对不上。
+///
+/// `content_type` 不是 text/html 或未指定时，任何用于写入的响应（含重试与续传）变为 text/html 都对不上，即使长度相同。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Expected {
     pub length: Option<u64>,
@@ -99,6 +100,18 @@ impl Expected {
             .then(|| headers::validator(self.etag.as_deref(), self.last_modified.as_deref()))
             .flatten()
     }
+}
+
+/// 登录页可能与文件等长；只有调用方明确要求核对非 HTML 文件时才拒收。
+fn check_type(expected: Option<&Expected>, headers: &HeaderMap, url: &Url) -> Result<(), Error> {
+    if expected.is_some_and(|e| !e.content_type.as_deref().is_some_and(headers::is_html))
+        && headers::content_type(headers).is_some_and(|t| headers::is_html(&t))
+    {
+        return Err(Error::NotExpected {
+            url: Box::new(url.clone()),
+        });
+    }
+    Ok(())
 }
 
 /// 一个文件任务的配置（[`crate::Engine::start_file`]）。用 [`FileRequest::new`] 取默认值后按需修改字段。
@@ -223,6 +236,7 @@ pub(crate) async fn run(
         chunk: request.chunk_size.map(NonZeroU64::get),
         connections: request.connections.get(),
         validator,
+        expected: request.expected,
         progress: progress.clone(),
         cancel: cancel.clone(),
     };
@@ -293,19 +307,13 @@ async fn first_response(
     {
         return Err(not_expected());
     }
-    if let Some(expected) = expected {
-        let length_differs = expected.length.is_some_and(|l| mode.length() != Some(l));
-        let turned_html = if_range.is_none()
-            && expected.length.is_none()
-            && !expected
-                .content_type
-                .as_deref()
-                .is_some_and(headers::is_html)
-            && headers::content_type(&headers).is_some_and(|t| headers::is_html(&t));
-        if length_differs || turned_html {
-            return Err(not_expected());
-        }
+    if expected
+        .and_then(|e| e.length)
+        .is_some_and(|l| mode.length() != Some(l))
+    {
+        return Err(not_expected());
     }
+    check_type(expected, &headers, url)?;
     let identity = request.identity.as_deref().map(identity_digest);
     let record = file_record(url, mode.length(), &headers, None, identity);
     Ok((mode, record))
@@ -366,6 +374,7 @@ async fn resumed(
     };
     let opened = open_range(http, url, span, validator.as_deref(), length, root, cancel).await?;
     let headers = opened.stream.headers();
+    check_type(request.expected.as_ref(), headers, url)?;
     let record = file_record(url, Some(length), headers, previous, identity);
     let mode = Mode::Ranged {
         length,

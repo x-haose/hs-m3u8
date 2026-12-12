@@ -694,3 +694,52 @@ async fn navigation_for_files_keeps_range_and_caller_headers() {
     }
     assert_eq!(server.hits("report"), 7);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn same_length_login_page_is_not_the_expected_file() {
+    let dir = test_dir("http_expected_type");
+    let server = Server::start().await;
+    let mut source = Source::new(server.url("report"));
+    source.http.headers = vec![("Accept".into(), "text/html,*/*".into())];
+    server.put_navigation("report", "0123456789abcdefgh", "application/octet-stream");
+    let Resource::File(info) = engine().identify(&source).await.unwrap() else {
+        panic!()
+    };
+    assert_eq!(info.length, Some(18));
+    assert!(!info.accepts_ranges && info.etag.is_none() && info.last_modified.is_none());
+    let path = dir.join("out.bin");
+    let mut req = FileRequest::new(source, FileOutputOptions::new(path.clone()));
+    req.expected = Some(Expected::from(&info));
+    let login = "<html>login</html>";
+    server.put_navigation("report", login, "Text/HTML; charset=utf-8");
+    let error = engine()
+        .start_file(req.clone())
+        .unwrap()
+        .wait()
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::NotExpected { .. }));
+    assert!(!error.retryable() && !path.exists());
+    assert_eq!(server.hits("report"), 2);
+    for (name, expected) in [
+        (
+            "page",
+            Some(Expected {
+                content_type: Some("text/html".into()),
+                ..Expected::from(&info)
+            }),
+        ),
+        ("unspecified", None),
+    ] {
+        let path = dir.join(name);
+        req.expected = expected;
+        req.output = FileOutputOptions::new(path.clone());
+        engine()
+            .start_file(req.clone())
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), login.as_bytes());
+    }
+}
