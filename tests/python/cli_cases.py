@@ -1,0 +1,200 @@
+"""真实 CLI 子进程和 Python 绑定共用样本。由 make cli_test 显式运行。"""
+
+import asyncio
+import json
+import os
+import signal
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from conftest import Server
+from test_streaming import SAMPLES, check_tone, download, frames, request, serve
+
+CLI = Path(__file__).resolve().parents[2] / "target/debug" / ("hs-m3u8.exe" if os.name == "nt" else "hs-m3u8")
+
+
+def run(*args: str | Path, code: int = 0) -> dict[str, Any]:
+    proc = subprocess.run(
+        [CLI, "--json", *args], stdin=subprocess.DEVNULL, capture_output=True, timeout=30, check=False
+    )
+    assert proc.returncode == code, (proc.stdout, proc.stderr)
+    events: list[dict[str, Any]] = [json.loads(line) for line in proc.stdout.splitlines()]
+    assert all(e["type"] == "progress" for e in events[:-1])
+    result = events[-1]
+    if code:
+        assert result["type"] == "error"
+        assert result["exit_code"] == code
+    else:
+        assert result["type"] in {"probe", "result"}
+    return result
+
+
+def test_template_config_and_metadata(tmp_path: Path) -> None:
+    source = SAMPLES / "dash/test.mpd"
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"audio": "none", "concurrency": 2, "speed-limit": 1200000}))
+    args = tmp_path / "args.json"
+    args.write_text(json.dumps(["download", str(source), "--config", str(config), "--audio=all"]))
+    pattern = tmp_path / "样本 {resolution} {language}.mkv"
+    metadata = tmp_path / "info.json"
+    out = run("--args-file", args, "--metadata", metadata, "--template", pattern)
+    assert json.loads(metadata.read_bytes()) == out
+    path = tmp_path / "样本 320x180 eng+zho.mkv"
+    assert Path(out["merged"]["path"]) == path
+    selection = run("probe", source, "--audio", "all")["master"]["selected"]
+    assert [a["language"] for a in selection["audio"]] == ["eng", "zho"]
+    assert run("probe", source, "--metadata", metadata, code=2)["kind"] == "output_exists"
+    assert json.loads(metadata.read_bytes()) == out
+    check_tone(path, 0, 400)
+    check_tone(path, 1, 800)
+
+
+def test_base_url_and_unused(server: Server, tmp_path: Path) -> None:
+    serve(server)
+    output = tmp_path / "selected.mp4"
+    local = tmp_path / "入口.m3u8"
+    local.write_bytes((SAMPLES / "multi.m3u8").read_bytes())
+    out = run(
+        "download", local, "--base-url", server.url("list.m3u8"), "-H", "X-Test: ok", "--audio", "muxed:1", "-o", output
+    )
+    assert server.hits("list.m3u8") == 0
+    assert ("x-test", "ok") in [(k.lower(), v) for k, v in server.headers("dual0.ts")]
+    assert [(a["index"], a["language"]) for a in out["merged"]["unused"]] == [(1, "eng")]
+    check_tone(output, 0, 800)
+
+
+def test_resume_and_compare_python(server: Server, tmp_path: Path) -> None:
+    serve(server)
+    url = server.url("list.m3u8")
+    segment = (SAMPLES / "seg2.ts").read_bytes()
+    server.put("seg2.ts", segment[:53016])
+    output = tmp_path / "resume.mkv"
+    args = ["download", url, "--attempts", "2", "--retry-delay", "0", "-o", str(output)]
+    error = run(*args, code=3)
+    assert error["retryable"]
+    assert error["kind"] == "incomplete"
+    assert error["incomplete_range"] == {"start": 5, "end": 6}
+    assert (error["track"], error["sequence"]) == (0, 2)
+    assert not output.exists()
+    assert len(list(tmp_path.rglob("*.seg"))) == 5
+    server.put("seg2.ts", segment)
+    result = run(*args)
+    assert server.hits("seg2.ts") == 3
+    assert sum(server.hits(f"seg{i}.ts") for i in range(6)) == 9
+    library = tmp_path / "library.mkv"
+    reference = asyncio.run(download(request(url, library)))
+    assert reference.merged is not None
+    assert [s["packets"] for s in result["merged"]["streams"]] == [s.packets for s in reference.merged.report.streams]
+    assert frames(output) == frames(library) == frames(SAMPLES / "base.mp4")
+
+
+def test_retry_container(server: Server, tmp_path: Path) -> None:
+    serve(server)
+    server.put("mixed.m3u8", "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nmixed.ts\n#EXT-X-ENDLIST\n")
+    args = ["download", server.url("mixed.m3u8"), "--audio", "all", "-o"]
+    error = run(*args, tmp_path / "mixed.mp4", code=2)
+    assert error["kind"] == "merge_unsupported"
+    out = run(*args, tmp_path / "mixed.mkv")
+    assert [s["codec"] for s in out["merged"]["streams"] if s["kind"] == "audio"] == ["aac", "mp3"]
+    assert server.hits("mixed.ts") == 1
+
+
+def live(server: Server) -> str:
+    serve(server)
+    manifest = (SAMPLES / "list.m3u8").read_text().replace("#EXT-X-PLAYLIST-TYPE:VOD\n", "")
+    server.put("live.m3u8", manifest.replace("#EXT-X-ENDLIST\n", ""))
+    return server.url("live.m3u8")
+
+
+def test_live_gap_and_export(server: Server, tmp_path: Path) -> None:
+    url = live(server)
+    server.put("seg2.ts", (SAMPLES / "seg2.ts").read_bytes()[:53016])
+    work = tmp_path / "saved"
+    out = run(
+        "record",
+        url,
+        "--attempts",
+        "2",
+        "--retry-delay",
+        "0",
+        "--max-duration",
+        "12",
+        "--work-dir",
+        work,
+        "--keep-work-dir",
+        "-o",
+        tmp_path / "live.mkv",
+    )
+    assert out["live"]["end"]["kind"] == "duration_reached"
+    (missed,) = out["missed"]
+    assert (missed["track"], missed["first"], missed["last"], missed["reason"]) == (0, 2, 2, "failed")
+    hits = server.hits("live.m3u8")
+    offline = run("export", work, "-o", tmp_path / "offline.mp4")
+    (old,) = offline["missed"]
+    assert (old["track"], old["first"], old["last"], old["reason"]) == (0, 2, 2, "unknown")
+    assert server.hits("live.m3u8") == hits
+    assert sum(server.hits(f"seg{i}.ts") for i in range(6)) == 7
+
+
+@pytest.mark.skipif(os.name == "nt", reason="使用 POSIX SIGINT")
+@pytest.mark.parametrize("command", ["download", "record"])
+def test_signal(server: Server, tmp_path: Path, command: str) -> None:
+    url = live(server) if command == "record" else server.url("list.m3u8")
+    if command == "download":
+        serve(server)
+    output = tmp_path / "saved.mkv"
+    gate = server.gate("seg5.ts")
+    args = [command, url, "--concurrency", "1", "-o", str(output)]
+    log = tmp_path / "events"
+    with (
+        log.open("wb") as events,
+        subprocess.Popen([CLI, "--json", *args], stdin=subprocess.DEVNULL, stdout=events) as proc,
+    ):
+        try:
+            assert gate.arrived.wait(10)
+            proc.send_signal(signal.SIGINT)
+            if command == "download":
+                assert gate.abandoned.wait(10)
+            else:
+                gate.release()
+            proc.wait(10)
+        finally:
+            if command == "download":
+                gate.release()
+            if proc.poll() is None:
+                proc.kill()
+    messages = [json.loads(line) for line in log.read_bytes().splitlines()]
+    assert messages[0]["type"] == "progress"
+    if command == "download":
+        assert proc.returncode == 130
+        assert messages[-1]["kind"] == "cancelled"
+        assert not output.exists()
+        assert run(*args)["segments"] == 6
+        assert sum(server.hits(f"seg{i}.ts") for i in range(6)) < 12
+    else:
+        assert proc.returncode == 0
+        assert messages[-1]["live"]["end"]["kind"] == "stopped"
+        assert messages[-1]["segments"] == 6
+        assert output.is_file()
+
+
+def test_noninteractive(tmp_path: Path) -> None:
+    assert run("probe", "x", "--speed-limit", "2", code=2)["kind"] == "invalid_input"
+    assert run("download", "x", "-o", "x.mp4", "--attempts", "0", code=2)["kind"] == "invalid_input"
+    config = tmp_path / "options.json"
+    config.write_text('{"overwrite":"false"}')
+    assert run("download", "x", "--config", config, "-o", "x.mp4", code=2)["kind"] == "invalid_input"
+    for language, expected in [("zh", "退出码"), ("en", "Exit codes")]:
+        help_text = subprocess.run([CLI, "--lang", language, "--help"], check=True, capture_output=True, timeout=10)
+        assert expected in help_text.stdout.decode()
+    result = subprocess.run(
+        [CLI, "download", SAMPLES / "list.m3u8", "-o", tmp_path / "out.mp4"],
+        check=True,
+        capture_output=True,
+        timeout=10,
+        stdin=subprocess.DEVNULL,
+    )
+    assert json.loads(result.stdout)["type"] == "result"
