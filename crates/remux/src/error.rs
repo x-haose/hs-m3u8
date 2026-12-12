@@ -215,9 +215,8 @@ pub enum Unsupported {
         "{at}的{kind}解码配置（如 AAC 的 profile、H.264 的参数集，或分片封装）与第 0 组不同，无法放进输出的同一条轨"
     )]
     ConfigChanged { at: Origin, kind: StreamKind },
-    /// TS 的一条轨在组内（或一个 TS 文件中途）换了要取的那一路的 PID：PMT 更新后原来那路不再列出、换成了另一路
-    /// （RFC 8216 要求这时标 EXT-X-DISCONTINUITY）。不报的话新 PID 的包都不进输出
-    #[error("{at}的{kind}流中途换了 PID（PMT 更新后原来那路不再列出），无法放进输出的同一条轨")]
+    /// TS 的节目表在组内撤掉了所选的 PID，或全选时中途出现了新音频流
+    #[error("{at}的{kind}流中途增减或换了 PID，无法按原有轨道布局写入")]
     StreamChangedInGroup { at: Origin, kind: StreamKind },
     /// 参数随帧携带的输入（TS 与裸音频）里，这路流在组内（或文件）中途换了编码或编码参数（采样率、声道、画面宽高
     /// 等）：输出的一条轨只有一个样本描述

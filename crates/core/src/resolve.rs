@@ -17,7 +17,7 @@ use crate::hooks::{HookKind, Hooks, Purpose, run_hook};
 use crate::http::{Http, Permit, Response};
 use crate::info::{SubtitleFormat, SubtitleProblem, SubtitleSupport};
 use crate::request::Source;
-use crate::selection::{SelectionRecord, track_streams};
+use crate::selection::{AudioStreams, SelectionRecord};
 use crate::{Error, Unsupported, dash};
 
 /// 拉到并解析的清单。
@@ -42,6 +42,7 @@ pub(crate) struct Resolved {
     pub master: Option<Chosen>,
     /// 见 [`crate::JobRequest::audio_only`]
     audio_only: bool,
+    pub audio_streams: AudioStreams,
 }
 
 /// 主播放列表与其中所选的轨。
@@ -74,7 +75,8 @@ impl Resolved {
 
     /// 各轨的取流方式。
     pub(crate) fn streams(&self) -> Vec<Streams> {
-        track_streams(self.master.as_ref().map(|m| &m.record), self.audio_only)
+        self.audio_streams
+            .streams(self.master.as_ref().map(|m| &m.record), self.audio_only)
     }
 }
 
@@ -117,6 +119,7 @@ pub(crate) async fn resolve_playlist(
     scope: SubtitleScope,
     cancel: &CancellationToken,
 ) -> Result<Option<Resolved>, Error> {
+    let audio_streams = AudioStreams::from(&source.preference.audio);
     let mut reader = TrackReader {
         http,
         hooks: &source.hooks,
@@ -133,6 +136,7 @@ pub(crate) async fn resolve_playlist(
                 }],
                 master: None,
                 audio_only,
+                audio_streams,
             }));
         }
         Manifest::Hls(Playlist::Master(master)) => master,
@@ -202,6 +206,7 @@ pub(crate) async fn resolve_playlist(
             skipped_subtitles,
         }),
         audio_only,
+        audio_streams,
     }))
 }
 

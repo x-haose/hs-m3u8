@@ -58,6 +58,11 @@ impl Source {
     /// 逐个指定或按语言选音频、字幕时至少一项；按语言选的音频、字幕的语言不能有换行：选轨偏好的摘要按行编码，
     /// 播放列表里的语言也不会有换行。
     pub fn check_preference(preference: &hls::Preference) -> Result<(), Error> {
+        if matches!(preference.subtitles, hls::Renditions::Muxed(_)) {
+            return Err(Error::InvalidInput(
+                hls::SelectError::MuxedSubtitles.to_string(),
+            ));
+        }
         for (what, renditions) in [("音频", &preference.audio), ("字幕", &preference.subtitles)]
         {
             let (count, languages): (usize, Vec<&String>) = match renditions {

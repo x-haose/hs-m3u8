@@ -9,7 +9,7 @@ use crate::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Preference {
     pub variant: VariantChoice,
-    /// 所选变体的音频组（AUDIO 属性）里取哪些音频
+    /// 所选变体或其音频组（AUDIO 属性）里取哪些音频
     pub audio: Renditions,
     /// 所选变体的字幕组（SUBTITLES 属性）里取哪些字幕
     pub subtitles: Renditions,
@@ -58,7 +58,7 @@ pub enum VariantOrder {
     Compatibility,
 }
 
-/// 一类 rendition（音频或字幕）选哪些，都在所选变体引用的那一组里找。只有按下标或身份逐个指定
+/// 一类 rendition（音频或字幕）选哪些，除 [`Renditions::Muxed`] 外在所选变体引用的组里找。只有按下标或身份逐个指定
 /// 才选得到 [`Rendition::alternate`] 的。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Renditions {
@@ -67,7 +67,9 @@ pub enum Renditions {
     /// 组里 DEFAULT=YES 的；音频没有时取组里第一个，字幕没有时不选。变体没有引用这类组、或引用的组在主播放列表里一条也
     /// 没有时：音频用变体里混着的，字幕不选
     Default,
-    /// 组里全部，按出现顺序；组里一条也没有时同 [`Renditions::Default`]
+    /// 仅用于音频。取变体内第几路音频（按输入顺序从 0 起），不选独立音频。序号在合并时核对
+    Muxed(usize),
+    /// 组里全部，按出现顺序；用变体内音频时合并其中全部音频
     All,
     /// 组里语言是其中任一种的都要，按出现顺序；一条也没有时，音频同 [`Renditions::Default`]，字幕不选。`zh` 也匹配
     /// `zh-Hans`，反过来不匹配；不分大小写。至少一项，空的报 [`SelectError::NoChoices`]
@@ -100,7 +102,7 @@ pub struct Selection {
     /// 所选变体在 `MasterPlaylist::variants` 中的下标
     pub variant_index: usize,
     pub variant: Variant,
-    /// 用变体流里混着的音频：音频不为 [`Renditions::None`]，而变体没有引用音频组、引用的组在主播放列表里没有一条，或选中
+    /// 用变体流里混着的音频：指定 [`Renditions::Muxed`]，或音频不为 [`Renditions::None`] 且变体没有引用音频组、引用的组在主播放列表里没有一条，或选中
     /// 的音频里有没写 URI 的
     pub muxed_audio: bool,
     /// 选中的、有独立媒体播放列表的音频，按选的顺序
@@ -135,7 +137,7 @@ pub enum SelectError {
         language: String,
         available: Vec<String>,
     },
-    /// 口径同 [`RenditionChoice::Index`]，`count` 为这类 rendition 的个数
+    /// 按 [`RenditionChoice::Index`] 数清单条目，按 [`Renditions::Muxed`] 数输入里的音频流
     #[error("{}下标 {index} 超出范围（共 {count} 个）", kind_name(*kind))]
     IndexOutOfRange {
         kind: RenditionKind,
@@ -161,6 +163,8 @@ pub enum SelectError {
     /// [`Renditions::These`]、[`Renditions::Languages`] 或 [`Renditions::FirstLanguage`] 是空的
     #[error("指定{}时一项也没给", kind_name(*kind))]
     NoChoices { kind: RenditionKind },
+    #[error("Muxed 只能指定音频")]
+    MuxedSubtitles,
     /// 选中的字幕没写 URI（RFC 8216 4.3.4.1 要求 SUBTITLES 必须有）
     #[error("第 {index} 个字幕没有 URI")]
     SubtitlesWithoutUri { index: usize },
@@ -207,7 +211,7 @@ pub fn select(master: &MasterPlaylist, preference: &Preference) -> Result<Select
     let audio_group = listed(master, RenditionKind::Audio, variant.audio.as_deref());
     let muxed_audio = match (&preference.audio, audio_group) {
         (Renditions::None, _) => false,
-        (_, None) => true,
+        (Renditions::Muxed(_), _) | (_, None) => true,
         (_, Some(_)) => audio.iter().any(|(_, r)| r.uri.is_none()),
     };
     let subtitles = subtitles
@@ -261,7 +265,8 @@ fn pick<'a>(
         }
     };
     match choice {
-        Renditions::None => Ok(Vec::new()),
+        Renditions::Muxed(_) if kind != RenditionKind::Audio => Err(SelectError::MuxedSubtitles),
+        Renditions::None | Renditions::Muxed(_) => Ok(Vec::new()),
         Renditions::All => Ok(in_group().collect()),
         Renditions::Default => {
             let default = in_group().find(|(_, r)| r.default);

@@ -47,12 +47,12 @@ variants! {
             /// 组里有的语言
             available: Seq<String>,
         },
-        /// `AudioChoice.Index` 的下标超出范围
+        /// `AudioChoice.Index` 或 `AudioChoice.Muxed` 的下标超出范围
         #[pyo3(constructor = (*, index, count))]
         AudioIndexOutOfRange {
             /// 给的下标
             index: usize,
-            /// 音频 rendition 的个数
+            /// 按选法数清单里的音频条目或输入里的音频流
             count: usize,
         },
         /// 所选变体的音频组里没有与 `AudioChoice.Matching` 身份相同的音频（变体没有引用音频组时也是）
@@ -515,6 +515,7 @@ impl From<core::hls::SelectError> for SelectFailure {
                 index,
             },
             E::SubtitlesWithoutUri { index } => SelectFailure::SubtitleWithoutUri { index },
+            E::MuxedSubtitles => unreachable!("SubtitleChoice 没有 Muxed"),
             E::NoChoices { .. } => {
                 unreachable!("一项也没给的逐个指定在构造 Preference 时即被拒收（check_preference）")
             }

@@ -168,6 +168,7 @@ async fn run_live(
         url_digest: url_digest(&task.request.source.url),
         selection: resolved.selection_record(),
         audio_only: task.request.audio_only,
+        audio_streams: resolved.audio_streams,
         kind: RecordKind::Live,
     };
     let dir = WorkDir::open(
@@ -191,7 +192,7 @@ async fn run_live(
     let merge = task
         .output
         .merged()
-        .map(|(_, container)| (dir.record().streams(), container));
+        .map(|(_, container)| (resolved.streams(), container));
     let mut recording = live::record(ctx, resolved.tracks, options, merge).await?;
     fetcher
         .verify(&task.progress, |id, result, _| {
@@ -242,6 +243,7 @@ async fn run_vod(
         url_digest: url_digest(&task.request.source.url),
         selection,
         audio_only: task.request.audio_only,
+        audio_streams: resolved.audio_streams,
         kind: RecordKind::Vod {
             plan_digest: planner(0)?.digest(),
         },

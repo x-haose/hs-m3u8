@@ -47,7 +47,7 @@ variants! {
             /// 流的种类
             kind: StreamKind,
         },
-        /// 流的种类与第 0 组不同
+        /// 流的种类、数量或音频语言与第 0 组不同
         #[pyo3(constructor = (*, group, track))]
         LayoutChanged {
             /// 第几个不连续段组
@@ -80,7 +80,7 @@ variants! {
             /// 流的种类
             kind: StreamKind,
         },
-        /// TS 的一条轨在这一组里换了要取的那一路的 PID（PMT 更新后原来那路不再列出）
+        /// TS 的节目表在组内撤掉了所选的 PID，或全选时中途出现了新音频流
         #[pyo3(constructor = (*, group, track, kind))]
         StreamChangedInGroup {
             /// 第几个不连续段组

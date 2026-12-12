@@ -83,9 +83,8 @@ variants! {
 }
 
 variants! {
-    /// 取哪些音频。`Default`、`Language`、`All`、`PreferLanguages`、`PreferFirstLanguage` 在变体没有引用音频组时不起作
-    /// 用（用变体里混着的音频）；变体引用的组在主播放列表里一条也没有时，`Default`、`All`、`PreferLanguages`、
-    /// `PreferFirstLanguage` 同样用混着的，点名的（`Language`、`Index`、`Matching`、`These`）报找不到。`Language(x)`、
+    /// 没有音频组时使用变体内的音频，默认取第一路，`All` 取全部，`Muxed` 按音频流序号选一路。
+    /// 引用的组在主播放列表里一条也没有时，点名的（`Language`、`Index`、`Matching`、`These`）报找不到。`Language(x)`、
     /// `Index(i)`、`Matching(k)` 与只有同一项的 `These((RenditionChoice 的同一项,))` 选出的音频相同，任务目录记的选轨偏
     /// 好也相同（同一个任务目录可以换着用），只是两者 `==` 不相等。
     pub enum AudioChoice {
@@ -110,7 +109,12 @@ variants! {
         },
         /// 一个也不要：只取视频，变体里混着的音频也不要
         Off {},
-        /// 组里全部，按出现顺序各成一条音轨
+        /// 只取变体内指定的一路音频，不选独立音频。合并时序号越界抛 `SelectError`
+        Muxed {
+            /// 按输入顺序只数音频，从 0 起
+            index: Count<usize>,
+        },
+        /// 组里全部，各输入内的音频也全部保留，按出现顺序各成一条音轨
         All {},
         /// 组里语言是其中任一种的都要，按出现顺序各成一条音轨；一条也没有时同 `Default`。`zh` 也匹配 `zh-Hans`（反过来
         /// 不匹配）与同一种语言的别的代码 `chi`、`zho`；不分大小写。至少一项
@@ -355,6 +359,7 @@ impl Preference {
                         key.to_core(),
                     )])
                 }
+                AudioChoice::Muxed { index } => core::hls::Renditions::Muxed(index.0),
                 AudioChoice::Off {} => core::hls::Renditions::None,
                 AudioChoice::All {} => core::hls::Renditions::All,
                 AudioChoice::PreferLanguages { languages } => {

@@ -1110,6 +1110,7 @@ mod tests {
             url_digest: "u".into(),
             selection: None,
             audio_only: false,
+            audio_streams: crate::selection::AudioStreams::First,
             kind: RecordKind::Live,
         };
         let job = encode_hls(&record, &[]);

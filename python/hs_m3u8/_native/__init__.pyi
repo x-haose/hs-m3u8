@@ -127,9 +127,8 @@ __all__ = [
 
 class AudioChoice:
     r"""
-    取哪些音频。`Default`、`Language`、`All`、`PreferLanguages`、`PreferFirstLanguage` 在变体没有引用音频组时不起作
-    用（用变体里混着的音频）；变体引用的组在主播放列表里一条也没有时，`Default`、`All`、`PreferLanguages`、
-    `PreferFirstLanguage` 同样用混着的，点名的（`Language`、`Index`、`Matching`、`These`）报找不到。`Language(x)`、
+    没有音频组时使用变体内的音频，默认取第一路，`All` 取全部，`Muxed` 按音频流序号选一路。
+    引用的组在主播放列表里一条也没有时，点名的（`Language`、`Index`、`Matching`、`These`）报找不到。`Language(x)`、
     `Index(i)`、`Matching(k)` 与只有同一项的 `These((RenditionChoice 的同一项,))` 选出的音频相同，任务目录记的选轨偏
     好也相同（同一个任务目录可以换着用），只是两者 `==` 不相等。
     """
@@ -192,9 +191,22 @@ class AudioChoice:
         def __new__(cls) -> AudioChoice.Off: ...
     
     @typing.final
+    class Muxed(AudioChoice):
+        r"""
+        只取变体内指定的一路音频，不选独立音频。合并时序号越界抛 `SelectError`
+        """
+        __match_args__ = ("index",)
+        @property
+        def index(self) -> builtins.int:
+            r"""
+            按输入顺序只数音频，从 0 起
+            """
+        def __new__(cls, index: builtins.int) -> AudioChoice.Muxed: ...
+    
+    @typing.final
     class All(AudioChoice):
         r"""
-        组里全部，按出现顺序各成一条音轨
+        组里全部，各输入内的音频也全部保留，按出现顺序各成一条音轨
         """
         __match_args__ = ()
         def __new__(cls) -> AudioChoice.All: ...
@@ -1931,7 +1943,7 @@ class MediaReport:
     @property
     def unused(self) -> builtins.tuple[UnusedStream, ...]:
         r"""
-        输入里没进输出的音视频流：一条轨里要取的那类流有几路时（如 TS 里带几种语言的音频），第一路之后的。同一条轨
+        输入里没进输出的音视频流：一条轨里要取的那类流有几路时（如 TS 里带几种语言的音频），未选中的。同一条轨
         各组里同一路只列第一次出现的；没要的那类流（如只要视频时变体里混着的音频）不列
         """
     @property
@@ -2201,7 +2213,7 @@ class Mp4Unsupported:
     @typing.final
     class LayoutChanged(Mp4Unsupported):
         r"""
-        流的种类与第 0 组不同
+        流的种类、数量或音频语言与第 0 组不同
         """
         __match_args__ = ("group", "track",)
         @property
@@ -2276,7 +2288,7 @@ class Mp4Unsupported:
     @typing.final
     class StreamChangedInGroup(Mp4Unsupported):
         r"""
-        TS 的一条轨在这一组里换了要取的那一路的 PID（PMT 更新后原来那路不再列出）
+        TS 的节目表在组内撤掉了所选的 PID，或全选时中途出现了新音频流
         """
         __match_args__ = ("group", "track", "kind",)
         @property
@@ -2780,7 +2792,7 @@ class Preference:
         选哪个变体
         """
     @property
-    def audio(self) -> AudioChoice.Default | AudioChoice.Language | AudioChoice.Index | AudioChoice.Matching | AudioChoice.Off | AudioChoice.All | AudioChoice.PreferLanguages | AudioChoice.PreferFirstLanguage | AudioChoice.These:
+    def audio(self) -> AudioChoice.Default | AudioChoice.Language | AudioChoice.Index | AudioChoice.Matching | AudioChoice.Off | AudioChoice.Muxed | AudioChoice.All | AudioChoice.PreferLanguages | AudioChoice.PreferFirstLanguage | AudioChoice.These:
         r"""
         取哪些音频
         """
@@ -3521,7 +3533,7 @@ class SelectFailure:
     @typing.final
     class AudioIndexOutOfRange(SelectFailure):
         r"""
-        `AudioChoice.Index` 的下标超出范围
+        `AudioChoice.Index` 或 `AudioChoice.Muxed` 的下标超出范围
         """
         __match_args__ = ("index", "count",)
         @property
@@ -3532,7 +3544,7 @@ class SelectFailure:
         @property
         def count(self) -> builtins.int:
             r"""
-            音频 rendition 的个数
+            按选法数清单里的音频条目或输入里的音频流
             """
         def __new__(cls, *, index: builtins.int, count: builtins.int) -> SelectFailure.AudioIndexOutOfRange: ...
     

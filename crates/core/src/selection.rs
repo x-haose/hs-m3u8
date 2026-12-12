@@ -2,8 +2,8 @@
 //! 影响；本地 HLS 的主播放列表与合并文件里各轨的标注按其中的属性写（只合并时只有它可用）。
 
 use hs_m3u8_hls::{
-    CodecKind, MasterPlaylist, RenditionKey, RenditionKind, Resolution, SelectedRendition,
-    Selection, VariantKey, codec_family,
+    CodecKind, MasterPlaylist, RenditionKey, RenditionKind, Renditions, Resolution,
+    SelectedRendition, Selection, VariantKey, codec_family,
 };
 use hs_m3u8_remux::{Label, Streams};
 
@@ -176,7 +176,54 @@ impl RenditionRecord {
     }
 }
 
-/// 各轨的取流方式：第 0 条轨为变体，用混着的音频时全取、否则只取视频（变体里混着的音频不用，与播放器一致）；其后各条
+/// 每条下载轨内的音频选择。独立音频已在清单里选好；只有全选时才取独立轨内的多路音频。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum AudioStreams {
+    First,
+    All,
+    Index(usize),
+    Off,
+}
+
+impl From<&Renditions> for AudioStreams {
+    fn from(choice: &Renditions) -> Self {
+        match choice {
+            Renditions::All => Self::All,
+            Renditions::Muxed(index) => Self::Index(*index),
+            Renditions::None => Self::Off,
+            Renditions::Default
+            | Renditions::These(_)
+            | Renditions::Languages(_)
+            | Renditions::FirstLanguage(_) => Self::First,
+        }
+    }
+}
+
+impl AudioStreams {
+    pub(crate) fn streams(
+        self,
+        selection: Option<&SelectionRecord>,
+        audio_only: bool,
+    ) -> Vec<Streams> {
+        track_streams(selection, audio_only)
+            .into_iter()
+            .map(|track| match (self, track) {
+                (Self::All, Streams::All | Streams::Audio) => Streams::AllAudio {
+                    video: track == Streams::All,
+                },
+                (Self::Index(index), Streams::All | Streams::Audio) => Streams::AudioIndex {
+                    video: track == Streams::All,
+                    index,
+                },
+                (Self::Off, Streams::All) => Streams::Video,
+                _ => track,
+            })
+            .collect()
+    }
+}
+
+/// 下载轨的布局，独立于轨内的音频选择。第 0 条轨为变体，用混着的音频时取音视频、否则只取视频。其后各条
 /// 独立音频只取音频，各条字幕为字幕轨。来源本身是媒体播放列表时 `selection` 为 None，只有一条轨，全取。`audio_only`（见
 /// [`crate::JobRequest::audio_only`]）时变体只取混着的音频，不用它时没有变体这条轨。
 pub(crate) fn track_streams(selection: Option<&SelectionRecord>, audio_only: bool) -> Vec<Streams> {
