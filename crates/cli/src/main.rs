@@ -2,6 +2,8 @@ mod args;
 mod metadata;
 mod report;
 mod request;
+mod terminal;
+mod tracks;
 
 use std::io::{self, Write};
 use std::path::Path;
@@ -51,6 +53,10 @@ fn progress(json: bool, p: &hs_m3u8_core::Progress) -> Result<()> {
 #[derive(Default)]
 struct Run {
     json: bool,
+    tty: bool,
+    summary: Option<String>,
+    work: Option<std::path::PathBuf>,
+    snapshot: Option<hs_m3u8_core::Progress>,
     incomplete: Option<hs_m3u8_core::Clip>,
     completed: Option<Value>,
 }
@@ -85,12 +91,13 @@ async fn supervise(job: Job, record: bool) -> Result<hs_m3u8_core::Output> {
 }
 
 impl Run {
-    async fn wait(&mut self, job: Job, record: bool) -> Result<Value> {
+    async fn wait(&mut self, job: Job, record: bool, export: bool) -> Result<Value> {
         let control = job.control();
         let updates = control.progress();
         let mut wait = tokio::spawn(supervise(job, record));
         let mut interval = tokio::time::interval(Duration::from_millis(250));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut display = terminal::Display::default();
         let mut write_error = None;
         let result = loop {
             tokio::select! {
@@ -98,7 +105,8 @@ impl Run {
                 result = &mut wait => break result,
                 _ = interval.tick() => {
                     let snapshot = updates.borrow().clone();
-                    if let Err(error) = progress(self.json, &snapshot) {
+                    let update=if self.tty {display.show(&control,&snapshot,record,export)}else{progress(self.json,&snapshot)};
+                    if let Err(error) = update {
                         write_error = Some(error);
                         control.cancel();
                         break wait.await;
@@ -108,11 +116,27 @@ impl Run {
         }
         .expect("任务控制线程不应异常终止");
         self.incomplete = control.incomplete_range();
+        if self.tty {
+            let snapshot = updates.borrow().clone();
+            if write_error.is_none() {
+                write_error = display
+                    .show(&control, &snapshot, record, export)
+                    .and_then(|()| display.finish())
+                    .err();
+            }
+            self.snapshot = Some(snapshot);
+        }
         match (result, write_error) {
-            (Ok(out), None) => Ok(report::output(&out)),
-            (Ok(out), Some(e)) => {
-                self.completed = Some(report::output(&out));
-                Err(e)
+            (Ok(out), err) => {
+                let value = report::output(&out);
+                self.completed = Some(value.clone());
+                if self.tty {
+                    self.summary = Some(terminal::summary(&out)?);
+                }
+                match err {
+                    None => Ok(value),
+                    Some(e) => Err(e),
+                }
             }
             (Err(Error::Cancelled), Some(e)) => Err(e),
             (Err(failure), _) => Err(failure),
@@ -125,15 +149,23 @@ impl Run {
         task: request::Task,
         record: bool,
     ) -> Result<Value> {
+        let export = matches!(task, request::Task::Export(_));
         let job = match task {
-            request::Task::Probe(probe) => return Ok(report::probe(&probe)),
+            request::Task::Probe(probe) => {
+                if self.tty {
+                    self.summary = Some(tracks::probe(&probe));
+                }
+                let value = report::probe(&probe);
+                self.completed = Some(value.clone());
+                return Ok(value);
+            }
             request::Task::Export(output) => engine.merge_recorded(*output)?,
             request::Task::Download(req, base) if req.source.url.scheme() == "file" => {
                 engine.start_local(*req, base)?
             }
             request::Task::Download(req, _) => engine.start(*req)?,
         };
-        self.wait(job, record).await
+        self.wait(job, record, export).await
     }
 
     async fn execute(&mut self) -> Result<()> {
@@ -147,7 +179,16 @@ impl Run {
         if args.command == "completions" {
             return stdout(args.completions());
         }
-        let engine = Engine::new(Engine::DEFAULT_MAX_REQUESTS);
+        self.tty &= !self.json;
+        if args.has("interactive") && !self.tty {
+            return Err(invalid(
+                "--interactive 需要标准输入、输出和错误均连接终端。脚本请使用 --audio、--variant 和 --subtitles。",
+            ));
+        }
+        let mut engine = Engine::new(Engine::DEFAULT_MAX_REQUESTS);
+        if self.tty {
+            engine = engine.with_track_info();
+        }
         let task = tokio::select! {
             biased;
             signal = tokio::signal::ctrl_c() => {
@@ -161,19 +202,23 @@ impl Run {
             request::Task::Export(out) => Some(out.as_ref()),
             request::Task::Download(req, _) => Some(&req.output),
         };
+        if self.tty {
+            self.work = output
+                .map(hs_m3u8_core::OutputOptions::resolved_work_dir)
+                .transpose()?;
+        }
         let metadata = args
             .get("metadata")
             .map(|p| metadata::Metadata::prepare(p, output))
             .transpose()?;
         let result = self.run_task(&engine, task, args.command == "record").await;
-        if let Ok(value) = &result {
-            self.completed = Some(value.clone());
-        }
         let value = match metadata {
             Some(file) => file.finish(result)?,
             None => result?,
         };
-        if self.json {
+        if let Some(text) = &self.summary {
+            stdout(text)
+        } else if self.json {
             stdout(value)
         } else {
             stdout(format_args!("{value:#}"))
@@ -183,7 +228,10 @@ impl Run {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let mut run = Run::default();
+    let mut run = Run {
+        tty: terminal::enabled(),
+        ..Run::default()
+    };
     if let Err(error) = run.execute().await {
         let (code, mut event) = report::failure(&error, run.incomplete);
         if let Some(value) = run.completed {
@@ -191,6 +239,15 @@ async fn main() -> ExitCode {
         }
         let emitted = if run.json {
             stdout(&event)
+        } else if run.tty {
+            stderr(terminal::failure(
+                &error,
+                &event,
+                run.incomplete,
+                run.work.as_deref(),
+                run.snapshot.as_ref(),
+                run.summary.as_deref(),
+            ))
         } else {
             stderr(format_args!("{event:#}"))
         };

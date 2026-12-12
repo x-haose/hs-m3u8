@@ -97,7 +97,9 @@ fn automatic(url: &Url, base: Option<&Url>) -> String {
     let name = if clean.is_empty() { "video" } else { clean };
     let mut hash = Sha256::new();
     for u in std::iter::once(url).chain(base) {
-        if let Ok(path) = u.to_file_path() {
+        if u.scheme() == "file"
+            && let Ok(path) = u.to_file_path()
+        {
             hash.update(path.as_os_str().as_encoded_bytes());
         } else {
             let mut u = u.clone();
@@ -386,8 +388,8 @@ impl Args {
             return Err(invalid("--base-url 仅适用于本地清单"));
         }
         let expanded;
-        if self.command == "probe" || self.has("template") {
-            if name.is_some() {
+        if self.command == "probe" || self.has("template") || self.has("interactive") {
+            if self.has("template") && name.is_some() {
                 return Err(invalid("--template 与 -o 冲突"));
             }
             let probe = if local {
@@ -395,14 +397,17 @@ impl Args {
             } else {
                 engine.probe(&s).await?
             };
-            let Some(pattern) = self.get("template") else {
+            if self.has("interactive") {
+                s.preference = crate::tracks::choose(&probe, self.has("audio-only")).await?;
+            } else if let Some(pattern) = self.get("template") {
+                let master = probe
+                    .master
+                    .ok_or_else(|| invalid("命名模板需要主清单中的轨道信息"))?;
+                expanded = expand(pattern, &master.selected, &mut s)?;
+                name = Some(&expanded);
+            } else {
                 return Ok(Task::Probe(Box::new(probe)));
-            };
-            let master = probe
-                .master
-                .ok_or_else(|| invalid("命名模板需要主清单中的轨道信息"))?;
-            expanded = expand(pattern, &master.selected, &mut s)?;
-            name = Some(&expanded);
+            }
         }
         let generated;
         if name.is_none() && !self.has("hls") {

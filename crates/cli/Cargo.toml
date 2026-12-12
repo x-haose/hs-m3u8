@@ -21,7 +21,7 @@ serde_json.workspace = true
 sha2.workspace = true
 strsim.workspace = true
 terminal_size.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "time"] }
 unicode-width.workspace = true
 
 [dev-dependencies]

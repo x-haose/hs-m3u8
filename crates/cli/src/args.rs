@@ -213,6 +213,13 @@ const OPTIONS: &[(&str, &str, &str, &str, &str)] = &[
         "Do not embed subtitles",
     ),
     (
+        "interactive",
+        "",
+        JOB,
+        "终端键盘选轨，q 取消，不能与选轨规则、模板或 --json 同用",
+        "Terminal track picker, q to cancel. Excludes selection rules, templates and --json",
+    ),
+    (
         "concurrency",
         "N",
         JOB,
@@ -435,6 +442,7 @@ pub fn parse(json: &mut bool) -> Result<Args> {
         None => Options::new(),
     };
     options.extend(explicit);
+    *json = options.contains_key("json");
     let mut values = positional.into_iter();
     let mut command = values.next().unwrap_or_default();
     let mut input = values.next();
@@ -486,6 +494,21 @@ pub fn parse(json: &mut bool) -> Result<Args> {
         if !spec(name)?.1.split_whitespace().any(|s| s == args.command) {
             return Err(invalid(format!("{} 不接受 --{name}", args.command)));
         }
+    }
+    if args.has("interactive")
+        && let Some(name) = [
+            "json",
+            "variant",
+            "max-height",
+            "compatible",
+            "audio",
+            "subtitles",
+            "template",
+        ]
+        .into_iter()
+        .find(|name| args.has(name))
+    {
+        return Err(invalid(format!("--interactive 与 --{name} 互斥")));
     }
     Ok(args)
 }

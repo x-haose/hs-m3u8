@@ -3,15 +3,22 @@
 import asyncio
 import json
 import os
+import select
 import signal
 import subprocess
+import sys
+import time
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
 from conftest import Server
 from test_streaming import SAMPLES, check_tone, download, frames, request, serve
+
+if TYPE_CHECKING or sys.platform != "win32":
+    import pty
+    import termios
 
 CLI = Path(__file__).resolve().parents[2] / "target/debug" / ("hs-m3u8.exe" if os.name == "nt" else "hs-m3u8")
 
@@ -282,3 +289,92 @@ def test_local_shortcuts(tmp_path: Path) -> None:
     assert "--speed-limit" in run("download", source, "--speeed-limit", "1M", code=2)["message"]
     assert "download" in run("donwload", source, code=2)["message"]
     assert run("probe", source, "--subtitles", "none", "--audio", "zh")["master"]["selected"]["audio"][0]["index"] == 1
+
+
+if sys.platform != "win32":
+
+    def _terminal(args: list[str | Path], action: str, output: Path) -> tuple[int, str]:
+        master_fd, slave = pty.openpty()
+        try:
+            termios.tcsetwinsize(slave, (24, 32))
+            before = termios.tcgetattr(slave)
+            log = bytearray()
+            with subprocess.Popen(
+                [CLI, *args, "-o", output],
+                stdin=slave,
+                stdout=slave,
+                stderr=slave,
+                env={**os.environ, "TERM": "xterm", "NO_COLOR": "1"},
+            ) as proc:
+                try:
+                    deadline = time.monotonic() + 10
+                    sent = False
+                    while time.monotonic() < deadline:
+                        if select.select([master_fd], [], [], 0.1)[0]:
+                            log.extend(os.read(master_fd, 65536))
+                        elif proc.poll() is not None:
+                            break
+                        if not sent and "q 取消".encode() in log:
+                            sent = True
+                            if action == "interrupt":
+                                proc.send_signal(signal.SIGINT)
+                            else:
+                                keys = {"choose": b"5\n0\n1,0\n", "quit": b"q\n", "changed": b"0\n\n"}[action]
+                                assert os.write(master_fd, keys) == len(keys)
+                    assert proc.poll() is not None, log.decode()
+                    assert termios.tcgetattr(slave) == before
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+        finally:
+            os.close(master_fd)
+            os.close(slave)
+        return proc.returncode, log.decode()
+
+    @pytest.mark.parametrize("action", ["choose", "interrupt", "quit", "changed", "gap"])
+    def test_terminal(server: Server, tmp_path: Path, action: str) -> None:
+        serve(server)
+        output = tmp_path / "画面.mkv"
+        playlist = (SAMPLES / "list.m3u8").read_text()
+        args: list[str | Path] = [SAMPLES / "dash/test.mpd", "--interactive"]
+        if action == "changed":
+            master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=500000\nlist.m3u8\n"
+            server.put("master.m3u8", playlist, first=master.encode())
+            args = [server.url("master.m3u8"), "--interactive"]
+        if action == "gap":
+            server.put("gap.m3u8", playlist.replace("seg2.ts", "#EXT-X-GAP\nseg2.ts"))
+            args = [server.url("gap.m3u8"), "--speed-limit", "400K"]
+        code, text = _terminal(args, action, output)
+        assert "\x1b" not in text
+        if action in {"quit", "interrupt"}:
+            assert code == 130, text
+            assert not output.exists()
+        elif action == "changed":
+            assert code == 2, text
+            assert not output.exists()
+        elif action == "gap":
+            assert code == 0, text
+            assert "缺口  会话 0 轨道 0 序号 2–2" in text
+            assert "KiB/s" in text
+            assert "\r下载" in text
+        else:
+            assert code == 0, text
+            assert "变体编号无效" in text
+            assert "画面.mkv" in text
+            assert "zho" in text
+            check_tone(output, 0, 800)
+            check_tone(output, 1, 400)
+
+
+def test_pipe_never_prompts(tmp_path: Path) -> None:
+    source = SAMPLES / "dash/test.mpd"
+    assert run(source, "--interactive", code=2)["kind"] == "invalid_input"
+    rejected = subprocess.run(
+        [CLI, source, "--interactive"], input=b"0\n1\n", capture_output=True, timeout=5, check=False, cwd=tmp_path
+    )
+    assert rejected.returncode == 2
+    assert not rejected.stdout
+    assert json.loads(rejected.stderr)["kind"] == "invalid_input"
+    result = subprocess.run([CLI, source], input=b"q\n", capture_output=True, timeout=5, check=True, cwd=tmp_path)
+    assert json.loads(result.stdout)["type"] == "result"
+    assert not set(b"\r\x1b").intersection(result.stderr)
