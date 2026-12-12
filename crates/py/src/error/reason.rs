@@ -25,6 +25,9 @@ variants! {
     /// 按选轨偏好选不出轨的原因。与 1.0 音频的几种对应的字幕的几种按种类分名（`Subtitle…`），音频与字幕都会有的新加的
     /// 带 `kind`（`Duplicate`）。
     pub enum SelectFailure {
+        /// 硬条件未命中。候选含清单序号和拒绝原因。
+        #[pyo3(constructor = (*, kind, candidates))]
+        Unmatched {kind:String, candidates:Seq<String>},
         /// 主播放列表里没有变体
         NoVariants {},
         /// `VariantChoice.Index` 的下标超出范围
@@ -460,6 +463,10 @@ impl From<core::hls::SelectError> for SelectFailure {
     fn from(error: core::hls::SelectError) -> Self {
         use core::hls::SelectError as E;
         match error {
+            E::Unmatched { kind, candidates } => SelectFailure::Unmatched {
+                kind,
+                candidates: Seq(candidates),
+            },
             E::NoVariants => SelectFailure::NoVariants {},
             E::VariantIndexOutOfRange { index, count } => {
                 SelectFailure::VariantIndexOutOfRange { index, count }

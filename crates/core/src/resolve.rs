@@ -1,5 +1,7 @@
 //! 解析来源：拉取播放列表；是主播放列表时选轨，再拉取所选变体、音频与字幕 rendition 的媒体播放列表。
 
+use crate::rules::{Durations, duration};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use futures_util::StreamExt;
@@ -103,12 +105,34 @@ pub(crate) async fn list_tracks(
         &cancel,
     )
     .await?;
-    let playlist = match first {
-        Manifest::Hls(Playlist::Media(_)) => return Ok(None),
-        Manifest::Hls(Playlist::Master(master)) => master,
-        Manifest::Dash(p) => p.master,
+    let (playlist, dash) = match first {
+        Manifest::Hls(Playlist::Media(media)) => {
+            source.rules.single(&media)?;
+            return Ok(None);
+        }
+        Manifest::Hls(Playlist::Master(master)) => {
+            source.rules.hls()?;
+            if source.rules.needs_duration() {
+                return Err(Error::InvalidInput(
+                    "HLS 时长条件需要读取子清单，请使用 probe".into(),
+                ));
+            }
+            (master, None)
+        }
+        Manifest::Dash(p) => {
+            let p = source.rules.dash(*p)?;
+            (p.master.clone(), Some(p))
+        }
     };
-    let selection = hls::select(&playlist, &with_language_aliases(&source.preference))?;
+    let durations = Durations::new(dash.as_ref());
+    let selection = source.rules.choose(
+        &playlist,
+        &with_language_aliases(&source.preference),
+        &durations,
+    )?;
+    if let Some(p) = dash.as_ref() {
+        source.rules.check_parts(p, &selection, &durations)?;
+    }
     let record = SelectionRecord::of(&selection, &playlist);
     Ok(Some(crate::MasterInfo::of(&Chosen {
         playlist,
@@ -138,7 +162,7 @@ pub(crate) async fn resolve(
 /// 字幕：开始任务时（[`SubtitleScope::Selected`]）选到的拉不到或播放列表不能用，报那次的错误（外部故障如实上抛）；格式不
 /// 支持（见 [`subtitle_format`]）时，点名的（[`Renditions::These`]）与记录里的报 [`Unsupported::SubtitleFormat`]，自动选到
 /// 的（[`Renditions::Default`]、[`Renditions::All`]）去掉，记在 [`Chosen::skipped_subtitles`]。探测时
-/// （[`SubtitleScope::Group`]）字幕的问题都不让探测失败：选到而读不了或格式不支持的（点名的也是）去掉、记下；能不能下都记
+/// （[`SubtitleScope::Group`]）高级规则选中的字幕失败时返回原错误，其余字幕的问题不让探测失败：选到而读不了或格式不支持的（点名的也是）去掉、记下；能不能下都记
 /// 在 [`Chosen::subtitle_support`]。
 pub(crate) async fn resolve_playlist(
     http: &Http,
@@ -154,10 +178,12 @@ pub(crate) async fn resolve_playlist(
         http,
         hooks: &source.hooks,
         manifest: None,
+        cache: HashMap::new(),
         cancel,
     };
-    let master = match first {
+    let (master, dash) = match first {
         Manifest::Hls(Playlist::Media(playlist)) => {
+            source.rules.single(&playlist)?;
             if recorded.is_none()
                 && matches!(source.preference.variant, hls::VariantChoice::Matching(_))
             {
@@ -174,23 +200,52 @@ pub(crate) async fn resolve_playlist(
                 audio_streams,
             }));
         }
-        Manifest::Hls(Playlist::Master(master)) => master,
+        Manifest::Hls(Playlist::Master(master)) => {
+            source.rules.hls()?;
+            (master, None)
+        }
         Manifest::Dash(presentation) => {
-            let master = presentation.master.clone();
-            reader.manifest = Some(SharedManifest::new(*presentation));
-            master
+            let p = source.rules.dash(*presentation)?;
+            (p.master.clone(), Some(p))
         }
     };
-    let (mut selection, explicit) = match recorded {
+    let previous = match recorded {
         Some(record) => match record.find(&master, audio_only) {
-            Some(selection) => (selection, true),
+            Some(s) => Some(s),
             None => return Ok(None),
         },
-        None => (
-            hls::select(&master, &with_language_aliases(&source.preference))?,
-            matches!(source.preference.subtitles, Renditions::These(_)),
-        ),
+        None => None,
     };
+    let mut durations = Durations::new(dash.as_ref());
+    if dash.is_none() && source.rules.needs_duration() {
+        for url in source.rules.duration_urls(&master, previous.as_ref()) {
+            if !reader.cache.contains_key(&url) {
+                let track = reader.read(&url).await?;
+                if let Some(us) = duration(&track.playlist) {
+                    durations.hls.insert(url.clone(), us);
+                }
+                reader.cache.insert(url, track);
+            }
+        }
+    }
+    let mut selection = match previous {
+        Some(s) => {
+            source.rules.verify(&master, &s, &durations)?;
+            s
+        }
+        None => source.rules.choose(
+            &master,
+            &with_language_aliases(&source.preference),
+            &durations,
+        )?,
+    };
+    if let Some(p) = dash {
+        source.rules.check_parts(&p, &selection, &durations)?;
+        reader.manifest = Some(SharedManifest::new(p));
+    }
+    let strict = source.rules.subtitles.is_some();
+    let explicit =
+        strict || recorded.is_some() || matches!(source.preference.subtitles, Renditions::These(_));
     let mut tracks = Vec::new();
     let variant = (!audio_only || selection.muxed_audio).then_some(&selection.variant.uri);
     for url in variant
@@ -212,9 +267,11 @@ pub(crate) async fn resolve_playlist(
                     kept.push(subtitle.index);
                     tracks.push(track);
                 }
-                (Err(Some(error)), _) if scope == SubtitleScope::Selected => return Err(error),
+                (Err(Some(error)), _) if strict || scope == SubtitleScope::Selected => {
+                    return Err(error);
+                }
                 (Err(_), SubtitleSupport::Unsupported(format))
-                    if explicit && scope == SubtitleScope::Selected =>
+                    if strict || explicit && scope == SubtitleScope::Selected =>
                 {
                     return Err(Error::Unsupported(Unsupported::SubtitleFormat {
                         url: Box::new(subtitle.url),
@@ -251,11 +308,15 @@ struct TrackReader<'a> {
     hooks: &'a Arc<dyn Hooks>,
     /// 来源是 DASH 时为它：各轨都在这一份里；HLS 的各有媒体播放列表，要另拉
     manifest: Option<Arc<SharedManifest>>,
+    cache: HashMap<Url, ResolvedTrack>,
     cancel: &'a CancellationToken,
 }
 
 impl TrackReader<'_> {
     async fn read(&self, url: &Url) -> Result<ResolvedTrack, Error> {
+        if let Some(track) = self.cache.get(url) {
+            return Ok(track.clone());
+        }
         let (dash, playlist) = match &self.manifest {
             Some(manifest) => {
                 let (track, playlist) = manifest.read(self.http, url, self.cancel).await?;

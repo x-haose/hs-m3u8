@@ -28,6 +28,8 @@ pub struct Source {
     /// 新探测后再 `choice()` 得到的身份可能不同（来源没写稳定 ID 时身份含码率等属性），选的仍是同一内容时用
     /// [`JobRequest::reselect`]。按语言选的（`Languages`、`FirstLanguage`）还认同一种语言的别的代码：`zh` 也匹配 `chi`、`zho`
     pub preference: hls::Preference,
+    /// 高级选轨。硬条件在续传找回原轨后仍须满足。
+    pub rules: crate::TrackRules,
     pub http: HttpOptions,
     pub hooks: Arc<dyn Hooks>,
 }
@@ -37,6 +39,7 @@ impl Source {
         Source {
             url,
             preference: hls::Preference::default(),
+            rules: crate::TrackRules::default(),
             http: HttpOptions::default(),
             hooks: Arc::new(NoHooks),
         }
@@ -59,6 +62,7 @@ impl Source {
             ));
         }
         Self::check_preference(&self.preference)?;
+        self.rules.validate(&self.preference)?;
         self.http.validate()
     }
 
@@ -298,7 +302,9 @@ impl JobRequest {
                 ));
             }
         }
-        if self.source.preference.subtitles != hls::Renditions::None {
+        if self.source.rules.subtitles.is_some()
+            || self.source.preference.subtitles != hls::Renditions::None
+        {
             output.require_subtitle_use()?;
         }
         Ok(output)

@@ -125,6 +125,11 @@ pub struct SelectedRendition {
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SelectError {
+    #[error("没有符合条件的{kind}。候选及原因：{}", .candidates.join("；"))]
+    Unmatched {
+        kind: String,
+        candidates: Vec<String>,
+    },
     #[error("主播放列表里没有变体")]
     NoVariants,
     #[error("变体下标 {index} 超出范围（共 {count} 个）")]

@@ -58,7 +58,7 @@ pub(crate) async fn run(
         info,
     };
     let (request, root) = (&task.request, &task.output.work_dir);
-    let preference = preference_digest(&request.source.preference);
+    let preference = preference_digest(&request.source);
     // 任务目录里有可续的记录时，选轨偏好不符在联网之前就报（WorkDir::open 加锁后照样核对）；相符时按记录的选轨找回同一
     // 条轨（重新选轨时两样都不做，按这次的偏好选）。记录的是直播且请求开启了直播时按直播继续，即使播放列表已出现
     // ENDLIST（中断期间直播结束了）。没开启直播时按点播运行，由 WorkDir::open 报类型不符；记录的是文件任务时同样由它

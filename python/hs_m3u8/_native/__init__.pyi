@@ -3453,7 +3453,7 @@ class SelectError(RequestError):
     选轨偏好与来源不符。
     """
     @property
-    def reason(self) -> SelectFailure.NoVariants | SelectFailure.VariantIndexOutOfRange | SelectFailure.VariantNotFound | SelectFailure.AudioLanguageNotFound | SelectFailure.AudioIndexOutOfRange | SelectFailure.AudioNotFound | SelectFailure.NotVariantAudio | SelectFailure.SubtitleLanguageNotFound | SelectFailure.SubtitleIndexOutOfRange | SelectFailure.SubtitleNotFound | SelectFailure.NotVariantSubtitle | SelectFailure.NoSubtitleGroup | SelectFailure.Duplicate | SelectFailure.SubtitleWithoutUri:
+    def reason(self) -> SelectFailure.Unmatched | SelectFailure.NoVariants | SelectFailure.VariantIndexOutOfRange | SelectFailure.VariantNotFound | SelectFailure.AudioLanguageNotFound | SelectFailure.AudioIndexOutOfRange | SelectFailure.AudioNotFound | SelectFailure.NotVariantAudio | SelectFailure.SubtitleLanguageNotFound | SelectFailure.SubtitleIndexOutOfRange | SelectFailure.SubtitleNotFound | SelectFailure.NotVariantSubtitle | SelectFailure.NoSubtitleGroup | SelectFailure.Duplicate | SelectFailure.SubtitleWithoutUri:
         r"""
         选不出的原因
         """
@@ -3473,6 +3473,18 @@ class SelectFailure:
     带 `kind`（`Duplicate`）。
     """
     def __repr__(self) -> builtins.str: ...
+    @typing.final
+    class Unmatched(SelectFailure):
+        r"""
+        硬条件未命中。候选含清单序号和拒绝原因。
+        """
+        __match_args__ = ("kind", "candidates",)
+        @property
+        def kind(self) -> builtins.str: ...
+        @property
+        def candidates(self) -> builtins.tuple[builtins.str, ...]: ...
+        def __new__(cls, *, kind: builtins.str, candidates: collections.abc.Sequence[builtins.str]) -> SelectFailure.Unmatched: ...
+    
     @typing.final
     class NoVariants(SelectFailure):
         r"""

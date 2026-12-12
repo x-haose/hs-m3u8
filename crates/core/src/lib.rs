@@ -55,6 +55,7 @@ mod recheck;
 mod report;
 mod request;
 mod resolve;
+mod rules;
 #[cfg(test)]
 mod scratch;
 mod selection;
@@ -104,6 +105,7 @@ pub use request::{
     Body, Call, HttpOptions, JobRequest, KeyOverride, LiveOptions, LiveStart, Method, Proxy,
     RetryPolicy, Source, Timeouts, check_option_header,
 };
+pub use rules::{Compare, Condition, Role, Take, TrackRule, TrackRules};
 pub use tokio_util::sync::CancellationToken;
 pub use url::Url;
 
@@ -241,7 +243,7 @@ impl Engine {
         probe::probe(&http, &source).await
     }
 
-    /// 只读入口清单，列出声明的候选和按偏好选中的轨道。单层清单返回 None。
+    /// 只读入口清单，列出声明的候选和按偏好选中的轨道。单层清单返回 None。HLS 主清单无法列出时长，带时长规则时请用 probe。
     /// 不访问子清单，不核实字幕格式。可在默认画质不可用时选择其他变体。
     pub async fn list_tracks(&self, source: &Source) -> Result<Option<MasterInfo>, Error> {
         source.validate()?;

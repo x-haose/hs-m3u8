@@ -25,12 +25,13 @@ use crate::{JobType, WorkDirProblem};
 /// 音频 0 或 1 条、没有字幕、没有音频时用变体里混着的、标志都为假），任务目录里轨道按变体、各音频、各字幕排；17 加了
 /// `audio_only`（16 及以前的读作假），其余与 16 相同；18 的字幕轨可以有 init 段，分片存成 WebVTT（17 及以前只有来源就是
 /// WebVTT 的，没有 init 段），其余与 17 相同；19 的音视频任务记录轨内音频选择（18 及以前合并时只取第一路）。
+/// 20 的选轨摘要包含高级规则，未设置时沿用原编码。
 ///
 /// 兼容约定（outputs.json 同）：此后各版本的库读得了 1.0 起各发布版本写的任务目录（[`OLDEST_JOB_FORMAT_VERSION`] 起），
 /// 按记录的格式版本解释其中的内容；下游已发布的程序按提交号依赖 core 时，那个提交写的格式也算已发布（14 即是）。格式
 /// 版本比本库写的新，或比它旧（1.0 之前开发中的版本写的）时报 [`WorkDirProblem::UnsupportedVersion`]。各已发布版本的
 /// 样本在 tests/fixtures/workdir 下，发布后不再改动。
-pub(super) const JOB_FORMAT_VERSION: u32 = 19;
+pub(super) const JOB_FORMAT_VERSION: u32 = 20;
 
 /// 读得了的最旧的 job.json 格式版本：1.0 写的。
 const OLDEST_JOB_FORMAT_VERSION: u32 = 13;
@@ -244,7 +245,16 @@ impl HlsRecord {
 ///   旧任务目录的摘要不变），其余为 `audio none`、`audio all`、`audio muxed <序号>`，或 `audio these <条数>`（按语言的为 `audio languages <种数>`、
 ///   `audio first-language <种数>`）后各条一行 `audio <那一条>`；
 /// - 字幕不为不要时另起几行，写法同音频、前缀为 `subtitles`（只选一条也写 `subtitles these 1`）。
-pub(crate) fn preference_digest(preference: &Preference) -> String {
+pub(crate) fn preference_digest(source: &crate::Source) -> String {
+    let legacy = legacy_digest(&source.preference);
+    if source.rules == crate::TrackRules::default() {
+        legacy
+    } else {
+        digest_hex(format!("{legacy}\nrules {}\n", json(&source.rules)))
+    }
+}
+
+fn legacy_digest(preference: &Preference) -> String {
     let variant = match &preference.variant {
         VariantChoice::Best => "best".to_owned(),
         VariantChoice::Index(index) => format!("index {index}"),
@@ -999,7 +1009,7 @@ mod tests {
         let bytes = encode_hls(&live, &[]);
         assert_eq!(
             String::from_utf8(bytes.clone()).unwrap(),
-            r#"{"kind":"live","format_version":19,"preference_digest":"ab","url_digest":"cd","selection":{"variant":{"key":{"attributes":{"bandwidth":2000,"resolution":[1280,720],"codecs":["avc1.640020","mp4a.40.2"],"audio_group":"aud","occurrence":1}},"bandwidth":2000,"resolution":[1280,720],"codecs":["avc1.640020"]},"muxed_audio":false,"audio":[{"key":{"stable":{"id":"Audio-37262","occurrence":0}},"name":"Eng\n\"lish\"","language":"en","default":true,"forced":false}],"subtitles":[{"key":{"stable":{"id":"sub-zh","occurrence":0}},"name":null,"language":"zh-Hans","default":false,"forced":true}]},"audio_streams":"first"}"#
+            r#"{"kind":"live","format_version":20,"preference_digest":"ab","url_digest":"cd","selection":{"variant":{"key":{"attributes":{"bandwidth":2000,"resolution":[1280,720],"codecs":["avc1.640020","mp4a.40.2"],"audio_group":"aud","occurrence":1}},"bandwidth":2000,"resolution":[1280,720],"codecs":["avc1.640020"]},"muxed_audio":false,"audio":[{"key":{"stable":{"id":"Audio-37262","occurrence":0}},"name":"Eng\n\"lish\"","language":"en","default":true,"forced":false}],"subtitles":[{"key":{"stable":{"id":"sub-zh","occurrence":0}},"name":null,"language":"zh-Hans","default":false,"forced":true}]},"audio_streams":"first"}"#
         );
         assert_eq!(decode(&bytes), Ok(hls(&live, &[])));
         // 尾部没录到的字幕轨有才写
@@ -1035,7 +1045,7 @@ mod tests {
         let bytes = encode_file(&file);
         assert_eq!(
             String::from_utf8(bytes.clone()).unwrap(),
-            r#"{"kind":"file","format_version":19,"url_digest":"cd","length":1099511627776,"etag":"\"x\"","last_modified":null,"identity_digest":"ef"}"#
+            r#"{"kind":"file","format_version":20,"url_digest":"cd","length":1099511627776,"etag":"\"x\"","last_modified":null,"identity_digest":"ef"}"#
         );
         assert_eq!(decode(&bytes), Ok(Recorded::File(file)));
         // 14 的文件任务记录没有内容身份
@@ -1069,13 +1079,13 @@ mod tests {
         assert_eq!(separate.audio.len(), 1);
         assert_eq!(separate.audio[0].language.as_deref(), Some("en"));
 
-        for found in [12, 20] {
+        for found in [12, 21] {
             assert_eq!(
                 decode(format!(r#"{{"kind":"vod","format_version":{found}}}"#).as_bytes()),
                 Err(WorkDirProblem::UnsupportedVersion {
                     file: "job.json",
                     found,
-                    supported: 19
+                    supported: 20
                 })
             );
         }
@@ -1192,7 +1202,7 @@ mod tests {
             subtitles: Renditions::None,
         };
         assert_eq!(
-            preference_digest(&best),
+            legacy_digest(&best),
             "aa17c2345a7d79ea2ddd8272b3b49122c3ec2f442df4591cac5b68ba9a56501c"
         );
         let index = Preference {
@@ -1201,7 +1211,7 @@ mod tests {
             subtitles: Renditions::None,
         };
         assert_eq!(
-            preference_digest(&index),
+            legacy_digest(&index),
             "9f08ffbf33ebf4575933b5c13a4429b0263dbb652e42f3396f8ffcd2d6a10c6e"
         );
         let matching = Preference {
@@ -1210,7 +1220,7 @@ mod tests {
             subtitles: Renditions::None,
         };
         assert_eq!(
-            preference_digest(&matching),
+            legacy_digest(&matching),
             "8afe2f1e8436a3017dc5bcfe0f341f700ec1dc74d3572588a4ac0f5752644798"
         );
         let stable = Preference {
@@ -1219,7 +1229,7 @@ mod tests {
             subtitles: Renditions::None,
         };
         assert_eq!(
-            preference_digest(&stable),
+            legacy_digest(&stable),
             "8a71248b99082cb5d404754aca25f314afbdc29d27c7902a1e4347e70ee38c82"
         );
 
@@ -1238,7 +1248,7 @@ mod tests {
     fn preference_digest_ignores_language_case_only() {
         let one = |c| Renditions::These(vec![c]);
         let digest = |variant, audio| {
-            preference_digest(&Preference {
+            legacy_digest(&Preference {
                 variant,
                 audio,
                 subtitles: Renditions::None,
@@ -1283,7 +1293,7 @@ mod tests {
         };
         // "variant best\naudio these 2\naudio language de\naudio index 1\nsubtitles these 1\nsubtitles language zh-hans\n"
         assert_eq!(
-            preference_digest(&preference),
+            legacy_digest(&preference),
             "d5530def81f9637b8eb00ec1b2bc7f5c115e0d481c1bfd9955329aa2e0bf91f1"
         );
         let preferred = Preference {
@@ -1296,7 +1306,7 @@ mod tests {
         };
         // "variant preferred compatibility 1080\naudio first-language 2\naudio language ja\naudio language en\nsubtitles languages 1\nsubtitles language zh\n"
         assert_eq!(
-            preference_digest(&preferred),
+            legacy_digest(&preferred),
             "7850e3bd142c54310233e76bf59e37d5f54c7b135ffb645a3af4cf2e508d6185"
         );
         let all = Preference {
@@ -1305,13 +1315,10 @@ mod tests {
         };
         // "variant best\naudio default\nsubtitles all\n"
         assert_eq!(
-            preference_digest(&all),
+            legacy_digest(&all),
             "d4a4b713d923808efce6617c0012c0b8fb5e73be0b8fbce5c36a81c64617b895"
         );
-        assert_ne!(
-            preference_digest(&all),
-            preference_digest(&Preference::default())
-        );
+        assert_ne!(legacy_digest(&all), legacy_digest(&Preference::default()));
     }
 }
 

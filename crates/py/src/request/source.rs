@@ -135,6 +135,7 @@ impl Source {
         Ok(core::Source {
             url: self.url.0.clone(),
             preference: self.preference.to_core(),
+            rules: core::TrackRules::default(),
             http: self.http.to_core(),
             hooks,
         })

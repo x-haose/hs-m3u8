@@ -10,6 +10,7 @@ mod live;
 mod local;
 mod merge;
 mod output;
+mod rules;
 mod samples;
 mod server;
 mod speed;
