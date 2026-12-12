@@ -25,11 +25,11 @@ def binary_target(binary: Path) -> str:
         if header.startswith(bytes.fromhex("cf fa ed fe 0c 00 00 01")):
             return "aarch64-apple-darwin"
         if header.startswith(b"\x7fELF\x02\x01"):
-            match header[18:20]:
-                case b"\x3e\x00":
-                    return "x86_64-unknown-linux-gnu"
-                case b"\xb7\x00":
-                    return "aarch64-unknown-linux-gnu"
+            machine = header[18:20]
+            if machine == b"\x3e\x00":
+                return "x86_64-unknown-linux-gnu"
+            if machine == b"\xb7\x00":
+                return "aarch64-unknown-linux-gnu"
         if header.startswith(b"MZ"):
             stream.seek(int.from_bytes(header[60:64], "little"))
             if stream.read(6) == b"PE\0\0\x64\x86":
