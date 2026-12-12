@@ -66,9 +66,15 @@ pub enum Error {
     /// 合并完整文件时，输出与这个输入是同一个文件（含经符号链接、硬链接）：换上输出时会把它替换掉
     #[error("输出与{at}是同一个文件")]
     OutputIsInput { at: Origin },
-    /// 合并完整文件时，这个输入里没有调用方指定要取的这类流
+    /// 独立音频轨没有音频，或合并完整文件时输入里没有指定的这类流
     #[error("{at}里没有{kind}流")]
     MissingStream { at: Origin, kind: StreamKind },
+    #[error("{at}的音频序号 {index} 超出范围，共 {count} 路音频")]
+    AudioIndexOutOfRange {
+        at: Origin,
+        index: usize,
+        count: usize,
+    },
     /// 合并完整文件时，这个输入的格式不收：`format` 为 FFmpeg 认出的格式（解复用器名），认不出时为 None
     #[error(
         "{at} {} 的格式{}不收，合并文件只收 MP4（含 M4A）、Matroska（含 WebM）、TS 与裸 AAC、MP3",
@@ -192,7 +198,7 @@ pub enum Unsupported {
     /// mov_text 的一个样本最多放 65535 字节：同时显示的几条字幕的文字合计超过了它（只出在 MP4 里，Matroska 放得下）
     #[error("{at}同时显示的字幕有 {bytes} 字节，超出 MP4 字幕样本的上限 65535，可改存 MKV")]
     SubtitleTooLong { at: Origin, bytes: usize },
-    #[error("{at}的流种类与第 0 组不同，无法放进同一个输出")]
+    #[error("{at}的流布局或音频语言与第 0 组不同，无法放进同一个输出")]
     LayoutChanged { at: Origin },
     #[error("{at}的{kind}参数 {found:?} 与第 0 组 {first:?} 不同，无法放进输出的同一条轨")]
     ParamsChanged {

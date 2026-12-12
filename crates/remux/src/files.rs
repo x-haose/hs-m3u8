@@ -31,7 +31,7 @@ pub struct FileInput {
 /// - 输入须是普通文件，格式先由 FFmpeg 按开头的内容探测，只收 MP4 一类（含 ftyp、moov、sidx 与各 moof/mdat 连在一个
 ///   文件里的分段 MP4，及 M4A）、Matroska（含 WebM）、TS 与裸 AAC、MP3，认不出或不收的报 [`Error::FileFormat`]；
 ///   探测流参数读到 FFmpeg 的默认上限为止。
-/// - 每个输入按 [`FileInput::streams`] 取第一路视频和（或）第一路音频，指定的每种都要有（否则报
+/// - 每个输入按 [`FileInput::streams`] 选流，指定的每种都要有（否则报
 ///   [`Error::MissingStream`]），且都要有包写出（否则报 [`Error::EmptyInput`]，视频的包都在第一个关键帧之前时报
 ///   [`Unsupported::NoKeyframe`]；只取一路流的输入在写出别的内容之前就报）；视频只能来自一个输入，音频可以来自几个。
 /// - 各输入的时间线互不相干：每个输入各自平移，起始时刻落在输出的 0 处（同 `ffmpeg -i 视频 -i 音频 -c copy` 的默认

@@ -97,13 +97,26 @@ impl Muxer {
             file.set_time_base(out, SUBTITLE_TIME_BASE);
         }
         if let Some(labels) = labels {
-            let owners: Vec<usize> = layout
+            let outputs: Vec<Label> = layout
                 .iter()
                 .enumerate()
-                .flat_map(|(track, descs)| std::iter::repeat_n(track, descs.len()))
-                .chain(subtitles.iter().copied())
+                .flat_map(|(track, descs)| {
+                    let mut audio_seen = false;
+                    descs.iter().map(move |desc| {
+                        let mut label = labels[track].clone();
+                        if desc.shape.kind() == StreamKind::Audio {
+                            if audio_seen {
+                                label = Label::default();
+                            }
+                            audio_seen = true;
+                            label.language = label.language.or_else(|| desc.language.clone());
+                        }
+                        label
+                    })
+                })
+                .chain(subtitles.iter().map(|&track| labels[track].clone()))
                 .collect();
-            label_streams(&mut file, container, &owners, labels);
+            label_streams(&mut file, container, &outputs);
         }
         write_header(&mut file, container)?;
         let media_outputs: usize = layout.iter().map(Vec::len).sum();
@@ -512,21 +525,19 @@ fn set_subtitle_parameters(file: &mut OutputFile, out: usize, codec: subtitles::
 /// 字幕流的时间基，一个 tick 为 [`subtitles::TICK_US`]。
 const SUBTITLE_TIME_BASE: Rational = Rational(1, 1000);
 
-/// 给各输出流写上标注：第 i 路流属于第 `owners[i]` 条轨，标注为 `labels[owners[i]]`（见 [`Label`]）。每类流里都没有标默认
-/// 的时，第一路视频与第一路音频为默认。
-fn label_streams(file: &mut OutputFile, container: Container, owners: &[usize], labels: &[&Label]) {
+/// 标注按输出流顺序。每类流里都没有标默认时，第一路视频与第一路音频为默认。
+fn label_streams(file: &mut OutputFile, container: Container, labels: &[Label]) {
     let kinds: Vec<Option<StreamKind>> = (0..file.nb_streams())
         .map(|index| file.stream(index).expect("下标在流数以内").kind())
         .collect();
     let flagged = |kind: Option<StreamKind>| {
         kinds
             .iter()
-            .zip(owners)
-            .any(|(&k, &owner)| k == kind && labels[owner].default)
+            .zip(labels)
+            .any(|(&k, label)| k == kind && label.default)
     };
     let mut first_seen: Vec<Option<StreamKind>> = Vec::new();
-    for (index, (&kind, &owner)) in kinds.iter().zip(owners).enumerate() {
-        let label = labels[owner];
+    for (index, (&kind, label)) in kinds.iter().zip(labels).enumerate() {
         let first = !first_seen.contains(&kind);
         if first {
             first_seen.push(kind);

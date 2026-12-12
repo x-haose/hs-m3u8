@@ -39,6 +39,8 @@ pub(crate) struct Source {
     pub(crate) input: Input,
     /// 按输入流下标；None 表示该流不进输出
     pub(crate) map: Vec<Option<Mapping>>,
+    /// 全选音频时，映射建立后才出现的音频也不能跳过
+    all_audio: bool,
     /// 按输入流下标：进输出、要逐包核对的流的核对（见 [`Selected::check`]）
     pub(crate) checks: Vec<Option<PacketCheck>>,
     /// 按输入流下标
@@ -70,6 +72,7 @@ impl Source {
         at: Origin,
         input: Input,
         selected: &[Selected],
+        all_audio: bool,
         outputs: &[usize],
         references: &[Option<Inband>],
     ) -> Self {
@@ -105,6 +108,7 @@ impl Source {
             at,
             input,
             map,
+            all_audio,
             checks,
             dropped: vec![Dropped::default(); streams],
             hevc,
@@ -135,6 +139,15 @@ impl Source {
         loop {
             let mut packet = Packet::empty();
             if !self.read_input(&mut packet)? {
+                if self.map.iter().enumerate().any(|(index, m)| {
+                    m.is_some_and(|m| m.kind == StreamKind::Audio)
+                        && self.input.context().in_program(index) == Some(false)
+                }) {
+                    return Err(Error::Unsupported(Unsupported::StreamChangedInGroup {
+                        at: self.at,
+                        kind: StreamKind::Audio,
+                    }));
+                }
                 if let Some((stream, bytes)) = self.input.discarded() {
                     self.dropped[stream].corrupt_bytes += bytes;
                 }
@@ -183,15 +196,6 @@ impl Source {
             .any(|m| m.kind == StreamKind::Video)
     }
 
-    /// 定起点的那类流：有视频时为视频，没有时为音频。
-    fn leading(&self) -> StreamKind {
-        if self.has_video() {
-            StreamKind::Video
-        } else {
-            StreamKind::Audio
-        }
-    }
-
     /// 各路流读到的第一个包（含解不出而丢掉的）里最早呈现的时刻，输入时间线上的微秒。
     pub(crate) fn first_us(&self) -> Option<i64> {
         self.first_us.iter().flatten().copied().min()
@@ -221,8 +225,15 @@ impl Source {
     /// 简化：起点之前的内容顺序读过去，起点所在的那个 GOP 存在内存里；大文件裁后面的一段嫌慢、或关键帧间隔长到占很多内存
     /// 时，改为按文件的索引定位。
     pub(crate) fn seek(&mut self, target_us: i64) -> Result<Found, Error> {
-        let leading = self.leading();
-        let video = leading == StreamKind::Video;
+        // 按输出顺序视频在前，无视频时以第一路音频定起点，其他音频按同一时刻截取。
+        let leading = self
+            .map
+            .iter()
+            .flatten()
+            .min_by_key(|m| m.output)
+            .copied()
+            .expect("只为贡献流的输入建立 Source");
+        let video = leading.kind == StreamKind::Video;
         let latest_us = target_us.saturating_add(if video { TOLERANCE_US } else { 0 });
         let mut read = std::mem::take(&mut self.queue);
         let mut start = None;
@@ -239,7 +250,7 @@ impl Source {
             };
             let at = presented_us(&packet, mapping);
             end_us = end_us.max(at + packet.duration().rescale(mapping.time_base, MICROS));
-            if mapping.kind != leading {
+            if mapping.output != leading.output {
                 if !self.before_start(&packet, mapping) {
                     self.queue.push_back((packet, mapping));
                 }
@@ -251,7 +262,7 @@ impl Source {
             });
             if (!video || packet.is_key()) && closer {
                 start = Some(at);
-                self.queue.retain(|(_, m)| m.kind != leading);
+                self.queue.retain(|(_, m)| m.output != leading.output);
                 self.start_from(at.min(target_us));
                 // 随后的前导帧按新的起点判断解不解得出
                 self.keyframe_pts[packet.stream()] = None;
@@ -263,7 +274,7 @@ impl Source {
                 self.queue.push_back((packet, mapping));
             }
         }
-        let start_us = start.ok_or(match leading {
+        let start_us = start.ok_or(match leading.kind {
             StreamKind::Video => Error::Unsupported(Unsupported::NoKeyframe { at: self.at }),
             kind => Error::EmptyInput { at: self.at, kind },
         })?;
@@ -380,6 +391,12 @@ impl Source {
         let ictx = self.input.context();
         // TS 可能在文件中途出现新流，其下标超出建立映射时的流数
         let kind = ictx.stream(index).expect("包所属的流存在").kind();
+        if self.all_audio && kind == Some(StreamKind::Audio) {
+            return Err(Error::Unsupported(Unsupported::StreamChangedInGroup {
+                at: self.at,
+                kind: StreamKind::Audio,
+            }));
+        }
         let replaced = self.map.iter().enumerate().find_map(|(selected, mapping)| {
             mapping.filter(|m| {
                 Some(m.kind) == kind

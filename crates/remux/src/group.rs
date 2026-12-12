@@ -28,63 +28,57 @@ pub(crate) struct Selected {
     pub(crate) frame_samples: Option<u32>,
 }
 
-/// 按 `wanted` 选出 `input`（`at` 处的输入）里第一路视频与（或）第一路音频，并检查编码能否放进 `container`。
 fn select(
-    input: &Input,
-    wanted: Streams,
+    stream: crate::ffi::Stream<'_>,
+    kind: StreamKind,
+    standalone: bool,
     container: Container,
     at: Origin,
-) -> Result<Vec<Selected>, Error> {
-    let mut selected = Vec::new();
-    for kind in [StreamKind::Video, StreamKind::Audio] {
-        if !wanted.wants(kind) {
-            continue;
-        }
-        let Some(stream) = input.context().streams().find(|s| s.kind() == Some(kind)) else {
-            continue;
-        };
-        let id = stream.codec_id();
-        let shape = stream.shape(kind);
-        check_codec(id, &shape, input.standalone(), container, at).map_err(Error::Unsupported)?;
-        let config = if input.standalone() {
-            Config::Inband
-        } else {
-            let extradata = stream.extradata();
-            if id == CodecId::AAC && frame::audio_object_type(&extradata) != Some(frame::AOT_USAC) {
-                Config::InitAac {
-                    config: extradata,
-                    decoded: stream.decoded_aac(),
-                }
-            } else if id == CodecId::EAC3 {
-                Config::InitEac3(frame::eac3_channels(&extradata))
-            } else {
-                Config::Init(extradata)
+) -> Result<Selected, Error> {
+    let id = stream.codec_id();
+    let shape = stream.shape(kind);
+    check_codec(id, &shape, standalone, container, at).map_err(Error::Unsupported)?;
+    let config = if standalone {
+        Config::Inband
+    } else {
+        let extradata = stream.extradata();
+        if id == CodecId::AAC && frame::audio_object_type(&extradata) != Some(frame::AOT_USAC) {
+            Config::InitAac {
+                config: extradata,
+                decoded: stream.decoded_aac(),
             }
-        };
-        let hevc = match (&config, id) {
-            (Config::Inband, CodecId::HEVC) => Some(Framing::AnnexB),
-            (Config::Init(hvcc), CodecId::HEVC) => Framing::of_hvcc(hvcc),
-            _ => None,
-        };
-        let check = if input.standalone() {
-            let inband = Inband::of(id, container).expect("check_codec 只收能逐帧读出参数的编码");
-            Some(PacketCheck::Inband(inband))
-        } else if container == Container::Mp4 && id == CodecId::EAC3 {
-            Some(PacketCheck::Eac3ForMp4)
+        } else if id == CodecId::EAC3 {
+            Config::InitEac3(frame::eac3_channels(&extradata))
         } else {
-            None
-        };
-        selected.push(Selected {
-            index: stream.index(),
-            time_base: stream.time_base(),
-            id,
-            desc: Desc { shape, config },
-            hevc,
-            check,
-            frame_samples: stream.frame_samples().filter(|_| kind == StreamKind::Audio),
-        });
-    }
-    Ok(selected)
+            Config::Init(extradata)
+        }
+    };
+    let hevc = match (&config, id) {
+        (Config::Inband, CodecId::HEVC) => Some(Framing::AnnexB),
+        (Config::Init(hvcc), CodecId::HEVC) => Framing::of_hvcc(hvcc),
+        _ => None,
+    };
+    let check = if standalone {
+        let inband = Inband::of(id, container).expect("check_codec 只收能逐帧读出参数的编码");
+        Some(PacketCheck::Inband(inband))
+    } else if container == Container::Mp4 && id == CodecId::EAC3 {
+        Some(PacketCheck::Eac3ForMp4)
+    } else {
+        None
+    };
+    Ok(Selected {
+        index: stream.index(),
+        time_base: stream.time_base(),
+        id,
+        desc: Desc {
+            shape,
+            config,
+            language: stream.language().filter(|_| kind == StreamKind::Audio),
+        },
+        hevc,
+        check,
+        frame_samples: stream.frame_samples().filter(|_| kind == StreamKind::Audio),
+    })
 }
 
 /// 一条轨在一组里（或一个完整文件）打开的输入与选中的流。
@@ -92,7 +86,8 @@ pub(crate) struct OpenTrack {
     pub(crate) at: Origin,
     pub(crate) input: Input,
     pub(crate) selected: Vec<Selected>,
-    /// 要取的那类流里第一路之后的（见 [`unused_streams`]）
+    all_audio: bool,
+    /// 指定种类中未选中的流
     pub(crate) unused: Vec<UnusedStream>,
 }
 
@@ -104,36 +99,46 @@ impl OpenTrack {
         container: Container,
         at: Origin,
     ) -> Result<OpenTrack, Error> {
-        let selected = select(&input, wanted, container, at)?;
-        let unused = unused_streams(&input, wanted, at);
+        let mut selected = Vec::new();
+        let mut unused = Vec::new();
+        for kind in [StreamKind::Video, StreamKind::Audio] {
+            if !wanted.wants(kind) {
+                continue;
+            }
+            let mut count = 0;
+            for stream in input.context().streams().filter(|s| s.kind() == Some(kind)) {
+                let take = match (kind, wanted) {
+                    (StreamKind::Audio, Streams::AllAudio { .. }) => true,
+                    (StreamKind::Audio, Streams::AudioIndex { index, .. }) => count == index,
+                    _ => count == 0,
+                };
+                count += 1;
+                if take {
+                    selected.push(select(stream, kind, input.standalone(), container, at)?);
+                } else {
+                    unused.push(UnusedStream {
+                        at,
+                        index: stream.index(),
+                        shape: stream.shape(kind),
+                        language: stream.language(),
+                    });
+                }
+            }
+            if kind == StreamKind::Audio
+                && let Streams::AudioIndex { index, .. } = wanted
+                && index >= count
+            {
+                return Err(Error::AudioIndexOutOfRange { at, index, count });
+            }
+        }
         Ok(OpenTrack {
             at,
             input,
             selected,
+            all_audio: matches!(wanted, Streams::AllAudio { .. }),
             unused,
         })
     }
-}
-
-/// `input` 里 `wanted` 要的每类流第一路之后的几路（[`select`] 不取它们）。
-fn unused_streams(input: &Input, wanted: Streams, at: Origin) -> Vec<UnusedStream> {
-    [StreamKind::Video, StreamKind::Audio]
-        .into_iter()
-        .filter(|&kind| wanted.wants(kind))
-        .flat_map(|kind| {
-            input
-                .context()
-                .streams()
-                .filter(move |s| s.kind() == Some(kind))
-                .skip(1)
-                .map(move |s| UnusedStream {
-                    at,
-                    index: s.index(),
-                    shape: s.shape(kind),
-                    language: s.language(),
-                })
-        })
-        .collect()
 }
 
 /// 把 `found` 里还没列过的（同一条轨、流下标、参数与语言都相同的算列过）加进 `unused`。
@@ -170,6 +175,17 @@ pub(crate) fn open_group(
         let at = Origin::Track { group, track };
         let input = Input::open(segments, at, cancel)?;
         let track_opened = OpenTrack::new(input, streams[track], container, at)?;
+        if track_opened.selected.is_empty()
+            && matches!(
+                streams[track],
+                Streams::Audio | Streams::AllAudio { video: false }
+            )
+        {
+            return Err(Error::MissingStream {
+                at,
+                kind: StreamKind::Audio,
+            });
+        }
         let found: Vec<&Desc> = track_opened.selected.iter().map(|s| &s.desc).collect();
         if let Some(layout) = layout
             && let Some(kind) = same_streams(&found, &layout[track], at)?
@@ -237,6 +253,7 @@ pub(crate) fn sources(
                 t.at,
                 t.input,
                 &t.selected,
+                t.all_audio,
                 &outputs,
                 references,
             ));

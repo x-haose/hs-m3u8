@@ -529,6 +529,14 @@ fn remux_error(error: hs_m3u8_remux::Error, work_dir: &Path) -> Error {
             path,
             cause,
         },
+        hs_m3u8_remux::Error::AudioIndexOutOfRange { index, count, .. } => {
+            hs_m3u8_hls::SelectError::IndexOutOfRange {
+                kind: hs_m3u8_hls::RenditionKind::Audio,
+                index,
+                count,
+            }
+            .into()
+        }
         hs_m3u8_remux::Error::Cancelled => Error::Cancelled,
         hs_m3u8_remux::Error::Unsupported(unsupported) => {
             Error::Unsupported(crate::Unsupported::Merge(unsupported))

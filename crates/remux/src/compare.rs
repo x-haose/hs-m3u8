@@ -31,6 +31,7 @@ impl Shape {
 #[derive(Clone)]
 pub(crate) struct Desc {
     pub(crate) shape: Shape,
+    pub(crate) language: Option<String>,
     pub(crate) config: Config,
 }
 
@@ -148,7 +149,8 @@ pub(crate) fn same_streams(
         || found
             .iter()
             .zip(first)
-            .any(|(d, f)| d.shape.kind() != f.shape.kind())
+            .any(|(d, f)| d.shape.kind() != f.shape.kind()
+                || matches!((&d.language, &f.language), (Some(a), Some(b)) if !a.eq_ignore_ascii_case(b)))
     {
         return Err(Error::Unsupported(Unsupported::LayoutChanged { at }));
     }

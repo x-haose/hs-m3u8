@@ -202,8 +202,13 @@ pub(crate) fn track_kinds(streams: &[Streams]) -> Vec<TrackKind> {
     streams
         .iter()
         .map(|s| match s {
-            Streams::All | Streams::Video => TrackKind::Video,
-            Streams::Audio => TrackKind::Audio,
+            Streams::All
+            | Streams::Video
+            | Streams::AllAudio { video: true }
+            | Streams::AudioIndex { video: true, .. } => TrackKind::Video,
+            Streams::Audio
+            | Streams::AllAudio { video: false }
+            | Streams::AudioIndex { video: false, .. } => TrackKind::Audio,
             Streams::Subtitles => TrackKind::Subtitles,
         })
         .collect()
