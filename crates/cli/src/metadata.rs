@@ -82,7 +82,10 @@ impl Metadata {
         let absolute = std::path::absolute(supplied).map_err(io_error("定位", supplied))?;
         if supplied.file_name().is_none()
             || supplied.file_name() != absolute.file_name()
-            || name.ends_with(std::path::is_separator)
+            || matches!(
+                name.rsplit(std::path::is_separator).next(),
+                Some("" | "." | "..")
+            )
         {
             return Err(invalid("元数据路径须以文件名结尾"));
         }

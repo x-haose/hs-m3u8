@@ -57,7 +57,7 @@ impl Display {
         if !export && !self.shown && !p.tracks.is_empty() {
             self.finish()?;
             match control.track_info() {
-                Some((master, embedded)) => stderr(tracks::table(master, embedded).trim_end())?,
+                Some(master) => stderr(tracks::table(master).trim_end())?,
                 None => stderr(tracks::SINGLE)?,
             }
             if p.tracks[0].kind == h::TrackKind::Audio {
@@ -110,7 +110,11 @@ impl Display {
             }
         }
         if p.stage == Stage::Recording && record {
-            parts.push("Ctrl+C 停止并保存".into());
+            if control.stop_requested() {
+                parts.insert(0, "正在收尾，再按 Ctrl+C 取消".into());
+            } else {
+                parts.push("Ctrl+C 停止并保存".into());
+            }
         }
         if c.failed > 0 || c.expired > 0 || c.gap > 0 {
             parts.push(format!(

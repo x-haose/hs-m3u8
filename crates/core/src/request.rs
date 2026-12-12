@@ -214,6 +214,10 @@ pub struct JobRequest {
     /// 同只差偏好时直接改记。已有录制改选轨内音频时须指定合并文件，核对录制内容后才改记。轨道结构与记录的不同仍报
     /// [`crate::WorkDirProblem::TracksMismatch`]，点播的分片与记录的不一致仍报 [`crate::WorkDirProblem::PlanChanged`]
     pub reselect: bool,
+    /// 要求实际所选变体声明该分辨率。未声明或不符时在下载前失败，None 不检查。
+    pub expected_resolution: Option<hls::Resolution>,
+    /// 要求只选这些独立音轨，核对组、身份、语言和顺序。None 不检查，不改变每个输入内的取流方式。
+    pub expected_audio: Option<Vec<crate::AudioInfo>>,
 }
 
 /// 自定义 key：加密的分片与 init 段一律用它解密，不请求播放列表里的 key 地址，也不经过 [`crate::Hooks::on_key`]。用于
@@ -243,7 +247,37 @@ impl JobRequest {
             audio_only: false,
             live: Some(LiveOptions::default()),
             reselect: false,
+            expected_resolution: None,
+            expected_audio: None,
         }
+    }
+
+    pub(crate) fn check_selection(&self, selected: Option<&crate::Selected>) -> Result<(), Error> {
+        if let Some(resolution) = self.expected_resolution
+            && selected.and_then(|s| s.variant.resolution) != Some(resolution)
+        {
+            return Err(Error::InvalidInput(
+                "变体分辨率与预期不符，请重新探测".into(),
+            ));
+        }
+        if let Some(expected) = &self.expected_audio {
+            let matches = selected.is_some_and(|s| {
+                !s.muxed_audio
+                    && s.audio.len() == expected.len()
+                    && s.audio.iter().zip(expected).all(|(a, b)| {
+                        b.separate
+                            && a.group == b.group
+                            && a.key == b.key
+                            && a.language == b.language
+                    })
+            });
+            if !matches {
+                return Err(Error::InvalidInput(
+                    "独立音轨或顺序与预期不符，请重新探测".into(),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// 校验请求，返回补全为绝对路径的输出配置（见 [`OutputOptions::resolve`]）。

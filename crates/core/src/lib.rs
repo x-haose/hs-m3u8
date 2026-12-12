@@ -237,12 +237,35 @@ impl Engine {
     /// 用于解析相对引用与确定凭据作用域，指定时只从本地读取入口。未指定时文件引用限于
     /// 入口所在目录及其子目录。网络请求仍按 source.http 发出，本地读取不调用 on_request。
     pub async fn probe_local(&self, source: &Source, base: Option<Url>) -> Result<Probe, Error> {
+        let (source, http) = self.local_http(source, base)?;
+        probe::probe(&http, &source).await
+    }
+
+    /// 只读入口清单，列出声明的候选和按偏好选中的轨道。单层清单返回 None。
+    /// 不访问子清单，不核实字幕格式。可在默认画质不可用时选择其他变体。
+    pub async fn list_tracks(&self, source: &Source) -> Result<Option<MasterInfo>, Error> {
+        source.validate()?;
+        let http = self.http(source, Redirects::Follow)?;
+        resolve::list_tracks(&http, source).await
+    }
+
+    /// 只读本地入口列出候选，地址规则同 [`Engine::probe_local`]。
+    pub async fn list_tracks_local(
+        &self,
+        source: &Source,
+        base: Option<Url>,
+    ) -> Result<Option<MasterInfo>, Error> {
+        let (source, http) = self.local_http(source, base)?;
+        resolve::list_tracks(&http, &source).await
+    }
+
+    fn local_http(&self, source: &Source, base: Option<Url>) -> Result<(Source, Http), Error> {
         let mut source = source.clone();
         let local = local::Manifest::new(&mut source, base)?;
         source.validate_playlist(true)?;
         let mut http = self.http(&source, Redirects::Follow)?;
         http.local = Some(local);
-        probe::probe(&http, &source).await
+        Ok((source, http))
     }
 
     /// 认出地址 `source.url` 是什么（见 [`Resource`]），不碰任务目录：发一次带 `Range: bytes=0-` 的请求（回 416 或
@@ -592,7 +615,7 @@ pub struct JobControl<P = Progress> {
 
 struct JobInfo {
     incomplete: OnceLock<Clip>,
-    tracks: Option<OnceLock<(MasterInfo, Vec<usize>)>>,
+    tracks: Option<OnceLock<MasterInfo>>,
     manifest: OnceLock<Arc<VodManifest>>,
     priority: fetch::PriorityTarget,
 }
@@ -640,9 +663,15 @@ impl JobControl<Progress> {
     /// 开启 [`Engine::with_track_info`] 后，本次任务从主清单中选出的轨道及所选无 URI 音频声明的编号
     /// （与 [`AudioInfo::index`] 一致）。续传时含按记录找回的选择。未选字幕的支持情况不会额外探测。
     /// 解析完成前、单层媒体清单或离线合并时为 None，任务结束后仍可读取。
-    pub fn track_info(&self) -> Option<(&MasterInfo, &[usize])> {
-        let (master, embedded) = self.info.as_ref()?.tracks.as_ref()?.get()?;
-        Some((master, embedded))
+    pub fn track_info(&self) -> Option<&MasterInfo> {
+        self.info.as_ref()?.tracks.as_ref()?.get()
+    }
+
+    /// 已请求停止直播，正在完成剩余下载或写出。
+    pub fn stop_requested(&self) -> bool {
+        self.stop
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
     }
 
     /// 点播下载计划定稿后的完整分片清单（直播、只合并或尚未完成计划解析时为 None）。

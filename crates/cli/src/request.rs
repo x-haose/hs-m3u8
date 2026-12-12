@@ -387,26 +387,43 @@ impl Args {
         if !local && base.is_some() {
             return Err(invalid("--base-url 仅适用于本地清单"));
         }
-        let expanded;
-        if self.command == "probe" || self.has("template") || self.has("interactive") {
-            if self.has("template") && name.is_some() {
-                return Err(invalid("--template 与 -o 冲突"));
-            }
+        if self.command == "probe" {
             let probe = if local {
-                engine.probe_local(&s, base.clone()).await?
+                engine.probe_local(&s, base).await?
             } else {
                 engine.probe(&s).await?
             };
-            if self.has("interactive") {
-                s.preference = crate::tracks::choose(&probe, self.has("audio-only")).await?;
-            } else if let Some(pattern) = self.get("template") {
-                let master = probe
-                    .master
-                    .ok_or_else(|| invalid("命名模板需要主清单中的轨道信息"))?;
+            return Ok(Task::Probe(Box::new(probe)));
+        }
+        let expanded;
+        let mut expected_audio = None;
+        let mut expected_resolution = None;
+        if self.has("template") || self.has("interactive") {
+            if self.has("template") && name.is_some() {
+                return Err(invalid("--template 与 -o 冲突"));
+            }
+            let tracks = if local {
+                engine.list_tracks_local(&s, base.clone()).await?
+            } else {
+                engine.list_tracks(&s).await?
+            };
+            if let Some(pattern) = self.get("template") {
+                let master = tracks.ok_or_else(|| invalid("命名模板需要主清单中的轨道信息"))?;
                 expanded = expand(pattern, &master.selected, &mut s)?;
                 name = Some(&expanded);
+                if pattern.contains("{resolution}") {
+                    expected_resolution = master.selected.variant.resolution;
+                }
+                if pattern.contains("{language}") {
+                    expected_audio = Some(master.selected.audio);
+                }
             } else {
-                return Ok(Task::Probe(Box::new(probe)));
+                s.preference = crate::tracks::choose(
+                    tracks.as_ref(),
+                    self.has("audio-only"),
+                    name.is_none() && self.has("hls"),
+                )
+                .await?;
             }
         }
         let generated;
@@ -414,7 +431,9 @@ impl Args {
             generated = automatic(&s.url, base.as_ref());
             name = Some(&generated);
         }
-        let req = self.job(s, self.output(name)?)?;
+        let mut req = self.job(s, self.output(name)?)?;
+        req.expected_audio = expected_audio;
+        req.expected_resolution = expected_resolution;
         Ok(Task::Download(Box::new(req), base))
     }
 }

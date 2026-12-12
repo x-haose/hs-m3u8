@@ -147,6 +147,8 @@ pub struct MasterInfo {
     /// 字幕 rendition，按出现顺序
     pub subtitles: Vec<SubtitleInfo>,
     pub selected: Selected,
+    /// 所选音频中没有独立地址的声明，按选择顺序，编号同 AudioInfo::index。未声明的内封流不在其中。
+    pub embedded_audio: Vec<usize>,
 }
 
 /// 选中的轨，顺序即任务目录里的轨号：变体之后是各音频、各字幕。只要音频（[`crate::JobRequest::audio_only`]）而有独立音频时
@@ -197,6 +199,7 @@ impl MasterInfo {
                 .map(|(i, _)| subtitle_info(chosen, i))
                 .collect(),
             selected: Selected::of(chosen),
+            embedded_audio: chosen.selection.embedded_audio.clone(),
         }
     }
 }

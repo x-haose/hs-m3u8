@@ -54,6 +54,8 @@ def test_template_config_and_metadata(tmp_path: Path) -> None:
     selection = run("probe", source, "--audio", "all")["master"]["selected"]
     assert [a["language"] for a in selection["audio"]] == ["eng", "zho"]
     assert run("probe", source, "--metadata", metadata, code=2)["kind"] == "output_exists"
+    assert run("probe", source, "--metadata", str(tmp_path / "other.json") + "/.", code=2)["kind"] == "invalid_input"
+    assert not (tmp_path / "other.json").exists()
     assert json.loads(metadata.read_bytes()) == out
     check_tone(path, 0, 400)
     check_tone(path, 1, 800)
@@ -69,6 +71,21 @@ def test_template_preserves_all_streams(server: Server, tmp_path: Path) -> None:
     out = run("download", server.url("master.m3u8"), "--audio", "all", "--template", tmp_path / "{language}.mkv")
     assert [s["packets"] for s in out["merged"]["streams"]] == [300, 564, 564]
     check_tone(tmp_path / "en.mkv", 1, 800)
+
+
+@pytest.mark.parametrize("variable", ["language", "resolution"])
+def test_template_changed(server: Server, tmp_path: Path, variable: str) -> None:
+    serve(server)
+    master = (
+        '#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="en",LANGUAGE="en",URI="multi.m3u8"\n'
+        '#EXT-X-STREAM-INF:BANDWIDTH=500000,STABLE-VARIANT-ID="v",RESOLUTION=320x180,AUDIO="a"\nlist.m3u8\n'
+    )
+    changed = master.replace('"en"', '"zh"') if variable == "language" else master.replace("320x180", "640x360")
+    server.put("master.m3u8", changed, first=master.encode())
+    err = run(server.url("master.m3u8"), "--audio", "all", "--template", tmp_path / ("{" + variable + "}.mkv"), code=2)
+    assert err["kind"] == "invalid_input"
+    assert not list(tmp_path.iterdir())
+    assert server.hits("seg0.ts") == server.hits("dual0.ts") == 0
 
 
 def test_base_url_and_unused(server: Server, tmp_path: Path) -> None:
@@ -319,7 +336,9 @@ if sys.platform != "win32":
                             if action == "interrupt":
                                 proc.send_signal(signal.SIGINT)
                             else:
-                                keys = {"choose": b"5\n0\n1,0\n", "quit": b"q\n", "changed": b"0\n\n"}[action]
+                                keys = {"choose": b"5\n0\n1,0\n", "quit": b"q\n", "changed": b"0\n\n", "low": b"0\n\n"}[
+                                    action
+                                ]
                                 assert os.write(master_fd, keys) == len(keys)
                     assert proc.poll() is not None, log.decode()
                     assert termios.tcgetattr(slave) == before
@@ -330,6 +349,18 @@ if sys.platform != "win32":
             os.close(master_fd)
             os.close(slave)
         return proc.returncode, log.decode()
+
+    def test_pick_without_loading_default(server: Server, tmp_path: Path) -> None:
+        serve(server)
+        server.put(
+            "master.m3u8",
+            "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nlist.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=2\nmissing.m3u8\n",
+        )
+        output = tmp_path / "low.mkv"
+        code, log = _terminal([server.url("master.m3u8"), "--interactive"], "low", output)
+        assert code == 0, log
+        assert server.hits("missing.m3u8") == 0
+        assert frames(output) == frames(SAMPLES / "base.mp4")
 
     @pytest.mark.parametrize("action", ["choose", "interrupt", "quit", "changed", "gap"])
     def test_terminal(server: Server, tmp_path: Path, action: str) -> None:

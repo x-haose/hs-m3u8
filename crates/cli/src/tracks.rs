@@ -17,7 +17,7 @@ fn row(selected: bool, index: usize, main: &str, detail: &str) -> String {
     format!("{mark}{index:>3}  {main}{separator}{}\n", safe(detail))
 }
 
-pub fn table(m: &h::MasterInfo, embedded: &[usize]) -> String {
+pub fn table(m: &h::MasterInfo) -> String {
     let pick = &m.selected;
     let mut lines = String::from(
         "* 已选   编号从 0 开始\n变体  分辨率 / 帧率     码率(bit/s) 编码 动态范围 音频组 字幕组\n",
@@ -49,7 +49,7 @@ pub fn table(m: &h::MasterInfo, embedded: &[usize]) -> String {
     }
     for a in &m.audio {
         lines.push_str(&row(
-            embedded.contains(&a.index) || pick.audio.iter().any(|x| x.index == a.index),
+            m.embedded_audio.contains(&a.index) || pick.audio.iter().any(|x| x.index == a.index),
             a.index,
             &format!(
                 "{}  {}",
@@ -110,7 +110,7 @@ pub fn probe(p: &h::Probe) -> String {
     let mut lines = p
         .master
         .as_ref()
-        .map_or_else(|| format!("{SINGLE}\n"), |m| table(m, &[]));
+        .map_or_else(|| format!("{SINGLE}\n"), table);
     lines.push_str(if p.live { "直播窗口" } else { "点播" });
     for (i, t) in p.tracks.iter().enumerate() {
         lines.push_str(&format!(
@@ -156,6 +156,7 @@ async fn pick(
     choices: Vec<(usize, RenditionChoice)>,
     audio: bool,
     audio_only: bool,
+    hls_only: bool,
 ) -> Result<Renditions> {
     if !audio && choices.is_empty() {
         return Ok(Renditions::None);
@@ -172,7 +173,7 @@ async fn pick(
         } else {
             format!("可选 {numbers}（逗号多选）或 ")
         },
-        if audio { "muxed:N / " } else { "" },
+        if audio && !hls_only { "muxed:N / " } else { "" },
         if audio_only { "" } else { " / none" },
         if audio { "取默认" } else { "不选" }
     );
@@ -190,7 +191,10 @@ async fn pick(
             "none" if !audio_only => return Ok(Renditions::None),
             _ => (),
         }
-        if audio && let Some(n) = line.strip_prefix("muxed:").and_then(|n| n.parse().ok()) {
+        if audio
+            && !hls_only
+            && let Some(n) = line.strip_prefix("muxed:").and_then(|n| n.parse().ok())
+        {
             return Ok(Renditions::Muxed(n));
         }
         let mut selected = Vec::new();
@@ -217,13 +221,26 @@ async fn pick(
     }
 }
 
-pub async fn choose(p: &h::Probe, audio_only: bool) -> Result<Preference> {
-    stderr(probe(p))?;
-    stderr("输入编号后按回车，q 取消。内封音频 muxed:N 从 0 开始。")?;
+pub async fn choose(
+    master: Option<&h::MasterInfo>,
+    audio_only: bool,
+    hls_only: bool,
+) -> Result<Preference> {
+    if let Some(m) = master {
+        stderr(table(m).trim_end())?;
+    } else {
+        stderr(SINGLE)?;
+    }
+    stderr("输入编号后按回车，q 取消。")?;
+    if hls_only {
+        stderr("本地 HLS 原样保留分片中的内封流，只能选择独立轨道。")?;
+    } else {
+        stderr("内封音频 muxed:N 从 0 开始。")?;
+    }
     let mut pref = Preference::default();
     let mut audio = Vec::new();
     let mut subs = Vec::new();
-    if let Some(m) = &p.master {
+    if let Some(m) = master {
         let v = loop {
             let line = answer(&format!("变体  回车选择 {}", m.selected.variant.index)).await?;
             if line.is_empty() {
@@ -236,7 +253,7 @@ pub async fn choose(p: &h::Probe, audio_only: bool) -> Result<Preference> {
         };
         pref.variant = v.choice();
         for a in &m.audio {
-            if v.audio_group.as_ref() == Some(&a.group) {
+            if v.audio_group.as_ref() == Some(&a.group) && (!hls_only || a.separate) {
                 audio.push((a.index, a.choice()));
             }
         }
@@ -246,9 +263,24 @@ pub async fn choose(p: &h::Probe, audio_only: bool) -> Result<Preference> {
             }
         }
     }
-    pref.audio = pick("音频", audio, true, audio_only).await?;
+    if hls_only && audio.is_empty() {
+        if master.is_none() {
+            while !answer("回车保存全部分片，q 取消。").await?.is_empty() {
+                stderr("只保存本地 HLS 时不筛选内封音频。")?;
+            }
+        }
+    } else {
+        pref.audio = pick(
+            if hls_only { "独立音频" } else { "音频" },
+            audio,
+            true,
+            audio_only,
+            hls_only,
+        )
+        .await?;
+    }
     if !audio_only {
-        pref.subtitles = pick("字幕", subs, false, false).await?;
+        pref.subtitles = pick("字幕", subs, false, false, hls_only).await?;
     }
     Ok(pref)
 }

@@ -101,14 +101,13 @@ pub(crate) async fn run(
         if let Some(tracks) = &task.info.tracks {
             let master = crate::MasterInfo::of(chosen);
             let selected = master.selected.clone();
-            tracks
-                .set((master, chosen.selection.embedded_audio.clone()))
-                .expect("每个任务只解析一次初始清单");
+            tracks.set(master).expect("每个任务只解析一次初始清单");
             selected
         } else {
             Selected::of(chosen)
         }
     });
+    request.check_selection(selection.as_ref())?;
     let kinds = track_kinds(&resolved.streams());
     task.progress.send_modify(|p| {
         p.selected = selection;

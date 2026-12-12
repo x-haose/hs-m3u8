@@ -89,6 +89,36 @@ pub(crate) enum SubtitleScope {
     Group,
 }
 
+pub(crate) async fn list_tracks(
+    http: &Http,
+    source: &Source,
+) -> Result<Option<crate::MasterInfo>, Error> {
+    let cancel = CancellationToken::new();
+    let _guard = cancel.clone().drop_guard();
+    let first = load_playlist(
+        http,
+        &source.hooks,
+        &source.url,
+        Attempts::Retrying,
+        &cancel,
+    )
+    .await?;
+    let playlist = match first {
+        Manifest::Hls(Playlist::Media(_)) => return Ok(None),
+        Manifest::Hls(Playlist::Master(master)) => master,
+        Manifest::Dash(p) => p.master,
+    };
+    let selection = hls::select(&playlist, &with_language_aliases(&source.preference))?;
+    let record = SelectionRecord::of(&selection, &playlist);
+    Ok(Some(crate::MasterInfo::of(&Chosen {
+        playlist,
+        selection,
+        record,
+        subtitle_support: vec![],
+        skipped_subtitles: vec![],
+    })))
+}
+
 /// 拉取来源并选轨。`recorded` 为任务目录记录的选轨：有记录时按它找回同一条轨，不按偏好重新选，记录原样沿用；
 /// 主播放列表里找不到它时为 `Ok(None)`。`audio_only` 见 [`crate::JobRequest::audio_only`]。
 pub(crate) async fn resolve(

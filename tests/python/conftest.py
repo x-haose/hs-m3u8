@@ -76,6 +76,11 @@ class Gate:
         self._release.close()
 
 
+class _HttpServer(ThreadingHTTPServer):
+    # 测试按 HTTP 处理器收到的请求计次。允许引擎的点播与直播两组各 64 个连接同时排队。
+    request_queue_size = 128
+
+
 class Server:
     """本地 HTTP 服务：按路径返回放进来的内容或状态码，记下各路径被请求的次数与最近一次的请求头。"""
 
@@ -88,7 +93,7 @@ class Server:
         self._hits: dict[str, int] = {}
         self._headers: dict[str, list[tuple[str, str]]] = {}
         self._gates: dict[str, Gate] = {}
-        self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
+        self._httpd = _HttpServer(("127.0.0.1", 0), self._handler())
         self._scheme = "http"
         if tls is not None:
             self._httpd.socket = tls.wrap_socket(self._httpd.socket, server_side=True)
