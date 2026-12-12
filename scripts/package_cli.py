@@ -18,24 +18,60 @@ def digest(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+HEADER_SIZE = 64
+PE_HEADER_SIZE = 24
+PE32_PLUS_MIN_SIZE = 112
+PE_EXECUTABLE = 0x0002
+PE_DLL = 0x2000
+
+
 def binary_target(binary: Path) -> str:
-    """根据可执行文件头的格式与机器类型核对四个发行目标。"""
+    """检查本项目四个 release 目标的架构、程序类型和头部长度，实际可运行性由解包测试验证。"""
+    length = binary.stat().st_size
     with binary.open("rb") as stream:
-        header = stream.read(64)
-        if header.startswith(bytes.fromhex("cf fa ed fe 0c 00 00 01")):
-            return "aarch64-apple-darwin"
-        if header.startswith(b"\x7fELF\x02\x01"):
-            machine = header[18:20]
-            if machine == b"\x3e\x00":
-                return "x86_64-unknown-linux-gnu"
-            if machine == b"\xb7\x00":
-                return "aarch64-unknown-linux-gnu"
-        if header.startswith(b"MZ"):
-            stream.seek(int.from_bytes(header[60:64], "little"))
-            if stream.read(6) == b"PE\0\0\x64\x86":
-                return "x86_64-pc-windows-msvc"
+        header = stream.read(HEADER_SIZE)
+        if len(header) == HEADER_SIZE:
+            if header.startswith(bytes.fromhex("cf fa ed fe 0c 00 00 01")):
+                # Mach-O 64，MH_EXECUTE，加载命令须在文件内。
+                commands = int.from_bytes(header[20:24], "little")
+                if header[12:16] == b"\x02\0\0\0" and 0 < commands < length - 32:
+                    return "aarch64-apple-darwin"
+            elif header.startswith(b"\x7fELF\x02\x01\x01"):
+                target = elf_target(header, length)
+                if target:
+                    return target
+            elif header.startswith(b"MZ"):
+                offset = int.from_bytes(header[60:64], "little")
+                stream.seek(offset)
+                pe = stream.read(PE_HEADER_SIZE)
+                if pe.startswith(b"PE\0\0\x64\x86") and len(pe) == PE_HEADER_SIZE:
+                    optional = int.from_bytes(pe[20:22], "little")
+                    flags = int.from_bytes(pe[22:24], "little")
+                    # x64 PE32+ 的可执行映像，排除 DLL 和截断的可选头。
+                    if (
+                        flags & (PE_DLL | PE_EXECUTABLE) == PE_EXECUTABLE
+                        and PE32_PLUS_MIN_SIZE <= optional < length - offset - PE_HEADER_SIZE
+                        and stream.read(2) == b"\x0b\x02"
+                    ):
+                        return "x86_64-pc-windows-msvc"
     message = f"无法识别可执行文件的目标平台，文件为 {binary}"
     raise ValueError(message)
+
+
+def elf_target(header: bytes, length: int) -> str | None:
+    """ELF64 小端，允许有入口地址的 ET_EXEC 和 PIE，程序头表须在文件内。"""
+    kind = int.from_bytes(header[16:18], "little")
+    offset = int.from_bytes(header[32:40], "little")
+    count = int.from_bytes(header[56:58], "little")
+    if (
+        kind not in {2, 3}
+        or not any(header[24:32])
+        or not count
+        or offset < len(header)
+        or offset + 56 * count >= length
+    ):
+        return None
+    return {b"\x3e\x00": "x86_64-unknown-linux-gnu", b"\xb7\x00": "aarch64-unknown-linux-gnu"}.get(header[18:20])
 
 
 def package(target: str, binary: Path, dest: Path) -> None:
