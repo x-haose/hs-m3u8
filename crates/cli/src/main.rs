@@ -144,6 +144,9 @@ impl Run {
         if args.has("version") {
             return stdout(concat!("hs-m3u8 ", env!("CARGO_PKG_VERSION")));
         }
+        if args.command == "completions" {
+            return stdout(args.completions());
+        }
         let engine = Engine::new(Engine::DEFAULT_MAX_REQUESTS);
         let task = tokio::select! {
             biased;

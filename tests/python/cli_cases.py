@@ -16,9 +16,9 @@ from test_streaming import SAMPLES, check_tone, download, frames, request, serve
 CLI = Path(__file__).resolve().parents[2] / "target/debug" / ("hs-m3u8.exe" if os.name == "nt" else "hs-m3u8")
 
 
-def run(*args: str | Path, code: int = 0) -> dict[str, Any]:
+def run(*args: str | Path, code: int = 0, cwd: Path | None = None) -> dict[str, Any]:
     proc = subprocess.run(
-        [CLI, "--json", *args], stdin=subprocess.DEVNULL, capture_output=True, timeout=30, check=False
+        [CLI, "--json", *args], cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, timeout=30, check=False
     )
     assert proc.returncode == code, (proc.stdout, proc.stderr)
     events: list[dict[str, Any]] = [json.loads(line) for line in proc.stdout.splitlines()]
@@ -238,3 +238,47 @@ def test_noninteractive(tmp_path: Path) -> None:
         stdin=subprocess.DEVNULL,
     )
     assert json.loads(result.stdout)["type"] == "result"
+
+
+def test_automatic_names_and_retry(server: Server, tmp_path: Path) -> None:
+    serve(server)
+    manifest = (SAMPLES / "list.m3u8").read_bytes()
+    server.put("CON.m3u8", manifest)
+    url = server.url("CON.m3u8?token=secret")
+    server.status("seg3.ts", 503)
+    args = ["--concurrency", "1", "--attempts", "1"]
+    error = run(url, *args, code=3, cwd=tmp_path)
+    assert "secret" not in json.dumps(error)
+    (work,) = tmp_path.glob("CON-*.hsdl")
+    assert "secret" not in work.name
+    assert len(list(work.rglob("*.seg"))) == 3
+    server.put("seg3.ts", (SAMPLES / "seg3.ts").read_bytes())
+    result = run("download", url, *args, cwd=tmp_path)
+    assert sum(server.hits(f"seg{i}.ts") for i in range(6)) == 8
+    movie = work.with_suffix(".mp4")
+    assert Path(result["merged"]["path"]) == movie
+    assert not work.exists()
+    assert frames(movie) == frames(SAMPLES / "base.mp4")
+    original = movie.read_bytes()
+    assert run(url, code=2, cwd=tmp_path)["kind"] == "output_exists"
+    assert movie.read_bytes() == original
+    other = run(url + "2", cwd=tmp_path)
+    assert other["merged"]["path"] != str(movie)
+    assert "secret" not in json.dumps(other)
+
+
+def test_local_shortcuts(tmp_path: Path) -> None:
+    source = tmp_path / "中文 *?.mpd" if os.name != "nt" else tmp_path / "中文 名称.mpd"
+    source.write_bytes((SAMPLES / "dash/test.mpd").read_bytes())
+    for segment in (SAMPLES / "dash").glob("*.m4s"):
+        (tmp_path / segment.name).write_bytes(segment.read_bytes())
+    result = run(source, "--audio", "zh,en", "--speed-limit", "1.5MiB/s", cwd=tmp_path)
+    movie = Path(result["merged"]["path"])
+    assert movie.parent == tmp_path
+    assert movie.name.startswith("中文")
+    assert not set("*? ") & set(movie.name)
+    check_tone(movie, 0, 800)
+    assert run(source.as_uri(), code=2, cwd=tmp_path)["kind"] == "output_exists"
+    assert "--speed-limit" in run("download", source, "--speeed-limit", "1M", code=2)["message"]
+    assert "download" in run("donwload", source, code=2)["message"]
+    assert run("probe", source, "--subtitles", "none", "--audio", "zh")["master"]["selected"]["audio"][0]["index"] == 1

@@ -1,6 +1,6 @@
 [package]
 name = "hs-m3u8-cli"
-version = "0.1.0"
+version = "0.2.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -16,8 +16,13 @@ workspace = true
 
 [dependencies]
 hs-m3u8-core.workspace = true
+percent-encoding.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "time"] }
+sha2.workspace = true
+strsim.workspace = true
+terminal_size.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
+unicode-width.workspace = true
 
 [dev-dependencies]
 axum.workspace = true

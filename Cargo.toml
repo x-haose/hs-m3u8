@@ -39,6 +39,7 @@ h2 = "0.4.20"
 http = "1.5.0"
 httpdate = "1.0.3"
 libc = "0.2.190"
+percent-encoding = "2.3.2"
 # abi3-py312：开启 abi3 时，3.12 起才能用 Rust 定义继承 Exception 的类（异常要带有类型的字段）；
 # experimental-async：#[pymethods] 里的 async fn 返回 Python 协程
 pyo3 = { version = "0.29.3", features = ["abi3-py312", "experimental-async", "multiple-pymethods"] }
@@ -54,7 +55,10 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.11.0"
 # 请求补的 Accept-Language 取系统的首选语言
+strsim = "0.11.1"
 sys-locale = "0.3.2"
+terminal_size = "0.4.4"
+unicode-width = { version = "0.2.3", default-features = false }
 system-configuration = "0.7.0"
 tar = "0.4.46"
 thiserror = "2.0.21"

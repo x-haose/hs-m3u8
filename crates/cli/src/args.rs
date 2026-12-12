@@ -62,29 +62,29 @@ const OPTIONS: &[(&str, &str, &str, &str, &str)] = &[
         "variant",
         "best|INDEX",
         SOURCE,
-        "视频版本，编号从 0 开始",
-        "Variant, zero-based index",
+        "默认 best，编号从 0 开始",
+        "Default best, zero-based index",
     ),
     (
         "max-height",
         "PX",
         SOURCE,
-        "优先选择不超过此高度的版本",
-        "Prefer variants up to this height",
+        "优先短边不超过指定像素",
+        "Preferred short edge in pixels",
     ),
     (
         "compatible",
         "",
         SOURCE,
-        "优先选择兼容性较好的编码",
-        "Prefer compatible codecs",
+        "同分辨率优先 H.264、SDR",
+        "Prefer H.264 and SDR at equal resolution",
     ),
     (
         "audio",
         "RULE",
         SOURCE,
-        "音频，另支持 muxed:N 指定内封音轨",
-        "Audio, also muxed:N for in-band audio",
+        "默认音频，另支持 muxed:N 指定内封音轨",
+        "Default audio, also muxed:N for in-band audio",
     ),
     (
         "subtitles",
@@ -100,7 +100,13 @@ const OPTIONS: &[(&str, &str, &str, &str, &str)] = &[
         "-H 请求头，可重复",
         "-H Request header, repeatable",
     ),
-    ("proxy", "system|direct|URL", SOURCE, "代理", "Proxy"),
+    (
+        "proxy",
+        "system|direct|URL",
+        SOURCE,
+        "默认系统代理",
+        "System by default",
+    ),
     (
         "insecure",
         "",
@@ -112,38 +118,44 @@ const OPTIONS: &[(&str, &str, &str, &str, &str)] = &[
         "attempts",
         "N",
         SOURCE,
-        "每个请求最多尝试次数",
-        "Attempts per request",
+        "每个请求最多尝试次数，默认 8",
+        "Attempts per request (8)",
     ),
     (
         "retry-delay",
         "SEC",
         SOURCE,
-        "首次重试延迟",
-        "Initial retry delay",
+        "首次重试延迟，默认 0.5 秒",
+        "Initial retry delay (0.5 s)",
     ),
     (
         "max-retry-delay",
         "SEC",
         SOURCE,
-        "最大重试延迟",
-        "Maximum retry delay",
+        "退避上限，默认 15 秒",
+        "Backoff cap (15 s)",
     ),
     (
         "connect-timeout",
         "SEC",
         SOURCE,
-        "连接超时",
-        "Connect timeout",
+        "连接超时，默认 15 秒",
+        "Connect timeout (15 s)",
     ),
     (
         "read-timeout",
         "SEC",
         SOURCE,
-        "读空闲超时",
-        "Read idle timeout",
+        "读空闲超时，默认 30 秒",
+        "Read idle timeout (30 s)",
     ),
-    ("timeout", "SEC", SOURCE, "单次请求超时", "Request timeout"),
+    (
+        "timeout",
+        "SEC",
+        SOURCE,
+        "单次请求超时，默认 600 秒",
+        "Request timeout (600 s)",
+    ),
     (
         "output",
         "FILE",
@@ -183,8 +195,8 @@ const OPTIONS: &[(&str, &str, &str, &str, &str)] = &[
         "overwrite",
         "",
         OUTPUT,
-        "替换已有成品",
-        "Replace existing output",
+        "替换已有成品，默认不覆盖",
+        "Replace existing output (off by default)",
     ),
     (
         "subtitle-files",
@@ -200,13 +212,19 @@ const OPTIONS: &[(&str, &str, &str, &str, &str)] = &[
         "不内封字幕",
         "Do not embed subtitles",
     ),
-    ("concurrency", "N", JOB, "并发分片数", "Concurrent segments"),
+    (
+        "concurrency",
+        "N",
+        JOB,
+        "并发分片数，默认 16",
+        "Concurrent segments (16)",
+    ),
     (
         "speed-limit",
         "BPS",
         JOB,
-        "限速，字节/秒",
-        "Bytes per second",
+        "字节/秒，默认不限，例如 1.5MiB/s",
+        "Bytes/s, unlimited by default, e.g. 1.5MiB/s",
     ),
     (
         "clip",
@@ -235,8 +253,8 @@ const OPTIONS: &[(&str, &str, &str, &str, &str)] = &[
         "vod-only",
         "",
         "download",
-        "拒绝直播",
-        "Reject live playlists",
+        "拒绝直播，与直播参数互斥",
+        "Reject live, excludes live options",
     ),
     (
         "max-duration",
@@ -249,15 +267,15 @@ const OPTIONS: &[(&str, &str, &str, &str, &str)] = &[
         "from-end",
         "SEC",
         JOB,
-        "距直播窗口末尾的开始偏移",
-        "Start this far before the live edge",
+        "距直播末尾的偏移，默认从窗口开头录",
+        "Offset from live edge (default window start)",
     ),
     (
         "stall-timeout",
         "SEC",
         JOB,
-        "直播停滞超时",
-        "Live stall timeout",
+        "直播停滞超时，默认 60 秒，至少三个目标时长",
+        "Live stall timeout (60 s, at least three target durations)",
     ),
 ];
 
@@ -272,12 +290,29 @@ fn read(path: &str) -> Result<Value> {
     })
 }
 
+fn suggestion<'a>(word: &str, choices: impl Iterator<Item = &'a str>, prefix: &str) -> String {
+    if word.len() > 40 || word.is_empty() {
+        return String::new();
+    }
+    choices
+        .map(|s| (strsim::osa_distance(word, s), s))
+        .filter(|&(d, _)| d <= if word.len() >= 5 { 2 } else { 1 })
+        .min()
+        .map(|(_, s)| format!("，是否要用 {prefix}{s}？"))
+        .unwrap_or_default()
+}
+
 fn spec(name: &str) -> Result<(&'static str, &'static str)> {
     OPTIONS
         .iter()
         .find(|o| o.0 == name)
         .map(|o| (o.1, o.2))
-        .ok_or_else(|| invalid(format!("未知选项 --{name}")))
+        .ok_or_else(|| {
+            invalid(format!(
+                "未知选项 --{name}{}",
+                suggestion(name, OPTIONS.iter().map(|o| o.0), "--")
+            ))
+        })
 }
 
 fn config(path: &str, json: &mut bool) -> Result<Options> {
@@ -346,6 +381,13 @@ fn expand(tokens: Vec<String>, json: &mut bool) -> Result<Vec<String>> {
 
 pub fn parse(json: &mut bool) -> Result<Args> {
     let raw: Vec<_> = std::env::args_os().skip(1).collect();
+    if raw.is_empty() {
+        return Ok(Args {
+            command: String::new(),
+            input: String::new(),
+            options: Options::from([("help".into(), vec![])]),
+        });
+    }
     *json = raw.iter().any(|arg| arg == "--json");
     let tokens = raw
         .into_iter()
@@ -394,8 +436,21 @@ pub fn parse(json: &mut bool) -> Result<Args> {
     };
     options.extend(explicit);
     let mut values = positional.into_iter();
-    let command = values.next().unwrap_or_default();
-    let input = values.next().unwrap_or_default();
+    let mut command = values.next().unwrap_or_default();
+    let mut input = values.next();
+    if !command.is_empty()
+        && !ALL
+            .split_whitespace()
+            .chain(["completions"])
+            .any(|c| c == command)
+    {
+        let hint = suggestion(&command, ALL.split_whitespace().chain(["completions"]), "");
+        if input.is_some() || (!hint.is_empty() && !std::path::Path::new(&command).is_file()) {
+            return Err(invalid(format!("命令无效或来源多于一个{hint}")));
+        }
+        input = Some(std::mem::replace(&mut command, "download".into()));
+    }
+    let input = input.unwrap_or_default();
     let args = Args {
         command,
         input,
@@ -407,12 +462,24 @@ pub fn parse(json: &mut bool) -> Result<Args> {
     if args.has("version") || (args.has("help") && args.command.is_empty()) {
         return Ok(args);
     }
-    if !ALL.split_whitespace().any(|c| c == args.command)
+    if args.command == "completions" {
+        if values.next().is_some()
+            || args
+                .options
+                .keys()
+                .any(|s| !matches!(s.as_str(), "lang" | "help"))
+            || (!args.has("help") && !matches!(args.input.as_str(), "bash" | "zsh" | "fish"))
+        {
+            return Err(invalid("hs-m3u8 completions bash|zsh|fish"));
+        }
+        return Ok(args);
+    }
+    if args.command.is_empty()
         || (!args.has("help") && args.input.is_empty())
         || values.next().is_some()
     {
         return Err(invalid(
-            "hs-m3u8 probe|download|record SOURCE / export WORKDIR  (--help)",
+            "用法 hs-m3u8 [probe|download|record] SOURCE 或 hs-m3u8 export WORKDIR -o FILE  (--help)",
         ));
     }
     for name in args.options.keys() {
@@ -436,18 +503,104 @@ impl Args {
 
     pub fn help(&self) -> String {
         let en = self.get("lang") == Some("en");
-        let mut s = String::from(
-            "hs-m3u8 probe SOURCE\nhs-m3u8 download SOURCE -o FILE\nhs-m3u8 record SOURCE -o FILE\nhs-m3u8 export WORKDIR -o FILE\n\n",
-        );
-        s.push_str(if en {"SOURCE = HTTP(S) URL or local HLS/DASH manifest. Retry with the same work directory.\nCtrl+C cancels. During live recording with record it stops and saves. Export works offline for recordings.\n"} else {"SOURCE 为 HTTP(S) 地址或本地 HLS/DASH 清单，重试时复用任务目录。\nCtrl+C 取消任务，record 录制中按一次停止并写出。export 离线导出已有录制。\n"});
-        s.push_str("RULE = default | none | all | index:0,2 | lang:en,zh | first:en,zh | require:en,zh\n\n");
-        for &(name, param, scope, zh, english) in OPTIONS {
-            if self.command.is_empty() || scope.split_whitespace().any(|c| c == self.command) {
-                let option = format!("--{name} {param}");
-                s.push_str(&format!(
-                    "  {option:30} {}\n",
-                    if en { english } else { zh }
-                ));
+        let command = self.command.as_str();
+        let example = match command {
+            "probe" => "hs-m3u8 probe ./test.mpd --audio zh --json",
+            "download" => "hs-m3u8 download ./list.m3u8 -o movie.mkv --speed-limit 2MiB/s",
+            "record" => {
+                "hs-m3u8 record ./live.m3u8 --max-duration 60 --work-dir capture --keep-work-dir"
+            }
+            "export" => "hs-m3u8 export capture -o replay.mp4",
+            "completions" => {
+                return "hs-m3u8 completions bash|zsh|fish\nhs-m3u8 completions bash > hs-m3u8.bash"
+                    .into();
+            }
+            _ => "hs-m3u8 ./list.m3u8\nhs-m3u8 download --help\nhs-m3u8 probe --help --lang en",
+        };
+        let mut s = String::new();
+        if command.is_empty() {
+            s.push_str(if en {
+                "Download HLS or DASH from an HTTP(S) URL or local manifest.\n"
+            } else {
+                "传入 HTTP(S) 地址或本地 HLS、DASH 清单即可下载。\n"
+            });
+            s.push_str("hs-m3u8 [download] SOURCE [-o FILE]\nhs-m3u8 probe SOURCE\nhs-m3u8 record SOURCE [-o FILE]\nhs-m3u8 export WORKDIR -o FILE\nhs-m3u8 completions bash|zsh|fish\n");
+            s.push_str(if en {"\nDefault MP4 in this directory. No overwrite. Repeat to resume.\nAdd --interactive to choose tracks or --json for scripts.\n"} else {"\n默认在当前目录保存 MP4，不覆盖成品。中断后重复命令续传。\n键盘选轨加 --interactive，脚本用 --json。各命令加 --help 查看选项。\n"});
+        } else {
+            let input = if command == "export" {
+                "WORKDIR (-o FILE | --hls DIR)"
+            } else {
+                "SOURCE"
+            };
+            s.push_str(&format!("hs-m3u8 {command} {input} [OPTIONS]\n"));
+        }
+        s.push_str(if en { "\nExamples\n" } else { "\n示例\n" });
+        s.push_str(example);
+        s.push('\n');
+        if command == "download" || command == "record" {
+            s.push_str(if en {
+                "Default MP4 in the current directory. Repeat to resume. Ctrl+C cancels.\n"
+            } else {
+                "默认在当前目录生成 MP4。重复命令续传，Ctrl+C 取消。\n"
+            });
+            if command == "record" {
+                s.push_str(if en {
+                    "During live recording press Ctrl+C once to stop and save, twice to cancel.\n"
+                } else {
+                    "直播录制中按一次 Ctrl+C 停止并写出，再按取消。\n"
+                });
+            }
+        }
+        if command == "export" {
+            s.push_str(if en {
+                "Offline export of a saved live recording.\n"
+            } else {
+                "只离线写出已有的直播录制。\n"
+            });
+        }
+        for (group, title) in [
+            (
+                SOURCE,
+                if en {
+                    "Input and tracks"
+                } else {
+                    "输入与选轨"
+                },
+            ),
+            (
+                JOB,
+                if en {
+                    "Download and recording"
+                } else {
+                    "下载与录制"
+                },
+            ),
+            (OUTPUT, if en { "Output" } else { "输出" }),
+            (ALL, if en { "General" } else { "通用" }),
+        ] {
+            if !group.split_whitespace().any(|c| c == command) {
+                continue;
+            }
+            s.push_str(&format!("\n{title}\n"));
+            for &(name, param, scope, zh, english) in OPTIONS {
+                if scope == group || (group == JOB && scope == command) {
+                    let option = format!("--{name} {param}");
+                    s.push_str(&format!(
+                        "  {option:26} {}\n",
+                        if en { english } else { zh }
+                    ));
+                }
+            }
+            if group == SOURCE {
+                s.push_str("\nRULE  default | none | all | index:0,2 | lang:en,zh | first:zh,en | require:en,zh\n");
+                s.push_str(if en {
+                    "zh,en = first:zh,en (one in preference order). lang selects all matches.\nNo match for first/lang uses default audio or no subtitles.\nrequire matches exact tags in a declared group. Without an audio group,\nin-band audio is checked at merge. Choose muxed:N by audio order from 0.\n--variant excludes --compatible and --max-height. The short-edge limit is\na preference. If all exceed it the smallest wins. Unknown sizes impose no cap.\n"
+                } else {
+                    "zh,en 等于 first:zh,en，按顺序取一条。lang 取所有匹配项。\nfirst 和 lang 未命中时音频取默认，字幕不选。require 在声明组内精确匹配语言。\n无音频组时内封音频到合并时才能核实，muxed:N 只数输入中的音频，从 0 起。\n--variant 与 --compatible、--max-height 互斥。短边上限是偏好，全部超过时取最小，均未声明时不限。\n"
+                });
+            }
+            if group == JOB {
+                s.push_str(if en {"K/M/G = decimal KB/MB/GB per second. 1MiB/s = 1048576 B/s. 8Mbps = 1MB/s.\n--template excludes -o. --audio-only excludes --hls and --audio none.\n"}else{"K/M/G 按十进制 KB/MB/GB 每秒计。1MiB/s = 1048576 B/s，8Mbps = 1MB/s。\n--template 与 -o 互斥。--audio-only 与 --hls、--audio none 互斥。\n"});
             }
         }
         s.push_str(if en {
@@ -456,5 +609,37 @@ impl Args {
             "\n退出码  0 成功，1 失败，2 请求无效，3 可重试，130 已取消"
         });
         s
+    }
+
+    pub fn completions(&self) -> String {
+        let commands = format!("{ALL} completions");
+        let mut words = commands.clone();
+        words.push_str(" -h -H -o");
+        for &(name, ..) in OPTIONS {
+            words.push_str(&format!(" --{name}"));
+        }
+        match self.input.as_str() {
+            "bash" => format!("complete -o default -W '{words}' hs-m3u8"),
+            "zsh" => format!(
+                r#"_hs_m3u8() {{
+    local -a candidates
+    candidates=({words})
+    if [[ $words[2] == completions ]]; then candidates=(bash zsh fish); fi
+    _alternative 'options:options:compadd -- $candidates' 'files:files:_files'
+}}
+compdef _hs_m3u8 hs-m3u8"#
+            ),
+            "fish" => {
+                let mut s = format!(
+                    "complete -c hs-m3u8 -n '__fish_use_subcommand' -a '{commands}'\ncomplete -c hs-m3u8 -n '__fish_seen_subcommand_from completions' -a 'bash zsh fish'"
+                );
+                for &(name, param, ..) in OPTIONS {
+                    let suffix = if param.is_empty() { "" } else { " -r" };
+                    s.push_str(&format!("\ncomplete -c hs-m3u8 -l {name}{suffix}"));
+                }
+                s
+            }
+            _ => unreachable!("解析时已限制补全支持的 Shell"),
+        }
     }
 }

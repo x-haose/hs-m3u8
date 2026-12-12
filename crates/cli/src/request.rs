@@ -1,3 +1,4 @@
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
@@ -5,6 +6,7 @@ use std::time::Duration;
 use h::hls::{RenditionChoice, Renditions, VariantChoice, VariantOrder, VariantPreference};
 use h::{Engine, JobRequest, MergedFile, OutputOptions, Source, Target, Url};
 use hs_m3u8_core as h;
+use sha2::{Digest, Sha256};
 
 use crate::args::Args;
 use crate::{Result, invalid, io_error};
@@ -28,6 +30,87 @@ fn seconds(s: &str) -> Result<Duration> {
     Ok(d)
 }
 
+fn speed(s: &str) -> Result<NonZeroU64> {
+    let bad = || invalid("--speed-limit 须为正整数 B/s 或带单位的速率，例如 500K、1.5MiB/s、8Mbps");
+    if let Ok(n) = s.parse::<NonZeroU64>() {
+        return Ok(n);
+    }
+    let at = s
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .ok_or_else(bad)?;
+    let (number, unit) = s.split_at(at);
+    let (whole, frac) = number.split_once('.').unwrap_or((number, ""));
+    if whole.is_empty()
+        || number.ends_with('.')
+        || !frac.bytes().all(|b| b.is_ascii_digit())
+        || frac.len() > 9
+    {
+        return Err(bad());
+    }
+    let scale: u128 = match unit {
+        "B" | "B/s" | "Bps" => 1,
+        "K" | "k" | "KB" | "kB" | "KB/s" | "kB/s" | "KBps" => 1000,
+        "M" | "MB" | "MB/s" | "MBps" => 1_000_000,
+        "G" | "GB" | "GB/s" | "GBps" => 1_000_000_000,
+        "KiB" | "KiB/s" => 1024,
+        "MiB" | "MiB/s" => 1024 * 1024,
+        "GiB" | "GiB/s" => 1024 * 1024 * 1024,
+        "kbps" | "Kbps" | "kb/s" | "Kb/s" => 125,
+        "Mbps" | "Mb/s" => 125_000,
+        "Gbps" | "Gb/s" => 125_000_000,
+        _ => return Err(bad()),
+    };
+    let n = format!("{whole}{frac}")
+        .parse::<u128>()
+        .map_err(|_| bad())?
+        .checked_mul(scale)
+        .ok_or_else(bad)?;
+    let divisor = 10u128.pow(frac.len() as u32);
+    if !n.is_multiple_of(divisor) {
+        return Err(bad());
+    }
+    NonZeroU64::new((n / divisor).try_into().map_err(|_| bad())?).ok_or_else(bad)
+}
+
+// 只把路径末段中适合跨平台显示的字符写入文件名。摘要区分不同目录、查询参数和本地清单的远程基准。
+fn automatic(url: &Url, base: Option<&Url>) -> String {
+    let tail = url
+        .path_segments()
+        .and_then(|mut parts| parts.next_back())
+        .unwrap_or_default();
+    let decoded = percent_encoding::percent_decode_str(tail).decode_utf8_lossy();
+    let stem = decoded
+        .rsplit_once('.')
+        .map_or(decoded.as_ref(), |(name, _)| name);
+    let clean: String = stem
+        .chars()
+        .take(28)
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let clean = clean.trim_matches(['-', '_']);
+    let name = if clean.is_empty() { "video" } else { clean };
+    let mut hash = Sha256::new();
+    for u in std::iter::once(url).chain(base) {
+        if let Ok(path) = u.to_file_path() {
+            hash.update(path.as_os_str().as_encoded_bytes());
+        } else {
+            let mut u = u.clone();
+            u.set_fragment(None);
+            hash.update(u.as_str().as_bytes());
+        }
+        hash.update([0]);
+    }
+    let digest = hash.finalize();
+    let id = u64::from_be_bytes(digest[..8].try_into().expect("SHA-256 摘要有 32 字节"));
+    format!("{name}-{id:016x}.mp4")
+}
+
 fn renditions(s: &str) -> Result<Renditions> {
     match s {
         "default" => return Ok(Renditions::Default),
@@ -35,8 +118,25 @@ fn renditions(s: &str) -> Result<Renditions> {
         "none" => return Ok(Renditions::None),
         _ => (),
     }
-    let bad = || invalid("音轨或字幕选择规则无效");
-    let (kind, values) = s.split_once(':').ok_or_else(bad)?;
+    let bad = || invalid("音轨或字幕规则无效，可用 zh、first:zh,en、index:0,2、all 或 none");
+    let (kind, values) = match s.split_once(':') {
+        Some(pair) => pair,
+        None => {
+            for tag in s.split(',') {
+                let mut parts = tag.split(['-', '_']);
+                let primary = parts.next().expect("split 至少一段");
+                if !(2..=3).contains(&primary.len())
+                    || !primary.bytes().all(|b| b.is_ascii_alphabetic())
+                    || parts.any(|p| {
+                        !(1..=8).contains(&p.len()) || !p.bytes().all(|b| b.is_ascii_alphanumeric())
+                    })
+                {
+                    return Err(bad());
+                }
+            }
+            ("first", s)
+        }
+    };
     let parts: Vec<String> = values.split(',').map(String::from).collect();
     if parts.iter().any(|s| s.trim().is_empty()) {
         return Err(bad());
@@ -229,10 +329,7 @@ impl Args {
     fn job(&self, s: Source, out: OutputOptions) -> Result<JobRequest> {
         let mut req = JobRequest::new(s, out);
         self.set("concurrency", &mut req.concurrency)?;
-        req.speed_limit = self
-            .get("speed-limit")
-            .map(|v| parse("speed-limit", v))
-            .transpose()?;
+        req.speed_limit = self.get("speed-limit").map(speed).transpose()?;
         req.audio_only = self.has("audio-only");
         req.reselect = self.has("reselect");
         if let Some(k) = self.get("key") {
@@ -307,7 +404,44 @@ impl Args {
             expanded = expand(pattern, &master.selected, &mut s)?;
             name = Some(&expanded);
         }
+        let generated;
+        if name.is_none() && !self.has("hls") {
+            generated = automatic(&s.url, base.as_ref());
+            name = Some(&generated);
+        }
         let req = self.job(s, self.output(name)?)?;
         Ok(Task::Download(Box::new(req), base))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::speed;
+
+    #[test]
+    fn exact_whole_bytes_per_second() {
+        for (s, n) in [
+            ("1.5MiB/s", 1572864),
+            ("2M", 2000000),
+            ("8Mbps", 1000000),
+            ("0.001KB", 1),
+            ("18446744073709551615", u64::MAX),
+        ] {
+            assert_eq!(speed(s).unwrap().get(), n);
+        }
+        for s in [
+            "0",
+            "1.2",
+            "1.1B/s",
+            "0.001KiB",
+            "KiB",
+            "-1M",
+            "2MBits",
+            "1e3",
+            "18446744073709551616B",
+            "999999999999999999999999999999999G",
+        ] {
+            assert!(speed(s).is_err(), "{s}");
+        }
     }
 }
