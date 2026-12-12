@@ -442,7 +442,7 @@ def test_largest_cached_part_is_truncated(server: Server, tmp_path: Path) -> Non
     assert server.hits("seg2.ts") == 2
 
 
-@pytest.mark.parametrize("action", ["offline", "resume"])
+@pytest.mark.parametrize("action", ["offline", "resume", "token"])
 def test_interrupted_live_gap(server: Server, tmp_path: Path, action: str) -> None:
     serve(server)
     manifest = (SAMPLES / "list.m3u8").read_text().replace("#EXT-X-PLAYLIST-TYPE:VOD\n", "")
@@ -450,7 +450,7 @@ def test_interrupted_live_gap(server: Server, tmp_path: Path, action: str) -> No
     server.put("seg2.ts", (SAMPLES / "seg2.ts").read_bytes()[:53016])
     req = request(server.url("live.m3u8"), tmp_path / "recording.mkv")
     req = h.JobRequest(req.source, req.output, live=h.LiveOptions(), concurrency=1)
-    gate = server.gate("seg5.ts")
+    gate = server.gate("seg4.ts" if action == "token" else "seg5.ts")
 
     async def interrupt() -> None:
         job = h.Engine().start(req)
@@ -465,6 +465,12 @@ def test_interrupted_live_gap(server: Server, tmp_path: Path, action: str) -> No
         if action == "offline":
             return await h.Engine().merge_recorded(req.output).wait()
         server.put("live.m3u8", manifest)
+        if action == "token":
+            # 最新片已过期，前一片的缓存截断，须用更早的完整片核对来源。
+            server.status("seg3.ts", 404)
+            server.put("seg2.ts", (SAMPLES / "seg2.ts").read_bytes())
+            renewed = request(server.url("live.m3u8?token=2"), tmp_path / "recording.mkv")
+            return await download(h.JobRequest(renewed.source, req.output, live=h.LiveOptions()))
         return await download(req)
 
     asyncio.run(interrupt())
@@ -473,6 +479,8 @@ def test_interrupted_live_gap(server: Server, tmp_path: Path, action: str) -> No
     if action == "offline":
         assert server.hits("live.m3u8") == hits
         assert all(server.hits(f"seg{i}.ts") == 1 for i in range(6))
+    if action == "token":
+        assert [server.hits(f"seg{i}.ts") for i in range(6)] == [1, 2, 1, 2, 2, 1]
     assert result.segments == (4 if action == "offline" else 5)
     (missed,) = result.missed
     assert (missed.track, missed.first, missed.last) == (0, 2, 2)

@@ -190,7 +190,7 @@ pub(crate) async fn record(
         cancel: ctx.cancel,
         stop: ctx.stop,
     };
-    let result = match recorder.start(first).await {
+    let result = match recorder.start(first, &ctx.fetcher.observed).await {
         Ok(()) => recorder.run(&signals, ctx.fetcher).await,
         Err(e) => Err(e),
     };
@@ -603,7 +603,7 @@ impl<'a> Recorder<'a> {
         self.tracks[track].refreshed();
         let fetched = Fetched { playlist, started };
         if self.tracks[track].is_undecided() {
-            return self.undecided(track, fetched).await;
+            return self.undecided(track, fetched, &fetcher.observed).await;
         }
         match inits {
             Some(inits) => self.process(track, fetched, inits, fetcher).await,
