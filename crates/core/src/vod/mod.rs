@@ -41,7 +41,7 @@ use crate::{
 pub(crate) struct DownloadTarget<'a> {
     pub dir: &'a WorkDir,
     pub track_kinds: &'a [TrackKind],
-    pub manifest: &'a Arc<OnceLock<Arc<VodManifest>>>,
+    pub manifest: &'a OnceLock<Arc<VodManifest>>,
     pub priority: PriorityTarget,
     pub merge: Option<(&'a [Streams], Container)>,
 }

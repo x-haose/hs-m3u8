@@ -128,6 +128,11 @@ pub(crate) async fn resolve_playlist(
     };
     let master = match first {
         Manifest::Hls(Playlist::Media(playlist)) => {
+            if recorded.is_none()
+                && matches!(source.preference.variant, hls::VariantChoice::Matching(_))
+            {
+                return Err(hls::SelectError::VariantNotFound.into());
+            }
             return Ok(Some(Resolved {
                 tracks: vec![ResolvedTrack {
                     url: source.url.clone(),

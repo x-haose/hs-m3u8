@@ -1,7 +1,7 @@
 //! 任务编排：点播下载、直播录制、直播只合并三条流程，共用写出与收尾。
 
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use hs_m3u8_remux::Streams;
@@ -26,13 +26,6 @@ use crate::{
     Unsettled, WorkDirProblem, blocking,
 };
 
-/// 点播计划暴露与按需提权的共享通道。
-pub(crate) struct VodChannels {
-    pub incomplete: Arc<OnceLock<crate::Clip>>,
-    pub manifest: Arc<OnceLock<Arc<crate::VodManifest>>>,
-    pub priority: crate::fetch::PriorityTarget,
-}
-
 /// 一次运行用到的共享对象。
 struct Task {
     request: JobRequest,
@@ -42,7 +35,7 @@ struct Task {
     cancel: CancellationToken,
     stop: CancellationToken,
     progress: watch::Sender<Progress>,
-    vod: VodChannels,
+    info: Arc<crate::JobInfo>,
 }
 
 pub(crate) async fn run(
@@ -52,7 +45,7 @@ pub(crate) async fn run(
     cancel: CancellationToken,
     stop: CancellationToken,
     progress: watch::Sender<Progress>,
-    vod: VodChannels,
+    info: Arc<crate::JobInfo>,
 ) -> Result<Output, Error> {
     let lock = prepare(&output).await?;
     let task = Task {
@@ -62,7 +55,7 @@ pub(crate) async fn run(
         cancel,
         stop,
         progress,
-        vod,
+        info,
     };
     let (request, root) = (&task.request, &task.output.work_dir);
     let preference = preference_digest(&request.source.preference);
@@ -104,7 +97,18 @@ pub(crate) async fn run(
         path: root.clone(),
         problem: WorkDirProblem::SelectionGone,
     })?;
-    let selection = resolved.master.as_ref().map(Selected::of);
+    let selection = resolved.master.as_ref().map(|chosen| {
+        if let Some(tracks) = &task.info.tracks {
+            let master = crate::MasterInfo::of(chosen);
+            let selected = master.selected.clone();
+            tracks
+                .set((master, chosen.selection.embedded_audio.clone()))
+                .expect("每个任务只解析一次初始清单");
+            selected
+        } else {
+            Selected::of(chosen)
+        }
+    });
     let kinds = track_kinds(&resolved.streams());
     task.progress.send_modify(|p| {
         p.selected = selection;
@@ -283,8 +287,8 @@ async fn run_vod(
         vod::DownloadTarget {
             dir: &dir,
             track_kinds: &kinds,
-            manifest: &task.vod.manifest,
-            priority: task.vod.priority.clone(),
+            manifest: &task.info.manifest,
+            priority: task.info.priority.clone(),
             merge,
         },
         &task.progress,
@@ -296,7 +300,7 @@ async fn run_vod(
                 .take_while(|s| s.sequence != id.name.sequence)
                 .map(|s| Duration::from_micros(s.duration_us))
                 .sum();
-            task.vod
+            task.info
                 .incomplete
                 .set(crate::Clip {
                     start: before + Duration::from_micros(at),
