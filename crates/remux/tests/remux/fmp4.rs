@@ -114,7 +114,7 @@ fn empty_samples_are_left_out() {
                 ..original.clone()
             };
             remux(
-                &[streams],
+                std::slice::from_ref(&streams),
                 &[group([segments])],
                 &output,
                 &Control::default(),

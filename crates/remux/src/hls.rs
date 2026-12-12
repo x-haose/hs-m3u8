@@ -36,7 +36,7 @@ pub fn remux(
 ) -> Result<Merged, Error> {
     init();
     check_clip(control.clip)?;
-    let streams: Vec<Streams> = tracks.iter().map(|t| t.streams).collect();
+    let streams: Vec<Streams> = tracks.iter().map(|t| t.streams.clone()).collect();
     let groups: Vec<Numbered<'_>> = groups.iter().enumerate().collect();
     validate(&streams, &groups)?;
     let Some(path) = ffmpeg_path(output) else {
@@ -124,7 +124,7 @@ fn write_groups(
     let cancel = &control.cancel;
     let embed_subtitles = mode == SubtitleMode::Embed;
     let read_subtitles = mode != SubtitleMode::Omit;
-    let streams: Vec<Streams> = tracks.iter().map(|t| t.streams).collect();
+    let streams: Vec<Streams> = tracks.iter().map(|t| t.streams.clone()).collect();
     let first = open_group(&streams, groups[0], None, container, cancel)?;
     let layout = layout_of(&first, tracks.len())?;
     let mut unused = Vec::new();

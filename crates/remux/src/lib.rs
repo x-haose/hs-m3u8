@@ -113,7 +113,7 @@ impl fmt::Display for StreamKind {
 }
 
 /// 一条轨（或合并文件时一个输入）在输出中贡献哪些种类的流，各组相同。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Streams {
     /// 第一路视频与第一路音频
     All,
@@ -129,19 +129,28 @@ pub enum Streams {
         video: bool,
         index: usize,
     },
+    /// 取输入内有声明的音频。每项为声明在该输入内的序号（从 0 起）与标注，语言优先于序号。
+    /// `all` 时按输入顺序取全部音频，包括没有声明的；否则按给出的顺序取。`video` 为真时也取第一路视频
+    DeclaredAudio {
+        video: bool,
+        all: bool,
+        declarations: Vec<(usize, Label)>,
+    },
     /// 整条轨是 WebVTT 字幕分片（HLS 的 SUBTITLES rendition），不经 FFmpeg 读；只用于 [`remux`]
     Subtitles,
 }
 
 impl Streams {
     /// 要不要这条轨里 FFmpeg 读出的 `kind` 类流（字幕轨不经 FFmpeg，什么也不要）。
-    pub(crate) fn wants(self, kind: StreamKind) -> bool {
+    pub(crate) fn wants(&self, kind: StreamKind) -> bool {
         match self {
             Streams::All => kind != StreamKind::Subtitle,
             Streams::Video => kind == StreamKind::Video,
             Streams::Audio => kind == StreamKind::Audio,
-            Streams::AllAudio { video } | Streams::AudioIndex { video, .. } => {
-                kind == StreamKind::Audio || (video && kind == StreamKind::Video)
+            Streams::AllAudio { video }
+            | Streams::AudioIndex { video, .. }
+            | Streams::DeclaredAudio { video, .. } => {
+                kind == StreamKind::Audio || (*video && kind == StreamKind::Video)
             }
             Streams::Subtitles => false,
         }

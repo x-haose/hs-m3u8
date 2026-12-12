@@ -515,6 +515,11 @@ pub fn language_aliases(tag: &str) -> Vec<String> {
     aliases
 }
 
+/// 输入流通常只标三字母语言码，清单还可以带地区、文字等子标签。
+pub(crate) fn same_language(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b) || matches!((iso639_2(a), iso639_2(b)), (Some(x), Some(y)) if x == y)
+}
+
 /// `tag` 的主标签在 [`CODES`] 里的那一行。
 fn codes(tag: &str) -> Option<(&'static str, &'static str, &'static str)> {
     let primary = tag.split(['-', '_']).next()?.to_ascii_lowercase();
@@ -545,6 +550,10 @@ mod tests {
 
     #[test]
     fn language_tags_have_aliases() {
+        assert!(same_language("zho", "chi"));
+        assert!(same_language("zh-Hans", "zho"));
+        assert!(!same_language("zh", "eng"));
+        assert!(!same_language("yue", "x-klingon"));
         assert_eq!(language_aliases("zho"), ["zh", "chi", "zho"]);
         assert_eq!(
             language_aliases("ZH-Hans"),

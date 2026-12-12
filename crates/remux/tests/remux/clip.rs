@@ -121,7 +121,13 @@ fn clips_outside_the_content_are_errors() {
     let output = dir.join("out.mp4");
     for streams in [Streams::All, Streams::Audio] {
         let long = [group([track("ts_long")])];
-        let beyond = remux(&[streams], &long, &output, &control(60.0, None)).unwrap_err();
+        let beyond = remux(
+            std::slice::from_ref(&streams),
+            &long,
+            &output,
+            &control(60.0, None),
+        )
+        .unwrap_err();
         let Error::ClipBeyondEnd { duration } = beyond else {
             panic!("实际 {beyond:?}");
         };

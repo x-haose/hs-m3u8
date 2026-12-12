@@ -60,7 +60,7 @@ pub fn decodable_at(
     init();
     let at = Origin::Track { group: 0, track: 0 };
     let opened = Input::open(track, at, &Cancel::never())
-        .and_then(|input| OpenTrack::new(input, streams, container, at));
+        .and_then(|input| OpenTrack::new(input, &streams, container, at));
     let opened = match opened {
         Ok(opened) => vec![opened],
         // 没有关键帧的分片多半也不带参数集，探测不出流或它的参数

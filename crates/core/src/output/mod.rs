@@ -423,7 +423,10 @@ fn write_merged(
             content.selection.as_ref(),
             content.streams.len(),
         ))
-        .map(|(&streams, label)| Track { streams, label })
+        .map(|(streams, label)| Track {
+            streams: streams.clone(),
+            label,
+        })
         .collect();
     let groups: Vec<DiscontinuityGroup> = content.groups.iter().map(|g| remux_group(g)).collect();
     let clipping = content.clip.as_ref();

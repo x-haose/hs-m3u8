@@ -2,14 +2,14 @@
 
 use crate::codecs::check_codec;
 use crate::compare::{Config, Desc, same_streams};
-use crate::ffi::{CodecId, Rational};
+use crate::ffi::{CodecId, Rational, Stream};
 use crate::hls::Numbered;
 use crate::inband::{Inband, PacketCheck};
 use crate::input::Input;
 use crate::nal::Framing;
 use crate::source::Source;
 use crate::{
-    Cancel, Container, Error, Origin, StreamKind, Streams, Unsupported, UnusedStream, frame,
+    Cancel, Container, Error, Label, Origin, StreamKind, Streams, Unsupported, UnusedStream, frame,
 };
 
 /// 一条轨在某组中（或一个完整文件里）被选中的一路流。
@@ -29,7 +29,8 @@ pub(crate) struct Selected {
 }
 
 fn select(
-    stream: crate::ffi::Stream<'_>,
+    stream: Stream<'_>,
+    label: Label,
     kind: StreamKind,
     standalone: bool,
     container: Container,
@@ -73,12 +74,66 @@ fn select(
         desc: Desc {
             shape,
             config,
-            language: stream.language().filter(|_| kind == StreamKind::Audio),
+            label,
         },
         hevc,
         check,
         frame_samples: stream.frame_samples().filter(|_| kind == StreamKind::Audio),
     })
+}
+
+/// 按语言匹配声明，同语言有多路或没有语言时按声明序号区分。语言矛盾或两项指向同一路时不能用别的流代替。
+fn declared_audio(
+    streams: &[Stream<'_>],
+    declarations: &[(usize, Label)],
+    all: bool,
+    at: Origin,
+) -> Result<Vec<(usize, Label)>, Error> {
+    let languages: Vec<_> = streams.iter().map(audio_language).collect();
+    let mut selected = Vec::new();
+    let mut used = vec![false; streams.len()];
+    for &(ordinal, ref label) in declarations {
+        let matches = |i: usize| matches!((&label.language, &languages[i]), (Some(a), Some(b)) if crate::iso639::same_language(a,b));
+        let mut candidates = (0..streams.len()).filter(|&i| matches(i));
+        let index = match (candidates.next(), candidates.next()) {
+            (Some(i), None) => i,
+            (Some(_), Some(_)) if ordinal < streams.len() && matches(ordinal) => ordinal,
+            (None, _)
+                if ordinal < streams.len()
+                    && (label.language.is_none() || languages[ordinal].is_none()) =>
+            {
+                ordinal
+            }
+            _ => {
+                return Err(Error::MissingStream {
+                    at,
+                    kind: StreamKind::Audio,
+                });
+            }
+        };
+        if used[index] {
+            return Err(Error::MissingStream {
+                at,
+                kind: StreamKind::Audio,
+            });
+        }
+        used[index] = true;
+        selected.push((index, label.clone()));
+    }
+    if all {
+        selected.extend(
+            used.iter()
+                .enumerate()
+                .filter(|(_, taken)| !**taken)
+                .map(|(i, _)| (i, Label::default())),
+        );
+        selected.sort_by_key(|&(i, _)| i);
+    }
+    Ok(selected)
+}
+
+fn audio_language(stream: &Stream<'_>) -> Option<String> {
+    stream.language().filter(|s| !s.eq_ignore_ascii_case("und"))
 }
 
 /// 一条轨在一组里（或一个完整文件）打开的输入与选中的流。
@@ -95,7 +150,7 @@ impl OpenTrack {
     /// 打开的输入 `input`（`at` 处）按 `wanted` 选流（见 [`select`]）。
     pub(crate) fn new(
         input: Input,
-        wanted: Streams,
+        wanted: &Streams,
         container: Container,
         at: Origin,
     ) -> Result<OpenTrack, Error> {
@@ -105,17 +160,53 @@ impl OpenTrack {
             if !wanted.wants(kind) {
                 continue;
             }
-            let mut count = 0;
-            for stream in input.context().streams().filter(|s| s.kind() == Some(kind)) {
-                let take = match (kind, wanted) {
-                    (StreamKind::Audio, Streams::AllAudio { .. }) => true,
-                    (StreamKind::Audio, Streams::AudioIndex { index, .. }) => count == index,
-                    _ => count == 0,
-                };
-                count += 1;
-                if take {
-                    selected.push(select(stream, kind, input.standalone(), container, at)?);
-                } else {
+            let streams: Vec<_> = input
+                .context()
+                .streams()
+                .filter(|s| s.kind() == Some(kind))
+                .collect();
+            let count = streams.len();
+            let chosen = match (kind, wanted) {
+                (
+                    StreamKind::Audio,
+                    Streams::DeclaredAudio {
+                        all, declarations, ..
+                    },
+                ) => declared_audio(&streams, declarations, *all, at)?,
+                (StreamKind::Audio, Streams::AllAudio { .. }) => {
+                    (0..count).map(|i| (i, Label::default())).collect()
+                }
+                (StreamKind::Audio, Streams::AudioIndex { index, .. }) => {
+                    if *index >= count {
+                        return Err(Error::AudioIndexOutOfRange {
+                            at,
+                            index: *index,
+                            count,
+                        });
+                    }
+                    vec![(*index, Label::default())]
+                }
+                _ if count == 0 => Vec::new(),
+                _ => vec![(0, Label::default())],
+            };
+            let mut used = vec![false; count];
+            for (index, mut label) in chosen {
+                let stream = streams[index];
+                if kind == StreamKind::Audio && label.language.is_none() {
+                    label.language = audio_language(&stream);
+                }
+                selected.push(select(
+                    stream,
+                    label,
+                    kind,
+                    input.standalone(),
+                    container,
+                    at,
+                )?);
+                used[index] = true;
+            }
+            for (stream, used) in streams.into_iter().zip(used) {
+                if !used {
                     unused.push(UnusedStream {
                         at,
                         index: stream.index(),
@@ -124,18 +215,15 @@ impl OpenTrack {
                     });
                 }
             }
-            if kind == StreamKind::Audio
-                && let Streams::AudioIndex { index, .. } = wanted
-                && index >= count
-            {
-                return Err(Error::AudioIndexOutOfRange { at, index, count });
-            }
         }
         Ok(OpenTrack {
             at,
             input,
             selected,
-            all_audio: matches!(wanted, Streams::AllAudio { .. }),
+            all_audio: matches!(
+                wanted,
+                Streams::AllAudio { .. } | Streams::DeclaredAudio { all: true, .. }
+            ),
             unused,
         })
     }
@@ -174,7 +262,7 @@ pub(crate) fn open_group(
         }
         let at = Origin::Track { group, track };
         let input = Input::open(segments, at, cancel)?;
-        let track_opened = OpenTrack::new(input, streams[track], container, at)?;
+        let track_opened = OpenTrack::new(input, &streams[track], container, at)?;
         if track_opened.selected.is_empty()
             && matches!(
                 streams[track],

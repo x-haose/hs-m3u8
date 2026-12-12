@@ -77,7 +77,7 @@ struct Cut {
 
 impl Muxer {
     /// 以 `container` 的格式打开输出，按第 0 组（或各完整文件）`first`（各轨选中的流为 `layout`）建立音视频输出流，其后
-    /// 为 `subtitles` 里各轨（轨号）的字幕流，写上 `labels`（按轨号；合并完整文件时为 None，不写）并写头。
+    /// 为 `subtitles` 里各轨（轨号）的字幕流，写上 `labels`（按轨号；合并完整文件时为 None，使用各流自带的语言）并写头。
     pub(crate) fn open(
         path: &str,
         container: Container,
@@ -96,28 +96,33 @@ impl Muxer {
             set_subtitle_parameters(&mut file, out, codec);
             file.set_time_base(out, SUBTITLE_TIME_BASE);
         }
-        if let Some(labels) = labels {
-            let outputs: Vec<Label> = layout
-                .iter()
-                .enumerate()
-                .flat_map(|(track, descs)| {
-                    let mut audio_seen = false;
-                    descs.iter().map(move |desc| {
-                        let mut label = labels[track].clone();
-                        if desc.shape.kind() == StreamKind::Audio {
-                            if audio_seen {
-                                label = Label::default();
-                            }
-                            audio_seen = true;
-                            label.language = label.language.or_else(|| desc.language.clone());
-                        }
-                        label
-                    })
+        let outputs: Vec<Label> = layout
+            .iter()
+            .enumerate()
+            .flat_map(|(track, descs)| {
+                let mut audio_seen = false;
+                descs.iter().map(move |desc| {
+                    let mut label = desc.label.clone();
+                    if let Some(labels) = labels
+                        && !audio_seen
+                    {
+                        let declared = labels[track];
+                        label.language = declared.language.clone().or(label.language);
+                        label.name = declared.name.clone().or(label.name);
+                        label.default |= declared.default;
+                        label.forced |= declared.forced;
+                    }
+                    audio_seen |= desc.shape.kind() == StreamKind::Audio;
+                    label
                 })
-                .chain(subtitles.iter().map(|&track| labels[track].clone()))
-                .collect();
-            label_streams(&mut file, container, &outputs);
-        }
+            })
+            .chain(
+                subtitles
+                    .iter()
+                    .map(|&track| labels.expect("字幕轨必有标注")[track].clone()),
+            )
+            .collect();
+        label_streams(&mut file, container, &outputs);
         write_header(&mut file, container)?;
         let media_outputs: usize = layout.iter().map(Vec::len).sum();
         for n in 0..subtitles.len() {

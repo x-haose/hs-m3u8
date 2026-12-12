@@ -213,7 +213,7 @@ fn open_file(
 ) -> Result<(OpenTrack, u64), Error> {
     let at = Origin::Input(input);
     let (opened, size) = Input::file(&file.path, input, cancel)?;
-    let track = OpenTrack::new(opened, file.streams, container, at)?;
+    let track = OpenTrack::new(opened, &file.streams, container, at)?;
     for kind in [StreamKind::Video, StreamKind::Audio] {
         if file.streams.wants(kind) && !track.selected.iter().any(|s| s.desc.shape.kind() == kind) {
             return Err(Error::MissingStream { at, kind });

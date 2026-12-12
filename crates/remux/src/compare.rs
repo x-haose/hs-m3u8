@@ -31,7 +31,7 @@ impl Shape {
 #[derive(Clone)]
 pub(crate) struct Desc {
     pub(crate) shape: Shape,
-    pub(crate) language: Option<String>,
+    pub(crate) label: crate::Label,
     pub(crate) config: Config,
 }
 
@@ -150,7 +150,7 @@ pub(crate) fn same_streams(
             .iter()
             .zip(first)
             .any(|(d, f)| d.shape.kind() != f.shape.kind()
-                || matches!((&d.language, &f.language), (Some(a), Some(b)) if !a.eq_ignore_ascii_case(b)))
+                || matches!((&d.label.language, &f.label.language), (Some(a), Some(b)) if !crate::iso639::same_language(a,b)))
     {
         return Err(Error::Unsupported(Unsupported::LayoutChanged { at }));
     }

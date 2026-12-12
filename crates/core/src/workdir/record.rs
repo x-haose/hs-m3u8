@@ -89,7 +89,7 @@ pub(crate) struct FileRecord {
 /// HLS 任务目录记录的任务；续传、续录时须与当前请求相符。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HlsRecord {
-    /// 见 [`preference_digest`]；来源是媒体播放列表（`selection` 为 None）时选轨偏好不起作用，不核对
+    /// 见 [`preference_digest`]；来源是媒体播放列表（`selection` 为 None）时不核对清单偏好，续录另核对轨内音频
     pub preference_digest: String,
     /// 见 [`url_digest`]。地址变了仍可沿用目录：核对过这次取到的与已下载的是同一份内容之后，用
     /// [`super::WorkDir::adopt_record`] 改记
@@ -221,7 +221,12 @@ impl HlsRecord {
         let same_tracks = layout(self) == layout(current)
             && (check == SelectionCheck::SameLayout
                 || !self.changed_tracks(current).contains(&true));
-        if !same_tracks {
+        // 直播离线合并只能按记录选流，续录不能用未经核对的选流方式覆盖已有记录。
+        let changed_live_audio = matches!(self.kind, RecordKind::Live)
+            && (check == SelectionCheck::SameLayout
+                || self.preference_digest != current.preference_digest)
+            && self.streams() != current.streams();
+        if !same_tracks || changed_live_audio {
             return Some(WorkDirProblem::TracksMismatch);
         }
         match (&self.kind, &current.kind) {
@@ -236,7 +241,7 @@ impl HlsRecord {
 /// 选轨偏好的摘要（SHA-256 十六进制）。语言代码与选轨一样不区分 ASCII 大小写；按身份选的写成 job.json 里身份的写法
 /// （JSON，其中换行已转义）。每项一行；语言里不会有换行（由 [`crate::Source`] 的校验保证），编码没有歧义：
 /// - `variant <变体>`，再是音频：默认为 `audio default`，指定一条为 `audio <那一条>`（同 15 及以前只能选一条音频时的写法，
-///   旧任务目录的摘要不变），其余为 `audio none`、`audio all`，或 `audio these <条数>`（按语言的为 `audio languages <种数>`、
+///   旧任务目录的摘要不变），其余为 `audio none`、`audio all`、`audio muxed <序号>`，或 `audio these <条数>`（按语言的为 `audio languages <种数>`、
 ///   `audio first-language <种数>`）后各条一行 `audio <那一条>`；
 /// - 字幕不为不要时另起几行，写法同音频、前缀为 `subtitles`（只选一条也写 `subtitles these 1`）。
 pub(crate) fn preference_digest(preference: &Preference) -> String {
@@ -377,6 +382,8 @@ enum AnySelectionFile {
 struct SelectionFile {
     variant: VariantFile,
     muxed_audio: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    embedded_audio: Vec<(usize, RenditionFile)>,
     audio: Vec<RenditionFile>,
     subtitles: Vec<RenditionFile>,
 }
@@ -669,7 +676,14 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Recorded, WorkDirProblem> {
             .is_some_and(|s| !s.muxed_audio || !s.audio.is_empty()),
         AudioStreams::First | AudioStreams::All => false,
     };
-    if invalid_audio {
+    let invalid_selection = record.selection.as_ref().is_some_and(|s| {
+        (audio_only && !s.muxed_audio && s.audio.is_empty())
+            || (!s.embedded_audio.is_empty()
+                && (version < AUDIO_STREAMS_JOB_FORMAT_VERSION
+                    || !s.muxed_audio
+                    || matches!(audio_streams, AudioStreams::Index(_))))
+    });
+    if invalid_audio || invalid_selection {
         return Err(WorkDirProblem::Corrupt(
             "job.json 的音频选择与下载轨道不符".to_owned(),
         ));
@@ -692,23 +706,23 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Recorded, WorkDirProblem> {
 impl From<&SelectionRecord> for SelectionFile {
     fn from(record: &SelectionRecord) -> Self {
         let variant = &record.variant;
-        let renditions = |records: &[RenditionRecord]| {
-            records
-                .iter()
-                .map(|r| RenditionFile {
-                    key: RenditionKeyFile::from(&r.key),
-                    name: r.name.clone(),
-                    language: r.language.clone(),
-                    default: r.default,
-                    forced: r.forced,
-                })
-                .collect()
+        let rendition = |r: &RenditionRecord| RenditionFile {
+            key: RenditionKeyFile::from(&r.key),
+            name: r.name.clone(),
+            language: r.language.clone(),
+            default: r.default,
+            forced: r.forced,
         };
         SelectionFile {
             variant: VariantFile::from(variant),
             muxed_audio: record.muxed_audio,
-            audio: renditions(&record.audio),
-            subtitles: renditions(&record.subtitles),
+            embedded_audio: record
+                .embedded_audio
+                .iter()
+                .map(|(i, r)| (*i, rendition(r)))
+                .collect(),
+            audio: record.audio.iter().map(rendition).collect(),
+            subtitles: record.subtitles.iter().map(rendition).collect(),
         }
     }
 }
@@ -737,23 +751,23 @@ impl From<VariantFile> for VariantRecord {
 
 impl From<SelectionFile> for SelectionRecord {
     fn from(file: SelectionFile) -> Self {
-        let renditions = |files: Vec<RenditionFile>| {
-            files
-                .into_iter()
-                .map(|r| RenditionRecord {
-                    key: r.key.into(),
-                    name: r.name,
-                    language: r.language,
-                    default: r.default,
-                    forced: r.forced,
-                })
-                .collect()
+        let rendition = |r: RenditionFile| RenditionRecord {
+            key: r.key.into(),
+            name: r.name,
+            language: r.language,
+            default: r.default,
+            forced: r.forced,
         };
         SelectionRecord {
             variant: file.variant.into(),
             muxed_audio: file.muxed_audio,
-            audio: renditions(file.audio),
-            subtitles: renditions(file.subtitles),
+            embedded_audio: file
+                .embedded_audio
+                .into_iter()
+                .map(|(i, r)| (i, rendition(r)))
+                .collect(),
+            audio: file.audio.into_iter().map(rendition).collect(),
+            subtitles: file.subtitles.into_iter().map(rendition).collect(),
         }
     }
 }
@@ -763,6 +777,7 @@ impl From<SelectionFileV13> for SelectionRecord {
         SelectionRecord {
             variant: file.variant.into(),
             muxed_audio: file.audio.is_none(),
+            embedded_audio: Vec::new(),
             audio: file
                 .audio
                 .into_iter()
@@ -937,6 +952,7 @@ mod tests {
                 codecs: vec!["avc1.640020".into()],
             },
             muxed_audio: false,
+            embedded_audio: Vec::new(),
             audio: vec![RenditionRecord {
                 key: audio,
                 name: Some("Eng\n\"lish\"".into()),
@@ -971,6 +987,15 @@ mod tests {
             record: Box::new(record.clone()),
             tails: tails.to_vec(),
         };
+        let mut invalid = live.clone();
+        invalid.audio_only = true;
+        let selected = invalid.selection.as_mut().unwrap();
+        selected.audio.clear();
+        selected.subtitles.clear();
+        assert!(matches!(
+            decode(&encode_hls(&invalid, &[])),
+            Err(WorkDirProblem::Corrupt(_))
+        ));
         let bytes = encode_hls(&live, &[]);
         assert_eq!(
             String::from_utf8(bytes.clone()).unwrap(),

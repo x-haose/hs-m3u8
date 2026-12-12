@@ -105,6 +105,8 @@ pub struct Selection {
     /// 用变体流里混着的音频：指定 [`Renditions::Muxed`]，或音频不为 [`Renditions::None`] 且变体没有引用音频组、引用的组在主播放列表里没有一条，或选中
     /// 的音频里有没写 URI 的
     pub muxed_audio: bool,
+    /// 所选音频里没有 URI 的声明，按选的顺序，序号同 [`RenditionChoice::Index`]
+    pub embedded_audio: Vec<usize>,
     /// 选中的、有独立媒体播放列表的音频，按选的顺序
     pub audio: Vec<SelectedRendition>,
     /// 选中的字幕，按选的顺序；都有媒体播放列表（没写 URI 的字幕报 [`SelectError::SubtitlesWithoutUri`]）
@@ -224,6 +226,10 @@ pub fn select(master: &MasterPlaylist, preference: &Preference) -> Result<Select
         variant_index,
         variant: variant.clone(),
         muxed_audio,
+        embedded_audio: audio
+            .iter()
+            .filter_map(|(i, r)| r.uri.is_none().then_some(*i))
+            .collect(),
         audio: audio
             .into_iter()
             .filter_map(|(index, rendition)| separate(index, rendition))

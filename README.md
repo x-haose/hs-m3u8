@@ -120,7 +120,7 @@ options = OutputOptions(
 )
 ```
 
-同一个 TS 中有多路音频时，默认取第一路。`AudioChoice.Muxed(1)` 单选第二路，按输入顺序只数音频，从 0 起。序号越界时合并报 `SelectError`，原因是 `SelectFailure.AudioIndexOutOfRange`。`AudioChoice.Index(1)` 仍指清单中第二条音频声明。`All()` 选择音频组里的全部条目，每条输入中的音频也全部保留。选中独立音频且组中没有内嵌音频时，变体只提供画面。
+同一个 TS 中有多路音频且清单没有音频声明时，默认取第一路。清单中没有 URI 的音频声明按语言匹配内嵌音频，语言缺失或重复时按组内无 URI 声明的顺序区分。`AudioChoice.Muxed(1)` 单选第二路，按输入顺序只数音频，从 0 起。序号越界时合并报 `SelectError`，原因是 `SelectFailure.AudioIndexOutOfRange`。`AudioChoice.Index(1)` 仍指清单中第二条音频声明。`All()` 选择音频组里的全部条目，每条输入中的音频也全部保留。选中独立音频且组中没有内嵌音频时，变体只提供画面。
 
 合并结果的 `report.unused` 列出所取类型中未选中的输入流，`index` 是包含视频在内的输入流下标。目标容器不支持所选编码时，保留同一任务目录和选轨，换成支持该编码的容器重试即可复用分片。
 
@@ -139,7 +139,7 @@ request = JobRequest(
 )
 ```
 
-`job.stop()` 停止录制并写出已录到的部分。
+`job.stop()` 停止录制并写出已录到的部分。续录须沿用录制时的轨内音频选择，离线合并也使用任务目录中的这份记录。
 
 ### 站点要求请求头
 

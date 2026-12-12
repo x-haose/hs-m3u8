@@ -139,19 +139,22 @@ def test_audio_selection(server: Server, tmp_path: Path, suffix: str, manifest: 
 
 
 @pytest.mark.parametrize("suffix", ["mp4", "mkv"])
-def test_declared_default_is_second(server: Server, tmp_path: Path, suffix: str) -> None:
+@pytest.mark.parametrize("layout", ["separate", "embedded", "reverse"])
+def test_declared_default_is_second(server: Server, tmp_path: Path, suffix: str, layout: str) -> None:
     serve(server)
     for track in (1, 2):
         playlist = f'#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI="dash/init-stream{track}.m4s"\n'
         for i in range(1, 7):
             playlist += f"#EXTINF:2,\ndash/chunk-stream{track}-{i:05}.m4s\n"
         server.put(f"a{track}.m3u8", playlist + "#EXT-X-ENDLIST\n")
-    server.put(
-        "master.m3u8",
-        '#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="English",LANGUAGE="en",URI="a1.m3u8"\n'
-        '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="中文",LANGUAGE="zh",DEFAULT=YES,URI="a2.m3u8"\n'
-        '#EXT-X-STREAM-INF:BANDWIDTH=500000,AUDIO="a"\nmulti.m3u8\n',
-    )
+    en = '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="English",LANGUAGE="en"'
+    zh = '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="中文",LANGUAGE="zh",DEFAULT=YES'
+    if layout == "separate":
+        en += ',URI="a1.m3u8"'
+        zh += ',URI="a2.m3u8"'
+    declarations = [zh, en] if layout == "reverse" else [en, zh]
+    master = ["#EXTM3U", *declarations, '#EXT-X-STREAM-INF:BANDWIDTH=500000,AUDIO="a"', "multi.m3u8"]
+    server.put("master.m3u8", "\n".join(master) + "\n")
     url = server.url("master.m3u8")
     chinese = "zho" if suffix == "mp4" else "chi"
     output = tmp_path / f"all.{suffix}"
@@ -161,10 +164,15 @@ def test_declared_default_is_second(server: Server, tmp_path: Path, suffix: str)
     assert audio_tracks(output) == ["aac,0,eng", f"aac,1,{chinese}"]
     check_tone(output, 0, 400)
     check_tone(output, 1, 800)
-    default = tmp_path / f"default.{suffix}"
-    asyncio.run(download(request(url, default, audio=h.AudioChoice.Default())))
-    assert audio_tracks(default) == [f"aac,1,{chinese}"]
-    check_tone(default, 0, 800)
+    choices = [h.AudioChoice.Default(), h.AudioChoice.Index(declarations.index(zh)), h.AudioChoice.Language("zh")]
+    for i, audio in enumerate(choices):
+        single = tmp_path / f"single{i}.{suffix}"
+        result = asyncio.run(download(request(url, single, audio=audio)))
+        assert result.merged is not None
+        unused = [(s.index, s.language) for s in result.merged.report.unused]
+        assert unused == ([] if layout == "separate" else [(1, "eng")])
+        assert audio_tracks(single) == [f"aac,1,{chinese}"]
+        check_tone(single, 0, 800)
 
 
 def test_muxed_in_master(server: Server, tmp_path: Path) -> None:
@@ -222,6 +230,14 @@ def test_offline_audio_selection(server: Server, tmp_path: Path, *, all_audio: b
     options = h.OutputOptions(req.output.target, work_dir=work, keep_work_dir=True)
     live = h.LiveOptions(max_duration=timedelta(seconds=12))
     asyncio.run(download(h.JobRequest(req.source, options, live=live)))
+    record = (work / "job.json").read_bytes()
+    retry = request(server.url("live.m3u8"), tmp_path / "invalid.mp4", audio=h.AudioChoice.Muxed(2))
+    with pytest.raises(h.WorkDirError) as failure:
+        asyncio.run(
+            download(h.JobRequest(retry.source, h.OutputOptions(retry.output.target, work_dir=work), live=live))
+        )
+    assert failure.value.problem == h.WorkDirProblem.TracksMismatch()
+    assert (work / "job.json").read_bytes() == record
     hits = server.hits("live.m3u8")
     output = tmp_path / "offline.mp4"
 

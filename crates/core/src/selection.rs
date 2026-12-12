@@ -15,6 +15,8 @@ pub(crate) struct SelectionRecord {
     pub variant: VariantRecord,
     /// 用变体流里混着的音频（见 [`Selection::muxed_audio`]）
     pub muxed_audio: bool,
+    /// 所选的内嵌音频及其在同组无 URI 声明中的序号，按选的顺序
+    pub embedded_audio: Vec<(usize, RenditionRecord)>,
     /// 有独立媒体播放列表的音频，按轨号
     pub audio: Vec<RenditionRecord>,
     /// 字幕，按轨号（在音频之后）
@@ -53,7 +55,7 @@ impl SelectionRecord {
         let renditions = |kind, selected: &[SelectedRendition]| {
             selected
                 .iter()
-                .map(|s| RenditionRecord::of(master, kind, s))
+                .map(|s| RenditionRecord::of(master, kind, s.index, &s.rendition))
                 .collect()
         };
         SelectionRecord {
@@ -65,6 +67,21 @@ impl SelectionRecord {
                 codecs: variant.codecs.clone(),
             },
             muxed_audio: selection.muxed_audio,
+            embedded_audio: selection
+                .embedded_audio
+                .iter()
+                .map(|index| {
+                    let kind = RenditionKind::Audio;
+                    let (ordinal, (i, r)) = hs_m3u8_hls::renditions(master, kind)
+                        .filter(|(_, r)| {
+                            r.uri.is_none() && Some(&r.group) == variant.audio.as_ref()
+                        })
+                        .enumerate()
+                        .find(|(_, (i, _))| i == index)
+                        .expect("选出的内嵌音频在变体引用的音频组里");
+                    (ordinal, RenditionRecord::of(master, kind, i, r))
+                })
+                .collect(),
             audio: renditions(RenditionKind::Audio, &selection.audio),
             subtitles: renditions(RenditionKind::Subtitles, &selection.subtitles),
         }
@@ -75,7 +92,7 @@ impl SelectionRecord {
         self.muxed_audio || !audio_only
     }
 
-    /// 在 `master` 中找回这次选轨：音频、字幕在找到的变体引用的组里找，且须有独立的媒体播放列表；找到的变体分辨率或
+    /// 在 `master` 中找回这次选轨：音频、字幕在找到的变体引用的组里找，且有无独立媒体播放列表须相同；找到的变体分辨率或
     /// 编码种类、音频与字幕的语言与记录的不同（见 [`VariantRecord::agrees`]、[`RenditionRecord::agrees`]）也算找不到。变体不占
     /// 轨（见 [`SelectionRecord::has_variant_track`]）而找不到时，用引用同一音频组、找得回音频与字幕的变体。
     pub(crate) fn find(&self, master: &MasterPlaylist, audio_only: bool) -> Option<Selection> {
@@ -105,6 +122,16 @@ impl SelectionRecord {
             variant_index,
             variant: variant.clone(),
             muxed_audio: self.muxed_audio,
+            embedded_audio: self
+                .embedded_audio
+                .iter()
+                .map(|(_, r)| {
+                    let (index, found) =
+                        r.key
+                            .find(master, RenditionKind::Audio, variant.audio.as_deref()?)?;
+                    (found.uri.is_none() && r.agrees(found.language.as_deref())).then_some(index)
+                })
+                .collect::<Option<Vec<_>>>()?,
             audio: find_all(&self.audio, RenditionKind::Audio, variant.audio.as_deref())?,
             subtitles: find_all(
                 &self.subtitles,
@@ -121,11 +148,15 @@ impl SelectionRecord {
 }
 
 impl RenditionRecord {
-    /// `master` 里选出的 `kind` 类 rendition `selected`。
-    fn of(master: &MasterPlaylist, kind: RenditionKind, selected: &SelectedRendition) -> Self {
-        let rendition = &selected.rendition;
+    /// `master` 里第 `index` 个 `kind` 类 rendition。
+    fn of(
+        master: &MasterPlaylist,
+        kind: RenditionKind,
+        index: usize,
+        rendition: &hs_m3u8_hls::Rendition,
+    ) -> Self {
         RenditionRecord {
-            key: RenditionKey::of(master, kind, selected.index).expect("选出的在主播放列表里"),
+            key: RenditionKey::of(master, kind, index).expect("选出的在主播放列表里"),
             name: rendition.name.clone(),
             language: rendition.language.clone(),
             default: rendition.default,
@@ -206,20 +237,33 @@ impl AudioStreams {
         selection: Option<&SelectionRecord>,
         audio_only: bool,
     ) -> Vec<Streams> {
-        track_streams(selection, audio_only)
-            .into_iter()
-            .map(|track| match (self, track) {
-                (Self::All, Streams::All | Streams::Audio) => Streams::AllAudio {
-                    video: track == Streams::All,
-                },
-                (Self::Index(index), Streams::All | Streams::Audio) => Streams::AudioIndex {
-                    video: track == Streams::All,
-                    index,
-                },
-                (Self::Off, Streams::All) => Streams::Video,
-                _ => track,
-            })
-            .collect()
+        let mut streams = track_streams(selection, audio_only);
+        for track in &mut streams {
+            let video = *track == Streams::All;
+            if !video && *track != Streams::Audio {
+                continue;
+            }
+            *track = match self {
+                Self::All => Streams::AllAudio { video },
+                Self::Index(index) => Streams::AudioIndex { video, index },
+                Self::Off => Streams::Video,
+                Self::First => continue,
+            };
+        }
+        if let Some(selection) = selection
+            && !selection.embedded_audio.is_empty()
+        {
+            streams[0] = Streams::DeclaredAudio {
+                video: !audio_only,
+                all: self == Self::All,
+                declarations: selection
+                    .embedded_audio
+                    .iter()
+                    .map(|(i, r)| (*i, r.label()))
+                    .collect(),
+            };
+        }
+        streams
     }
 }
 
@@ -252,9 +296,11 @@ pub(crate) fn track_kinds(streams: &[Streams]) -> Vec<TrackKind> {
             Streams::All
             | Streams::Video
             | Streams::AllAudio { video: true }
+            | Streams::DeclaredAudio { video: true, .. }
             | Streams::AudioIndex { video: true, .. } => TrackKind::Video,
             Streams::Audio
             | Streams::AllAudio { video: false }
+            | Streams::DeclaredAudio { video: false, .. }
             | Streams::AudioIndex { video: false, .. } => TrackKind::Audio,
             Streams::Subtitles => TrackKind::Subtitles,
         })

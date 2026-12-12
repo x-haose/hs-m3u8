@@ -253,7 +253,7 @@ fn several_audio_tracks_are_kept_but_not_two_videos() {
     );
 
     let err = remux(
-        &[Streams::Video; 2],
+        &[Streams::Video, Streams::Video],
         &[group([track("ts_a"), track("ts_a")])],
         &output,
         &Control::default(),

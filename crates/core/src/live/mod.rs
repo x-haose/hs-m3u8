@@ -164,7 +164,7 @@ pub(crate) async fn record(
         .record()
         .streams()
         .iter()
-        .map(|&s| s != Streams::Subtitles)
+        .map(|s| *s != Streams::Subtitles)
         .collect();
     let phase = initial_phase(&stored, dir, media.clone())?;
     let (merge, batches) = match merge {

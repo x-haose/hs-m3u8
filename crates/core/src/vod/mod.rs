@@ -167,13 +167,13 @@ async fn starts_in_time(
     }
     let track = streams
         .iter()
-        .position(|&s| s != Streams::Subtitles)
+        .position(|s| *s != Streams::Subtitles)
         .expect("至少一条音视频轨");
     let first = plan.groups[0][track].start;
     let item = items(plan, names, layout)[track][first].take();
     fetch(fetcher, item.into_iter().collect(), scratch).await?;
     let head = GroupTrack::of(layout, track, &names[track][first..=first]);
-    let (streams, start) = (streams[track], clipping.lead());
+    let (streams, start) = (streams[track].clone(), clipping.lead());
     let root = layout.root().to_path_buf();
     blocking(move || output::decodable_at(&head, streams, container, start, &root)).await?
 }

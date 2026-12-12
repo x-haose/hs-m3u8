@@ -152,7 +152,7 @@ impl Fetcher {
             .record()
             .streams()
             .iter()
-            .map(|&s| s == Streams::Subtitles)
+            .map(|s| *s == Streams::Subtitles)
             .collect();
         Fetcher {
             ctx: Arc::new(Ctx {
