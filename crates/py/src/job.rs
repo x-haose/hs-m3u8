@@ -19,6 +19,7 @@ use crate::convert::Positive;
 use crate::error::to_pyerr;
 use crate::hooks::Hooks;
 use crate::report::{Output, Progress};
+use crate::request::Clip;
 use crate::runtime::{self, Owned};
 
 /// 运行中的任务（`Engine.start`、`Engine.merge_recorded` 返回）。不再被引用、也没有在等它时（被回收）取消任务。异步方法
@@ -195,6 +196,16 @@ pyo3_stub_gen::inventory::submit! {
 #[gen_stub_pymethods]
 #[pymethods]
 impl Job {
+    /// 点播因片尾截断失败时估计的缺失区间，按该轨清单从头计时（含声明的缺口，裁切前）。不能确定时为 None。
+    fn incomplete_range(&self) -> PyResult<Option<Clip>> {
+        Ok(self
+            .running
+            .get("Job")?
+            .control
+            .incomplete_range()
+            .map(Into::into))
+    }
+
     /// 当前的进度快照。每读到一块数据更新一次，要显示进度就定时取；任务结束后仍取得到最后一份。
     fn progress(&self) -> PyResult<Progress> {
         let running = self.running.get("Job")?;

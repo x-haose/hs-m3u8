@@ -68,15 +68,27 @@ impl Defaults {
 
 /// 分片 `segment`（须通过 [`crate::fmp4::check`]，`init` 为所用的 init 段）里第一条轨的各样本。
 pub fn text_samples<'a>(init: &[u8], segment: &'a [u8]) -> Result<Vec<TextSample<'a>>, Problem> {
+    let mut samples = Vec::new();
+    visit_samples(init, segment, |sample, _| samples.push(sample))?;
+    Ok(samples)
+}
+
+/// 逐个读取第一条轨的样本；第二个参数表示解码时间来自 tfdt。
+pub(crate) fn visit_samples<'a>(
+    init: &[u8],
+    segment: &'a [u8],
+    mut visit: impl FnMut(TextSample<'a>, bool),
+) -> Result<(), Problem> {
     let defaults = Defaults::read(init)?;
     let walked = walk(&mut Cursor::new(segment)).expect("读内存不会出错");
-    let mut samples = Vec::new();
+    let mut remaining = segment.len();
     for moof in walked.boxes.iter().filter(|b| &b.kind == b"moof") {
         let malformed = || Problem::Malformed { at: moof.at };
         let mut at = moof.at;
         for traf in of_kind(children(moof.body(segment)).ok_or_else(malformed)?, b"traf") {
             let (mut own, mut duration, mut size) = (false, defaults.duration, defaults.size);
             let mut time = 0u64;
+            let mut timed = false;
             for (kind, body) in children(traf).ok_or_else(malformed)? {
                 let mut fields = Fields::new(body, moof.at);
                 match &kind {
@@ -93,6 +105,7 @@ pub fn text_samples<'a>(init: &[u8], segment: &'a [u8]) -> Result<Vec<TextSample
                         }
                     }
                     b"tfdt" => {
+                        timed = true;
                         let long = fields.u32()? >> 24 == 1;
                         time = u64::from(fields.u32()?);
                         if long {
@@ -108,9 +121,9 @@ pub fn text_samples<'a>(init: &[u8], segment: &'a [u8]) -> Result<Vec<TextSample
                         }
                         fields.take(4 * usize::from(flags & 0x04 != 0))?;
                         // 每个样本至少一个字节：不照写错的个数循环
-                        if u64::from(count) > segment.len() as u64 {
-                            return Err(malformed());
-                        }
+                        remaining = remaining
+                            .checked_sub(count as usize)
+                            .ok_or_else(malformed)?;
                         for _ in 0..count {
                             let mut entry = |bit, default| {
                                 if flags & bit != 0 {
@@ -131,11 +144,14 @@ pub fn text_samples<'a>(init: &[u8], segment: &'a [u8]) -> Result<Vec<TextSample
                                     u128::from(ticks) * 1_000_000 / u128::from(defaults.timescale);
                                 i64::try_from(us).map_err(|_| malformed())
                             };
-                            samples.push(TextSample {
-                                start_us: micros(time)?,
-                                end_us: micros(until)?,
-                                data: data.ok_or_else(malformed)?,
-                            });
+                            visit(
+                                TextSample {
+                                    start_us: micros(time)?,
+                                    end_us: micros(until)?,
+                                    data: data.ok_or_else(malformed)?,
+                                },
+                                timed,
+                            );
                             (at, time) = (end, until);
                         }
                     }
@@ -144,5 +160,5 @@ pub fn text_samples<'a>(init: &[u8], segment: &'a [u8]) -> Result<Vec<TextSample
             }
         }
     }
-    Ok(samples)
+    Ok(())
 }

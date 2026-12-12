@@ -13,7 +13,7 @@
 | `crates/sysproxy` | 读系统的代理设置 |
 | `crates/py` | Python 绑定（`hs_m3u8`） |
 
-桌面下载器在独立的仓库 [hs-dlx](https://github.com/x-haose/hs-dlx)，经 git 依赖使用这里的 `hs-m3u8-core`。
+桌面下载器在独立的仓库 [Solen](https://github.com/solen-app/solen)，使用这里的 `hs-m3u8-core`。
 
 ## 环境与检查
 

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use hs_m3u8_hls::{InitSection, Segment};
-use hs_m3u8_remux::{Streams, fmp4};
+use hs_m3u8_remux::{Streams, Timeline, fmp4};
 use tokio::sync::{OnceCell, watch};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -102,11 +102,20 @@ impl Keys {
     }
 }
 
+struct Written {
+    len: u64,
+    timeline: Option<Timeline>,
+    tried: u32,
+}
+
 pub(crate) struct Fetcher {
     ctx: Arc<Ctx>,
     limit: usize,
     pending: VecDeque<Item>,
-    running: JoinSet<Finished>,
+    running: JoinSet<(Item, Result<Written, Error>)>,
+    /// 按轨、会话与序号核对相邻分片，完成顺序不限。只有明显偏短的才保留请求，等核对后再计入进度。
+    observed: HashMap<(usize, u32, u64), (SegmentName, Timeline)>,
+    short: Vec<(Item, u64, u32)>,
     /// 任务取消令牌的子令牌；[`Fetcher::abort`] 只取消下载，不影响任务的其他部分
     abort: CancellationToken,
 }
@@ -142,6 +151,8 @@ impl Fetcher {
             limit: limit.get(),
             pending: VecDeque::new(),
             running: JoinSet::new(),
+            observed: HashMap::new(),
+            short: Vec::new(),
             abort: cancel.child_token(),
         }
     }
@@ -158,13 +169,152 @@ impl Fetcher {
 
     /// 下一项的结果；没有排队也没有在途的项时为 None。
     pub(crate) async fn next(&mut self) -> Option<Finished> {
-        let joined = self.running.join_next().await?;
-        self.fill();
-        Some(match joined {
-            Ok(finished) => finished,
-            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
-            Err(_) => unreachable!("下载项不会被单独中止；运行时关闭时驱动方也不再被轮询"),
-        })
+        loop {
+            let joined = self.running.join_next().await?;
+            self.fill();
+            let (item, result) = match joined {
+                Ok(finished) => finished,
+                Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+                Err(_) => unreachable!("下载项不会被单独中止；运行时关闭时驱动方也不再被轮询"),
+            };
+            let id = ItemInfo::of(&item);
+            match result {
+                Err(error) => return Some((id, Err(error))),
+                Ok(written) => {
+                    if let Some(len) = self.observe(item, written) {
+                        return Some((id, Ok(len)));
+                    }
+                }
+            }
+        }
+    }
+
+    fn observe(&mut self, item: Item, written: Written) -> Option<u64> {
+        let Written {
+            len,
+            timeline,
+            tried,
+        } = written;
+        if let Some(timeline) = timeline {
+            let name = item.name;
+            let short = timeline.short(name.duration_us);
+            self.observed
+                .insert((item.track, name.session, name.sequence), (name, timeline));
+            if short {
+                self.short.push((item, len, tried));
+                // 直播当前的末片可能一直没有下一片，录制进度与停滞判定按已落盘的算。
+                return (self.ctx.permit == Permit::Live).then_some(len);
+            }
+        }
+        Some(len)
+    }
+
+    /// 裁切试读过的首片可能已在本次下载中核对过一次，只计入最终计划的进度。
+    pub(crate) fn cached(
+        &mut self,
+        item: Item,
+        len: u64,
+        timeline: Option<Timeline>,
+    ) -> Option<u64> {
+        let name = item.name;
+        if self
+            .observed
+            .contains_key(&(item.track, name.session, name.sequence))
+        {
+            return (!timeline.is_some_and(|t| t.short(name.duration_us))).then_some(len);
+        }
+        self.observe(
+            item,
+            Written {
+                len,
+                timeline,
+                tried: 0,
+            },
+        )
+    }
+
+    /// 相邻片都到齐后核对。缺片、换 init 段或跨不连续段时，没有可比的时间线。
+    /// 确认截断的全部先从已完成文件中移除，再按原来的重试策略补取。
+    pub(crate) async fn verify(
+        &mut self,
+        progress: &watch::Sender<Progress>,
+        before_refetch: impl Future<Output = Result<(), Error>>,
+        mut finish: impl FnMut(ItemInfo, Result<u64, Error>, Option<u64>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let mut missing = Vec::new();
+        for (item, len, tried) in self.short.drain(..) {
+            let n = item.name;
+            let key = |seq| (item.track, n.session, seq);
+            let this = &self.observed[&key(n.sequence)].1;
+            let next = n
+                .sequence
+                .checked_add(1)
+                .and_then(|seq| self.observed.get(&key(seq)));
+            if let Some((next_name, next)) = next
+                && n.discontinuity == next_name.discontinuity
+                && n.init == next_name.init
+                && let Some(at) = this.missing_before(next, n.duration_us)
+            {
+                missing.push((item, tried, at, this, len));
+            } else if self.ctx.permit != Permit::Live {
+                finish(ItemInfo::of(&item), Ok(len), None)?;
+            }
+        }
+        missing.sort_by_key(|(i, ..)| (i.track, i.name.session, i.name.sequence));
+        for (item, _, _, _, len) in &missing {
+            let path = item.path.clone();
+            crate::blocking(move || {
+                crate::busy::retrying(|| std::fs::remove_file(&path))
+                    .map_err(io_error("删除", &path))
+            })
+            .await??;
+            if self.ctx.permit == Permit::Live {
+                progress.send_modify(|p| p.remove_segment(item.track, item.name.duration_us, *len));
+            }
+        }
+        if missing.iter().any(|(_, tried, ..)| *tried == 0) {
+            before_refetch.await?;
+        }
+        for (item, mut tried, at, short, _) in missing {
+            let id = ItemInfo::of(&item);
+            let segment = &item.segment;
+            let result = async {
+                if tried > 0 {
+                    let error = Error::Incomplete {
+                        url: Box::new(segment.uri.clone()),
+                    };
+                    self.ctx
+                        .http
+                        .wait_to_retry(
+                            Purpose::Segment,
+                            &segment.uri,
+                            error,
+                            &mut tried,
+                            &self.abort,
+                        )
+                        .await?;
+                } else {
+                    tried = 1;
+                }
+                let (data, _) = fetch_segment(
+                    &self.ctx,
+                    item.track,
+                    segment,
+                    item.init.as_deref(),
+                    &self.abort,
+                    &mut tried,
+                    Some(short),
+                )
+                .await?;
+                let len = data.len() as u64;
+                workdir::write(item.path, data).await?;
+                Ok(len)
+            }
+            .await
+            .map_err(|e| segment_error(id.track, segment, e));
+            finish(id, result, Some(at))?;
+        }
+        Ok(())
     }
 
     /// 不排队、不写盘地拉取分片的句柄，与本下载器共用 key 缓存。
@@ -230,8 +380,9 @@ impl Direct {
         init: Option<&Path>,
         cancel: &CancellationToken,
     ) -> Result<Vec<u8>, Error> {
-        fetch_segment(&self.ctx, track, segment, init, cancel)
+        fetch_segment(&self.ctx, track, segment, init, cancel, &mut 1, None)
             .await
+            .map(|(data, _)| data)
             .map_err(|e| segment_error(track, segment, e))
     }
 
@@ -298,26 +449,34 @@ pub(crate) fn count_done(progress: &watch::Sender<Progress>, id: ItemInfo, len: 
     progress.send_modify(|p| p.count_segment(id.track, id.name.duration_us, len));
 }
 
-async fn run(ctx: Arc<Ctx>, item: Item, cancel: CancellationToken) -> Finished {
-    let id = ItemInfo::of(&item);
-    let Item {
-        track,
-        segment,
-        path,
-        init,
-        ..
-    } = item;
-    let data = fetch_segment(&ctx, track, &segment, init.as_deref(), &cancel)
+async fn run(
+    ctx: Arc<Ctx>,
+    item: Item,
+    cancel: CancellationToken,
+) -> (Item, Result<Written, Error>) {
+    let mut tried = 1;
+    let result = async {
+        let (data, timeline) = fetch_segment(
+            &ctx,
+            item.track,
+            &item.segment,
+            item.init.as_deref(),
+            &cancel,
+            &mut tried,
+            None,
+        )
         .await
-        .map_err(|e| segment_error(track, &segment, e));
-    let result = match data {
-        Ok(data) => {
-            let len = data.len() as u64;
-            workdir::write(path, data).await.map(|()| len)
-        }
-        Err(e) => Err(e),
-    };
-    (id, result)
+        .map_err(|e| segment_error(item.track, &item.segment, e))?;
+        let len = data.len() as u64;
+        workdir::write(item.path.clone(), data).await?;
+        Ok(Written {
+            len,
+            timeline,
+            tried,
+        })
+    }
+    .await;
+    (item, result)
 }
 
 /// 拉取分片，经 `on_segment` 回调后解密（有自定义的 key、IV 时用它们）并校验内容（见 [`check`]，`init` 见 [`Item`]；解
@@ -329,7 +488,9 @@ async fn fetch_segment(
     segment: &Segment,
     init: Option<&Path>,
     cancel: &CancellationToken,
-) -> Result<Vec<u8>, Error> {
+    tried: &mut u32,
+    short: Option<&Timeline>,
+) -> Result<(Vec<u8>, Option<Timeline>), Error> {
     assert!(!segment.gap, "EXT-X-GAP 的分片在排入下载与核对之前已排除");
     let key = match &segment.key {
         Some(k) => {
@@ -352,36 +513,52 @@ async fn fetch_segment(
     };
     let (init, container) = (init.as_deref(), &container);
     ctx.http
-        .retrying(Purpose::Segment, &segment.uri, cancel, || async move {
-            let response = ctx
-                .http
-                .get_once(
-                    Purpose::Segment,
-                    &segment.uri,
-                    segment.byte_range,
-                    ctx.permit,
-                    cancel,
-                )
+        .retrying_from(
+            Purpose::Segment,
+            &segment.uri,
+            cancel,
+            tried,
+            || async move {
+                let response = ctx
+                    .http
+                    .get_once(
+                        Purpose::Segment,
+                        &segment.uri,
+                        segment.byte_range,
+                        ctx.permit,
+                        cancel,
+                    )
+                    .await?;
+                let body = nonempty(response.body, &segment.uri)?;
+                let url = segment.uri.clone();
+                let data = run_hook(&ctx.hooks, HookKind::Segment, move |hooks| {
+                    hooks.on_segment(&url, body)
+                })
                 .await?;
-            let body = nonempty(response.body, &segment.uri)?;
-            let url = segment.uri.clone();
-            let data = run_hook(&ctx.hooks, HookKind::Segment, move |hooks| {
-                hooks.on_segment(&url, body)
-            })
-            .await?;
-            let content = |e: ContentError| e.into_error(&segment.uri);
-            let mut data = match key {
-                Some((key, iv)) => {
-                    decrypt(data, &key, &iv).map_err(|e| content(decrypt_failure(e, container)))?
+                let content = |e: ContentError| e.into_error(&segment.uri);
+                let mut data = match key {
+                    Some((key, iv)) => decrypt(data, &key, &iv)
+                        .map_err(|e| content(decrypt_failure(e, container)))?,
+                    None => data,
+                };
+                check(&mut data, container).map_err(content)?;
+                if is_subtitle {
+                    data = to_webvtt(data, init, segment).map_err(content)?;
+                    return Ok((data, None));
                 }
-                None => data,
-            };
-            check(&mut data, container).map_err(content)?;
-            if is_subtitle {
-                data = to_webvtt(data, init, segment).map_err(content)?;
-            }
-            Ok(data)
-        })
+                let timeline = Timeline::read(&data, init);
+                if let Some(short) = short
+                    && timeline
+                        .as_ref()
+                        .is_none_or(|t| !t.repairs(short, segment.duration_us))
+                {
+                    return Err(Error::Incomplete {
+                        url: Box::new(segment.uri.clone()),
+                    });
+                }
+                Ok((data, timeline))
+            },
+        )
         .await
 }
 

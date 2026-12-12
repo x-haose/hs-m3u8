@@ -245,17 +245,32 @@ impl Http {
         purpose: Purpose,
         url: &Url,
         cancel: &CancellationToken,
+        attempt: impl FnMut() -> F,
+    ) -> Result<T, Error>
+    where
+        F: Future<Output = Result<T, Error>>,
+    {
+        self.retrying_from(purpose, url, cancel, &mut 1, attempt)
+            .await
+    }
+
+    /// 从第 tried 次尝试接着做。分片在下一片到达后才看得出的截断也计入同一次数上限。
+    pub(crate) async fn retrying_from<T, F>(
+        &self,
+        purpose: Purpose,
+        url: &Url,
+        cancel: &CancellationToken,
+        tried: &mut u32,
         mut attempt: impl FnMut() -> F,
     ) -> Result<T, Error>
     where
         F: Future<Output = Result<T, Error>>,
     {
-        let mut tried = 1;
         loop {
             match attempt().await {
                 Ok(value) => return Ok(value),
                 Err(error) => {
-                    self.wait_to_retry(purpose, url, error, &mut tried, cancel)
+                    self.wait_to_retry(purpose, url, error, tried, cancel)
                         .await?;
                 }
             }

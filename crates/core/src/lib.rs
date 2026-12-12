@@ -65,7 +65,7 @@ mod workdir;
 
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -324,6 +324,7 @@ impl Engine {
         )?;
         let cancel = CancellationToken::new();
         let stop = CancellationToken::new();
+        let incomplete = Arc::new(OnceLock::new());
         let task = tokio::spawn(job::run(
             request,
             output,
@@ -331,8 +332,11 @@ impl Engine {
             cancel.clone(),
             stop.clone(),
             progress_tx,
+            incomplete.clone(),
         ));
-        Ok(Job::new(task, cancel, Some(stop), speed, progress))
+        let mut job = Job::new(task, cancel, Some(stop), speed, progress);
+        job.control.incomplete = Some(incomplete);
+        Ok(job)
     }
 
     /// 不联网，只把任务目录中已录到的直播分片写成输出；用于中断后不再续录、或来源已取不到的录制。与 [`Engine::start`]
@@ -518,6 +522,7 @@ impl<O, P> Job<O, P> {
                 stop,
                 speed,
                 progress,
+                incomplete: None,
             },
             task,
             _guard: cancel.drop_guard(),
@@ -546,6 +551,7 @@ pub struct JobControl<P = Progress> {
     stop: Option<CancellationToken>,
     speed: Arc<SpeedLimit>,
     progress: watch::Receiver<P>,
+    incomplete: Option<Arc<OnceLock<Clip>>>,
 }
 
 impl<P> Clone for JobControl<P> {
@@ -555,6 +561,7 @@ impl<P> Clone for JobControl<P> {
             stop: self.stop.clone(),
             speed: self.speed.clone(),
             progress: self.progress.clone(),
+            incomplete: self.incomplete.clone(),
         }
     }
 }
@@ -582,6 +589,11 @@ impl<P> JobControl<P> {
 }
 
 impl JobControl<Progress> {
+    /// 点播因片尾截断失败时估计的缺失区间，按该轨清单从头计时（含声明的缺口，裁切前）。不能确定时为 None。
+    pub fn incomplete_range(&self) -> Option<Clip> {
+        self.incomplete.as_ref()?.get().copied()
+    }
+
     /// 直播：停止刷新，把已拉到的播放列表处理完、已列出的分片下完后写出，[`Job::wait`] 返回录到的部分；续录时
     /// 会话还没定下就立即结束，不录新的分片。写出完成之前进程退出时，任务目录里不记停止：用同样的请求再次开始会接着
     /// 录，只写出已录到的用 [`Engine::merge_recorded`]。点播与只合并不受影响。

@@ -222,6 +222,16 @@ impl Progress {
         }
     }
 
+    /// 直播已落盘的音视频分片经相邻时间戳核对后确认截断，从录制进度扣除。
+    pub(crate) fn remove_segment(&mut self, track: usize, duration_us: u64, len: u64) {
+        self.segments_of(track, |s| s.done -= 1);
+        self.tracks[track].bytes -= len;
+        self.bytes -= len;
+        if track == 0 {
+            self.duration -= Duration::from_micros(duration_us);
+        }
+    }
+
     /// 计入一个已完成的分片：第 `track` 条轨、声明时长 `duration_us`、`len` 字节。
     pub(crate) fn count_segment(&mut self, track: usize, duration_us: u64, len: u64) {
         self.segments_of(track, |s| s.done += 1);

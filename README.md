@@ -37,7 +37,7 @@ asyncio.run(download("https://example.com/master.m3u8", "downloads/video.mp4"))
 |---|---|
 | **点播** | 并发下载、解密、逐片校验，音画分离的自动合并 |
 | **直播** | 边播边录，可以往回多录一段；窗口滑过或取不到的部分在结果里列明；中断后接着录 |
-| **续传** | 分片落盘即完整；来源换了内容会拒绝续传，不会把两个视频拼到一起 |
+| **续传** | 续传时核对来源身份及相邻分片的时间戳 |
 | **选轨** | 按清晰度上限、语言次序、编码兼容性挑；也能只要音频，或只要其中一段 |
 | **字幕与多音轨** | 封进 MKV、MP4，或另存为 SRT、WebVTT |
 | **限速** | 单个任务与全部任务各有上限，运行中随时改 |
@@ -183,7 +183,11 @@ source = Source(
 <details>
 <summary><b>校验查得出什么</b></summary>
 
-解密失败、不是媒体数据的内容拒收。空的响应、样本数据超出分片、截在包或帧中间的，按没写完重新取；直播里仍没写完的记为缺失。恰好截在 TS 包、音频帧或两组 moof/mdat 之间的看不出，合并出的内容会比声明的时长短。
+解密失败、不是媒体数据的内容拒收。空的响应、样本数据超出分片、截在包或帧中间的，按没写完重新取；直播里仍没写完的记为缺失。截在 TS 包、带 ID3 时间戳的音频帧或两组 moof/mdat 之间时，若片内解码时间明显偏短、相邻分片起点与清单时长吻合，也会单独重取。点播重试耗尽抛出可重试的 IncompleteError，异常的 segment 给出轨道和序号，job.incomplete_range() 给出能推算出的缺失区间（按该轨清单从头计时，裁切前）。
+
+此检查无法保证逐帧完整。缺少可比较的下一片（含片尾、声明的间断和缺口）、时间戳不足、短缺不超过 100 毫秒或 TS 片内间隔过大时，可能无法识别截断。单流 TS 还要求包的连续计数中断，fMP4 按第一条轨核对。
+
+在仓库运行 make py_test 可离线对照自制的 300 帧原片。tests/python/test_streaming.py 覆盖普通 HLS、DASH 双音轨、TS 双音轨、3–7 秒裁切、TS 包内及包边界截断、返回 HTML 七组场景。有 FFmpeg 命令时还会逐帧比对画面并核对音频频率。同一 TS 内的第二路音频仍列入 unused，未合入输出。
 
 </details>
 
@@ -219,7 +223,7 @@ source = Source(
 
 其他平台[从源码安装](https://github.com/x-haose/hs-m3u8/blob/main/CONTRIBUTING.md#从源码安装)。从 0.1.x 升级见[迁移说明](https://github.com/x-haose/hs-m3u8/blob/main/MIGRATION.md)。
 
-Rust 项目直接用引擎 [`hs-m3u8-core`](https://github.com/x-haose/hs-m3u8/blob/main/crates/core/README.md)；要图形界面用桌面下载器 [hs-dlx](https://github.com/x-haose/hs-dlx)。
+Rust 项目直接用引擎 [`hs-m3u8-core`](https://github.com/x-haose/hs-m3u8/blob/main/crates/core/README.md)；要图形界面用桌面下载器 [Solen](https://github.com/solen-app/solen)。
 
 ## 许可证
 

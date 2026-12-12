@@ -35,6 +35,7 @@ struct Task {
     cancel: CancellationToken,
     stop: CancellationToken,
     progress: watch::Sender<Progress>,
+    incomplete: Arc<std::sync::OnceLock<crate::Clip>>,
 }
 
 pub(crate) async fn run(
@@ -44,6 +45,7 @@ pub(crate) async fn run(
     cancel: CancellationToken,
     stop: CancellationToken,
     progress: watch::Sender<Progress>,
+    incomplete: Arc<std::sync::OnceLock<crate::Clip>>,
 ) -> Result<Output, Error> {
     let lock = prepare(&output).await?;
     let task = Task {
@@ -53,6 +55,7 @@ pub(crate) async fn run(
         cancel,
         stop,
         progress,
+        incomplete,
     };
     let (request, root) = (&task.request, &task.output.work_dir);
     let preference = preference_digest(&request.source.preference);
@@ -182,7 +185,29 @@ async fn run_live(
         .output
         .merged()
         .map(|(_, container)| (dir.record().streams(), container));
-    let recording = live::record(ctx, resolved.tracks, options, merge).await?;
+    let mut recording = live::record(ctx, resolved.tracks, options, merge).await?;
+    fetcher
+        .verify(&task.progress, async { Ok(()) }, |id, result, _| {
+            match result {
+                Ok(len) => crate::fetch::count_done(&task.progress, id, len),
+                Err(error) => {
+                    let Some(failure) = error.missable() else {
+                        return Err(error);
+                    };
+                    recording.missed.push(crate::Missed {
+                        session: id.name.session,
+                        track: id.track,
+                        first: id.name.sequence,
+                        last: id.name.sequence,
+                        reason: crate::MissReason::Failed(failure.kind()),
+                    });
+                    task.progress
+                        .send_modify(|p| p.segments_of(id.track, |s| s.failed += 1));
+                }
+            }
+            Ok(())
+        })
+        .await?;
     let streams = dir.record().streams();
     let stored = dir.scan(streams.len()).await?;
     let input = merge_live(&dir, &stored, streams, Some(recording))?;
@@ -232,6 +257,21 @@ async fn run_vod(
         &dir,
         merge,
         &task.progress,
+        |id, at| {
+            let before: Duration = tracks[id.track]
+                .playlist
+                .segments
+                .iter()
+                .take_while(|s| s.sequence != id.name.sequence)
+                .map(|s| Duration::from_micros(s.duration_us))
+                .sum();
+            task.incomplete
+                .set(crate::Clip {
+                    start: before + Duration::from_micros(at),
+                    end: Some(before + Duration::from_micros(id.name.duration_us)),
+                })
+                .expect("首个分片失败即结束点播");
+        },
         &task.cancel,
     )
     .await?;

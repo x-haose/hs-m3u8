@@ -52,6 +52,7 @@ mod source;
 pub mod standalone;
 mod subtitles;
 mod text_samples;
+mod timeline;
 mod timing;
 mod write;
 
@@ -67,6 +68,7 @@ pub use crate::files::{FileInput, merge_files};
 pub use crate::hls::{check, remux};
 pub use crate::iso639::language_aliases;
 pub use crate::text_samples::{TextSample, text_samples};
+pub use crate::timeline::Timeline;
 
 /// 一个不连续段组里某条轨的分片，按播放顺序；fMP4 时 `init` 是该组使用的 init 段。fMP4 的 init 段与各分片须通过
 /// [`fmp4::check`]、最后一个 box 的长度不写 0（见 [`fmp4::seal`]），合并时再核对一遍（见 [`Error::Fmp4`]）。

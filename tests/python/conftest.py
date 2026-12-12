@@ -83,6 +83,7 @@ class Server:
         """在 127.0.0.1 的随机端口上开始服务；给了 `tls` 时为 HTTPS。"""
         self._lock = threading.Lock()
         self._bodies: dict[str, bytes] = {}
+        self._first: dict[str, bytes] = {}
         self._statuses: dict[str, tuple[int, list[tuple[str, str]]]] = {}
         self._hits: dict[str, int] = {}
         self._headers: dict[str, list[tuple[str, str]]] = {}
@@ -100,11 +101,15 @@ class Server:
         host, port = self._httpd.server_address[:2]
         return f"{self._scheme}://{host!s}:{port}/{path}"
 
-    def put(self, path: str, body: bytes | str) -> None:
-        """`path` 返回 200 与 `body`（`str` 按 UTF-8 编码）。"""
+    def put(self, path: str, body: bytes | str, *, first: bytes | None = None) -> None:
+        """`path` 返回 200 与 `body`，指定 first 时首次请求返回它。"""
         with self._lock:
             self._bodies[path] = body.encode() if isinstance(body, str) else body
             self._statuses.pop(path, None)
+            if first is None:
+                self._first.pop(path, None)
+            else:
+                self._first[path] = first
 
     def status(self, path: str, code: int, headers: Iterable[tuple[str, str]] = ()) -> None:
         """`path` 返回状态码 `code` 与响应头 `headers`，没有内容。"""
@@ -164,7 +169,7 @@ class Server:
                 code, extra = self._statuses[path]
                 return code, extra, b""
             if path in self._bodies:
-                return 200, [], self._bodies[path]
+                return 200, [], self._first.pop(path, self._bodies[path])
             return 404, [], b""
 
     def _handler(self) -> type[BaseHTTPRequestHandler]:
