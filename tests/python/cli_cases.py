@@ -73,6 +73,7 @@ def test_dash_audio_identity(server: Server, tmp_path: Path) -> None:
     check_tone(path, 0, 800)
     assert server.hits("dash/init-stream1.m4s") == 0
     server.put("dash/mix.mpd", "<AdaptationSet ".join([parts[0], *parts[2:]]))
+    assert run("probe", url, "--variant", "0", "--audio-rule", "lang=zh", code=2)["kind"] == "selection"
     audio = tmp_path / "audio.mkv"
     result = run(url, "--audio-rule", "lang=zh", "-o", audio)
     assert [s["kind"] for s in result["merged"]["streams"]] == ["audio"]

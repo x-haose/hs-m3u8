@@ -244,6 +244,40 @@ async fn period_and_bitrate_filter_before_matching_segments() {
     assert_eq!(probe.tracks[0].segments, 3);
 }
 
+#[tokio::test]
+async fn separate_languages_cannot_change_mid_track() {
+    let server = Server::start().await;
+    let mpd = |lang: &str| {
+        format!(
+            r#"<MPD>
+    <Period duration="PT4S">
+      <AdaptationSet mimeType="video/mp4"><Representation id="v"><SegmentTemplate media="v-$Number$.m4s" duration="2"/></Representation></AdaptationSet>
+      <AdaptationSet mimeType="audio/mp4" lang="en"><Representation id="a" bandwidth="128"><SegmentTemplate media="a-$Number$.m4s" duration="2"/></Representation></AdaptationSet>
+      <AdaptationSet mimeType="audio/mp4" lang="zh"><Representation id="b" bandwidth="128"><SegmentTemplate media="b-$Number$.m4s" duration="2"/></Representation></AdaptationSet>
+    </Period>
+    <Period duration="PT2S">
+      <AdaptationSet mimeType="video/mp4"><Representation id="v"><SegmentTemplate media="v-$Number$.m4s" duration="2"/></Representation></AdaptationSet>
+      <AdaptationSet mimeType="audio/mp4" lang="eng"><Representation id="a" bandwidth="128"><SegmentTemplate media="a-$Number$.m4s" duration="2"/></Representation></AdaptationSet>
+      <AdaptationSet mimeType="audio/mp4" lang="{lang}"><Representation id="c" bandwidth="64"><SegmentTemplate media="c-$Number$.m4s" duration="2"/></Representation></AdaptationSet>
+    </Period></MPD>"#
+        )
+    };
+    let mut s = Source::new(server.url("index.mpd"));
+    server.put("index.mpd", mpd("en"));
+    s.rules.audio = Some("lang=en|zh,each=best".parse().unwrap());
+    let error = engine().probe(&s).await.unwrap_err().to_string();
+    assert!(
+        error.contains("Period #1") && error.contains("zh") && error.contains("en"),
+        "{error}"
+    );
+    s.rules.audio = Some("duration>0,?lang=zh".parse().unwrap());
+    let picked = engine().probe(&s).await.unwrap().master.unwrap().selected;
+    assert_eq!(picked.audio[0].language.as_deref(), Some("en"));
+    server.put("index.mpd", mpd("zho"));
+    s.rules.audio = Some("lang=en|zh,each=best".parse().unwrap());
+    assert_eq!(engine().probe(&s).await.unwrap().tracks.len(), 3);
+}
+
 #[test]
 fn invalid_rules_do_not_become_preferences() {
     for text in [

@@ -213,14 +213,33 @@ fn unmatched(kind: &str, reasons: Vec<String>) -> SelectError {
 }
 
 #[derive(Default)]
-pub(crate) struct Durations {
+pub(crate) struct SelectionContext {
     pub dash: bool,
-    pub by_url: HashMap<Url, u64>,
+    pub audio_variants: bool,
+    pub rejected: HashMap<Url, String>,
+    pub durations: HashMap<Url, u64>,
 }
 
-impl Durations {
-    fn of(&self, url: &Url) -> Option<u64> {
-        self.by_url.get(url).copied()
+impl SelectionContext {
+    pub(crate) fn new(presentation: Option<&Presentation>, rules: &TrackRules) -> Self {
+        Self {
+            dash: presentation.is_some(),
+            audio_variants: rules.audio.is_some() && presentation.is_some_and(|p| !p.has_video()),
+            ..Default::default()
+        }
+    }
+    fn audio_rule(&self, rules: &TrackRules, pref: &Preference) -> Option<TrackRule> {
+        let mut rule = rules.audio.clone()?;
+        if self.audio_variants
+            && let VariantChoice::Index(i) = pref.variant
+        {
+            rule.require.push(Condition::Index(i));
+        }
+        Some(rule)
+    }
+
+    fn duration(&self, url: &Url) -> Option<u64> {
+        self.durations.get(url).copied()
     }
 }
 
@@ -307,12 +326,13 @@ impl TrackRules {
         &self,
         master: &MasterPlaylist,
         pref: &Preference,
-        durations: &Durations,
+        context: &SelectionContext,
     ) -> Result<Selection, SelectError> {
         if self.video.is_none() && self.audio.is_none() && self.subtitles.is_none() {
             return hls::select(master, pref);
         }
         let explicit = fixed_variant(master, pref)?;
+        let audio = context.audio_rule(self, pref);
         let mut groups = HashMap::new();
         let mut rejected = vec![];
         let mut choices = vec![];
@@ -322,14 +342,19 @@ impl TrackRules {
                 continue;
             }
             let mut candidate = Candidate::video(i, v);
-            candidate.duration = durations.of(&v.uri);
+            candidate.duration = context.duration(&v.uri);
             let mut rank = vec![];
             if let Some(rule) = &self.video {
-                if !durations.dash && !v.codecs.is_empty() && candidate.codecs.is_empty() {
+                if !context.dash && !v.codecs.is_empty() && candidate.codecs.is_empty() {
                     rejected.push(format!("#{i} 仅含音频或字幕"));
                     continue;
                 }
-                if let Some(reason) = candidate.rejected(rule) {
+                if let Some(reason) = context
+                    .rejected
+                    .get(&v.uri)
+                    .cloned()
+                    .or_else(|| candidate.rejected(rule))
+                {
                     rejected.push(reason);
                     continue;
                 }
@@ -337,7 +362,7 @@ impl TrackRules {
             }
             let mut failed = false;
             for (kind, rule, group) in [
-                (RenditionKind::Audio, &self.audio, &v.audio),
+                (RenditionKind::Audio, &audio, &v.audio),
                 (RenditionKind::Subtitles, &self.subtitles, &v.subtitles),
             ] {
                 let Some(rule) = rule else { continue };
@@ -345,11 +370,11 @@ impl TrackRules {
                 let key = (
                     kind,
                     group,
-                    rule.needs_duration().then(|| durations.of(&v.uri)),
+                    rule.needs_duration().then(|| context.duration(&v.uri)),
                 );
                 // 同一组常被几十档画质引用。共享筛选结果，失败时也只展开一次候选。
                 let result = groups.entry(key).or_insert_with(|| {
-                    match rule.pick(master, kind, group, durations, &v.uri) {
+                    match rule.pick(master, kind, group, context, &v.uri) {
                         Ok(picked) => Some(picked),
                         Err(why) => {
                             rejected.push(format!("变体 #{i} {why}"));
@@ -415,7 +440,7 @@ impl TrackRules {
                 let key = (
                     kind,
                     group.as_deref(),
-                    rule.needs_duration().then(|| durations.of(&v.uri)),
+                    rule.needs_duration().then(|| context.duration(&v.uri)),
                 );
                 *choice = groups
                     .remove(&key)
@@ -423,6 +448,18 @@ impl TrackRules {
                     .expect("入选变体已匹配对应的组")
                     .0;
             }
+        }
+        if context.audio_variants
+            && let Renditions::These(tracks) = &p.audio
+            && let Some(RenditionChoice::Index(first)) = tracks.first()
+        {
+            if explicit.is_some_and(|i| i != *first) {
+                return Err(unmatched(
+                    "音频",
+                    vec![format!("所选音频 #{first} 与指定变体 #{index} 不符")],
+                ));
+            }
+            p.variant = VariantChoice::Index(*first);
         }
         hls::select(master, &p)
     }
@@ -432,11 +469,11 @@ impl TrackRules {
         &self,
         master: &MasterPlaylist,
         s: &Selection,
-        durations: &Durations,
+        context: &SelectionContext,
     ) -> Result<(), Error> {
         if let Some(rule) = &self.video {
             let mut c = Candidate::video(s.variant_index, &s.variant);
-            c.duration = durations.of(&s.variant.uri);
+            c.duration = context.duration(&s.variant.uri);
             if let Some(reason) = c.rejected(rule) {
                 return Err(unmatched("视频", vec![reason]).into());
             }
@@ -451,7 +488,7 @@ impl TrackRules {
                     || kind == RenditionKind::Audio && s.embedded_audio.contains(&i)
                 {
                     let mut c = Candidate::rendition(i, r);
-                    c.duration = durations.of(r.uri.as_ref().unwrap_or(&s.variant.uri));
+                    c.duration = context.duration(r.uri.as_ref().unwrap_or(&s.variant.uri));
                     if let Some(reason) = c.rejected(rule) {
                         return Err(unmatched("续传轨道", vec![reason]).into());
                     }
@@ -494,7 +531,7 @@ impl TrackRule {
         master: &MasterPlaylist,
         kind: RenditionKind,
         group: Option<&str>,
-        durations: &Durations,
+        context: &SelectionContext,
         variant: &Url,
     ) -> Result<(Renditions, Vec<bool>), String> {
         let mut found = vec![];
@@ -503,8 +540,14 @@ impl TrackRule {
             hls::renditions(master, kind).filter(|(_, r)| Some(r.group.as_str()) == group)
         {
             let mut c = Candidate::rendition(index, r);
-            c.duration = durations.of(r.uri.as_ref().unwrap_or(variant));
-            if let Some(reason) = c.rejected(self) {
+            let url = r.uri.as_ref().unwrap_or(variant);
+            c.duration = context.duration(url);
+            if let Some(reason) = context
+                .rejected
+                .get(url)
+                .cloned()
+                .or_else(|| c.rejected(self))
+            {
                 rejected.push(reason)
             } else {
                 found.push(c)
@@ -565,7 +608,10 @@ impl TrackRule {
 impl TrackRules {
     /// 各段按同一组硬属性筛选，duration 在所有保留段拼接后比较。
     pub(crate) fn align(&self, p: &mut Presentation, urls: &[&Url]) -> Result<(), Error> {
-        p.align(urls, |index, master, kind| {
+        p.align(urls, |index, master, kind, primary, id| {
+            let original = hls::renditions(primary, kind)
+                .find(|(_, r)| r.stable_id.as_deref() == Some(id))
+                .map(|(i, r)| Candidate::rendition(i, r));
             let mut allowed = HashSet::new();
             let mut rejected = vec![];
             let rule = match kind {
@@ -576,7 +622,17 @@ impl TrackRules {
             }
             .expect("只匹配指定了规则的类型");
             let mut consider = |c: Candidate<'_>| {
-                if let Some(reason) = c.rejected_by(rule, false) {
+                if let Some(original) = &original
+                    && (original.lang.map(language) != c.lang.map(language)
+                        || original.roles.iter().any(|role| !c.roles.contains(role))
+                        || c.roles.iter().any(|role| !original.roles.contains(role)))
+                {
+                    rejected.push(format!(
+                        "{} 与主段 {} 的语言或角色不符",
+                        c.label(),
+                        original.label()
+                    ));
+                } else if let Some(reason) = c.rejected_by(rule, false) {
                     rejected.push(reason);
                 } else {
                     allowed.insert(c.id.expect("DASH 解析后每条轨道都有 ID").to_owned());
@@ -621,7 +677,9 @@ impl TrackRules {
         m: &MasterPlaylist,
         previous: Option<&Selection>,
         pref: &Preference,
+        context: &SelectionContext,
     ) -> Result<Vec<Url>, SelectError> {
+        let audio = context.audio_rule(self, pref);
         let fixed = match previous {
             Some(s) => Some(s.variant_index),
             None => fixed_variant(m, pref)?,
@@ -643,7 +701,7 @@ impl TrackRules {
             }
             let mut viable = true;
             for (kind, group, rule) in [
-                (RenditionKind::Audio, &v.audio, &self.audio),
+                (RenditionKind::Audio, &v.audio, &audio),
                 (RenditionKind::Subtitles, &v.subtitles, &self.subtitles),
             ] {
                 let Some(rule) = rule else { continue };

@@ -192,6 +192,7 @@ impl Presentation {
     }
 
     /// 静态 MPD 中，为选中的轨道确定每段的实际来源。每个 Period 先按类型筛出允许的 ID，再在其中找最近且未占用的轨道。
+    /// 回调接收原段序号、候选清单、类型、主段清单和主段轨道 ID，返回本段允许的 ID。
     /// 整组匹配成功后才生效，分片索引和媒体分片共用同一对应关系。
     pub fn align(
         &mut self,
@@ -200,6 +201,8 @@ impl Presentation {
             usize,
             &MasterPlaylist,
             RenditionKind,
+            &MasterPlaylist,
+            &str,
         ) -> Result<HashSet<String>, hs_m3u8_hls::SelectError>,
     ) -> Result<(), hs_m3u8_hls::SelectError> {
         use hs_m3u8_hls::SelectError;
@@ -211,8 +214,19 @@ impl Presentation {
             .map(|addr| self.track(addr).ok_or(SelectError::VariantNotFound))
             .collect::<Result<Vec<_>, _>>()?;
         let mut matched = HashMap::<String, Vec<usize>>::new();
+        for track in &tracks {
+            if matched
+                .insert(track.id.clone(), Vec::with_capacity(self.periods.len()))
+                .is_some()
+            {
+                return Err(SelectError::Unmatched {
+                    kind: "DASH".into(),
+                    candidates: vec![format!("重复的轨道 ID {:?}", track.id)],
+                });
+            }
+        }
         for (i, period) in self.periods.iter().enumerate() {
-            let mut eligible = HashMap::new();
+            let mut used = HashSet::new();
             let view = (i != self.main).then(|| master(period, &self.url, true));
             for track in &tracks {
                 let kind = match track.kind {
@@ -229,23 +243,18 @@ impl Presentation {
                             candidates: vec!["缺少视频声明".into()],
                         });
                     }
-                    let ids = match eligible.entry(kind) {
-                        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                        std::collections::hash_map::Entry::Vacant(e) => {
-                            e.insert(allowed(period.index, view, kind)?)
-                        }
-                    };
-                    let index =
-                        closest(period, track, |r| ids.contains(&r.id)).ok_or_else(|| {
-                            SelectError::Unmatched {
-                                kind: format!("Period #{} {kind:?}", period.index),
-                                candidates: vec![format!(
-                                    "轨道 {:?} 没有独立的对应轨道，剩余候选 ID {ids:?}",
-                                    track.id
-                                )],
-                            }
-                        })?;
-                    ids.remove(&period.representations[index].id);
+                    let ids = allowed(period.index, view, kind, &self.master, &track.id)?;
+                    let index = closest(period, track, |r| {
+                        ids.contains(&r.id) && !used.contains(&r.id)
+                    })
+                    .ok_or_else(|| SelectError::Unmatched {
+                        kind: format!("Period #{} {kind:?}", period.index),
+                        candidates: vec![format!(
+                            "轨道 {:?} 的候选 {ids:?} 已由其他轨道使用",
+                            track.id
+                        )],
+                    })?;
+                    used.insert(&period.representations[index].id);
                     index
                 } else {
                     period
@@ -254,7 +263,10 @@ impl Presentation {
                         .position(|r| r.id == track.id)
                         .expect("轨道来自主 Period")
                 };
-                matched.entry(track.id.clone()).or_default().push(at);
+                matched
+                    .get_mut(&track.id)
+                    .expect("已为每条轨道分配下标表")
+                    .push(at);
             }
         }
         self.matched = matched;
@@ -342,7 +354,9 @@ impl Presentation {
         for (i, period) in self.periods.iter().enumerate() {
             let at = match self.matched.get(&track.id) {
                 Some(indexes) => indexes[i],
-                None => match closest(period, track, |_| true) {
+                None => match closest(period, track, |r| {
+                    r.kind != Kind::Subtitles || r.language == track.language
+                }) {
                     Some(index) => index,
                     None => continue,
                 },
@@ -375,7 +389,6 @@ fn closest(
         .iter()
         .enumerate()
         .filter(|(_, r)| r.kind == track.kind && allowed(r))
-        .filter(|(_, r)| r.kind != Kind::Subtitles || r.language == track.language)
         .min_by_key(|(_, r)| {
             (
                 r.language != track.language,

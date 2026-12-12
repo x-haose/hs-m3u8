@@ -2,7 +2,7 @@
 
 mod choose;
 mod parse;
-pub(crate) use choose::{Durations, duration};
+pub(crate) use choose::{SelectionContext, duration};
 
 use std::num::NonZeroUsize;
 

@@ -1,6 +1,6 @@
 //! 解析来源：拉取播放列表；是主播放列表时选轨，再拉取所选变体、音频与字幕 rendition 的媒体播放列表。
 
-use crate::rules::{Durations, duration};
+use crate::rules::{SelectionContext, duration};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -126,14 +126,11 @@ pub(crate) async fn list_tracks(
             "轨道时长条件需要读取分片列表，请使用 probe".into(),
         ));
     }
-    let durations = Durations {
-        dash: dash.is_some(),
-        ..Default::default()
-    };
+    let context = SelectionContext::new(dash.as_ref(), &source.rules);
     let selection = source.rules.choose(
         &playlist,
         &with_language_aliases(&source.preference),
-        &durations,
+        &context,
     )?;
     if let Some(p) = dash.as_mut() {
         source.rules.align_selection(p, &selection)?;
@@ -223,8 +220,8 @@ pub(crate) async fn resolve_playlist(
             (p.master.clone(), Some(p))
         }
     };
-    let audio_only =
-        audio_only || source.rules.audio.is_some() && dash.as_ref().is_some_and(|p| !p.has_video());
+    let mut context = SelectionContext::new(dash.as_ref(), &source.rules);
+    let audio_only = audio_only || context.audio_variants;
     let previous = match recorded {
         Some(record) => match record.find(&master, audio_only) {
             Some(s) => Some(s),
@@ -232,17 +229,23 @@ pub(crate) async fn resolve_playlist(
         },
         None => None,
     };
-    let mut durations = Durations {
-        dash: dash.is_some(),
-        ..Default::default()
-    };
     if source.rules.needs_duration() {
-        for url in source
-            .rules
-            .duration_urls(&master, previous.as_ref(), &source.preference)?
+        for url in
+            source
+                .rules
+                .duration_urls(&master, previous.as_ref(), &source.preference, &context)?
         {
             let us = if let Some(p) = dash.as_mut() {
-                source.rules.align(p, &[&url])?;
+                match source.rules.align(p, &[&url]) {
+                    Ok(()) => (),
+                    Err(Error::Select(e @ hls::SelectError::Unmatched { .. }))
+                        if previous.is_none() =>
+                    {
+                        context.rejected.insert(url, e.to_string());
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
                 let track = p.track(&url).expect("时长候选来自同一份 MPD");
                 duration(&dash::media(http, p, &track, Attempts::Retrying, cancel).await?)
             } else {
@@ -252,19 +255,19 @@ pub(crate) async fn resolve_playlist(
                 us
             };
             if let Some(us) = us {
-                durations.by_url.insert(url, us);
+                context.durations.insert(url, us);
             }
         }
     }
     let mut selection = match previous {
         Some(s) => {
-            source.rules.verify(&master, &s, &durations)?;
+            source.rules.verify(&master, &s, &context)?;
             s
         }
         None => source.rules.choose(
             &master,
             &with_language_aliases(&source.preference),
-            &durations,
+            &context,
         )?,
     };
     let periods = dash.iter().flat_map(Presentation::periods).collect();
@@ -314,13 +317,13 @@ pub(crate) async fn resolve_playlist(
     }
     selection.subtitles.retain(|s| kept.contains(&s.index));
     // 多条轨道同时匹配时，后续 Period 需要分配互不重复的 Representation。
-    if durations.dash && source.rules.needs_duration() {
+    if context.dash && source.rules.needs_duration() {
         for track in &tracks {
             if let Some(us) = duration(&track.playlist) {
-                durations.by_url.insert(track.url.clone(), us);
+                context.durations.insert(track.url.clone(), us);
             }
         }
-        source.rules.verify(&master, &selection, &durations)?;
+        source.rules.verify(&master, &selection, &context)?;
     }
     let record = match recorded {
         Some(record) => record.clone(),
