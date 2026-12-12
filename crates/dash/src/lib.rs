@@ -113,14 +113,10 @@ pub struct Presentation {
 /// 定下哪些取得到。
 pub fn parse(text: &str, url: &Url, now: SystemTime) -> Result<Presentation, Error> {
     let mpd = mpd::parse(text, url, now)?;
-    // 没写时长的是直播里还没结束的那个
-    let length = |i: usize| mpd.periods[i].duration_us.unwrap_or(u64::MAX);
-    let main = (0..mpd.periods.len())
-        .max_by_key(|&i| (length(i), std::cmp::Reverse(i)))
-        .ok_or_else(|| Error::Malformed {
-            line: mpd.line,
-            what: "没有内容".to_owned(),
-        })?;
+    let main = longest(&mpd.periods).ok_or_else(|| Error::Malformed {
+        line: mpd.line,
+        what: "没有内容".to_owned(),
+    })?;
     let master = master(&mpd.periods[main], &mpd.url);
     Ok(Presentation {
         master,
@@ -132,7 +128,69 @@ pub fn parse(text: &str, url: &Url, now: SystemTime) -> Result<Presentation, Err
     })
 }
 
+// 没写时长的是直播里还没结束的那个。
+fn longest(periods: &[Period]) -> Option<usize> {
+    (0..periods.len()).max_by_key(|&i| {
+        (
+            periods[i].duration_us.unwrap_or(u64::MAX),
+            std::cmp::Reverse(i),
+        )
+    })
+}
+
+/// MPD 中有内容的 Period，index 为原 XML 中从 0 开始的位置，含空 Period。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeriodInfo {
+    pub index: usize,
+    pub id: Option<String>,
+    pub duration_us: Option<u64>,
+}
+
 impl Presentation {
+    pub fn periods(&self) -> impl Iterator<Item = PeriodInfo> + '_ {
+        self.periods.iter().map(|p| PeriodInfo {
+            index: p.index,
+            id: p.id.clone(),
+            duration_us: p.duration_us,
+        })
+    }
+
+    /// 按原序号保留 Period。跨过删去的部分时重新开始不连续段。没有留下任何内容时返回 None。
+    pub fn retain_periods(mut self, indexes: &[usize]) -> Option<Self> {
+        let mut last = None;
+        let mut group = 0;
+        self.periods.retain_mut(|p| {
+            if !indexes.contains(&p.index) {
+                last = None;
+                return false;
+            }
+            p.joined &= last == Some(p.discontinuity);
+            last = Some(p.discontinuity);
+            if !p.joined {
+                group = p.start_us / 1000;
+            }
+            p.discontinuity = group;
+            true
+        });
+        self.main = longest(&self.periods)?;
+        self.master = master(&self.periods[self.main], &self.url);
+        Some(self)
+    }
+
+    /// 各 Period 的可选轨和实际参与拼接的轨道 ID。没有匹配的 Period 也列出。
+    pub fn corresponding<'a>(
+        &'a self,
+        track: &'a Track,
+    ) -> impl Iterator<Item = (usize, MasterPlaylist, Option<&'a str>)> + 'a {
+        self.periods.iter().map(move |p| {
+            (
+                p.index,
+                master(p, &self.url),
+                closest(p, track).map(|r| r.id.as_str()),
+            )
+        })
+    }
+
     /// 直播里接着上次拉到的 `previous`：两边都有的 Period 沿用那时的不连续段序号，接着它们的新 Period 也一样。时间线相接的几个
     /// Period 里第一个滑出清单后，各轨的分片仍在原来的段里。
     pub fn follow(&mut self, previous: &Presentation) {
@@ -289,6 +347,8 @@ fn master(period: &Period, url: &Url) -> MasterPlaylist {
                 }
             }
             Variant {
+                roles: r.roles.clone(),
+                name: r.label.clone(),
                 uri: track_address(url, r),
                 bandwidth: r.bandwidth,
                 resolution: r.resolution,
@@ -312,6 +372,8 @@ fn master(period: &Period, url: &Url) -> MasterPlaylist {
             let better =
                 |other: &Representation| other.set == r.set && other.bandwidth > r.bandwidth;
             Rendition {
+                roles: r.roles.clone(),
+                codecs: r.codecs.clone(),
                 kind: if audio {
                     RenditionKind::Audio
                 } else {

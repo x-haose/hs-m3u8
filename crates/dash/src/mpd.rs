@@ -24,6 +24,8 @@ pub(crate) struct Mpd {
 
 #[derive(Debug, Clone)]
 pub(crate) struct Period {
+    pub index: usize,
+    pub id: Option<String>,
     /// 呈现时间线上的起点，微秒
     pub start_us: u64,
     /// 微秒；清单里推不出时为 None
@@ -193,6 +195,8 @@ pub(crate) fn parse(text: &str, url: &Url, now: SystemTime) -> Result<Mpd, Error
             None => next.map(|next| next.saturating_sub(start)),
         };
         let mut period = Period {
+            index: i,
+            id: node.attribute("id").map(str::to_owned),
             start_us: start,
             duration_us: length,
             discontinuity: start / 1000,
