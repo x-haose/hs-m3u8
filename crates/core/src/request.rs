@@ -103,7 +103,8 @@ pub struct HttpOptions {
     /// User-Agent、Accept-Language（系统的首选语言，读不出时为 `en-US,en;q=0.9`），https 地址另补 Sec-CH-UA、
     /// Sec-CH-UA-Mobile、Sec-CH-UA-Platform；Accept 为 `*/*`。识别、探测与下载时，没给 Accept 和 User-Agent 的请求收到 406 后，
     /// 按在地址栏打开再请求一次，另补网页导航的 Accept 与 Upgrade-Insecure-Requests，https 地址在没给 Referer 与任一 Sec-Fetch-* 时补
-    /// Sec-Fetch-Site、Sec-Fetch-Mode、Sec-Fetch-User、Sec-Fetch-Dest。有 User-Agent 时一个都不补
+    /// Sec-Fetch-Site、Sec-Fetch-Mode、Sec-Fetch-User、Sec-Fetch-Dest。有 User-Agent 时一个都不补。文件任务随后各段
+    /// 沿用首个成功响应的协商结果，调用方与回调给的请求头始终优先
     pub headers: Vec<(String, String)>,
     /// 调用方持有的 Cookie 存储，跨任务保存；None 时每个任务各用一个，任务结束即丢。给了它时 `headers` 里不能有 Cookie
     pub cookies: Option<Arc<dyn CookieStore>>,

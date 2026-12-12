@@ -743,3 +743,18 @@ async fn same_length_login_page_is_not_the_expected_file() {
         assert_eq!(std::fs::read(path).unwrap(), login.as_bytes());
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ranges_keep_the_negotiated_representation() {
+    let server = Server::start().await;
+    server.vary_accept("resource", b"AAAAAAAA", b"BBBBBBBB");
+    let path = test_dir("http_vary").join("result");
+    let mut request = FileRequest::new(
+        Source::new(server.url("resource")),
+        FileOutputOptions::new(path.clone()),
+    );
+    request.chunk_size = std::num::NonZeroU64::new(4);
+    engine().start_file(request).unwrap().wait().await.unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), b"AAAAAAAA");
+    assert_eq!(server.hits("resource"), 3);
+}

@@ -21,6 +21,8 @@ enum Entry {
     RetryAfter(StatusCode, String),
     /// 请求的 Accept 不以 `text/html` 开头时回 406；不理 Range
     Navigation(Vec<u8>, &'static str),
+    /// 首次只接受网页导航，之后按 Accept 返回两份不同的内容。
+    VaryAccept(Vec<u8>, Vec<u8>),
 }
 
 /// 收到请求后先通知测试，再等测试放行。
@@ -84,6 +86,10 @@ impl Server {
             .lock()
             .unwrap()
             .insert(path.into(), entry);
+    }
+
+    pub(crate) fn vary_accept(&self, path: &str, navigation: &[u8], other: &[u8]) {
+        self.insert_counted(path, Entry::VaryAccept(navigation.to_vec(), other.to_vec()));
     }
 
     /// 依次返回 `bodies`：放入后的第 n 次请求得到第 n 个，之后一直是最后一个。
@@ -228,6 +234,10 @@ async fn serve(State(state): State<Arc<ServerState>>, uri: Uri, headers: HeaderM
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
 
+    let navigation = headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|a| a.starts_with("text/html"));
     let nth = |len: usize| (hits - 1).min(len - 1);
     let body = match state.entries.lock().unwrap().get(&path) {
         None => return StatusCode::NOT_FOUND.into_response(),
@@ -244,9 +254,17 @@ async fn serve(State(state): State<Arc<ServerState>>, uri: Uri, headers: HeaderM
             };
             return (StatusCode::FOUND, [(header::LOCATION, location)]).into_response();
         }
+        Some(Entry::VaryAccept(page, other)) => {
+            if navigation {
+                page.clone()
+            } else if hits == 1 {
+                return StatusCode::NOT_ACCEPTABLE.into_response();
+            } else {
+                other.clone()
+            }
+        }
         Some(Entry::Navigation(body, mime)) => {
-            let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
-            if !accept.is_some_and(|a| a.starts_with("text/html")) {
+            if !navigation {
                 return StatusCode::NOT_ACCEPTABLE.into_response();
             }
             return ([(header::CONTENT_TYPE, *mime)], body.clone()).into_response();

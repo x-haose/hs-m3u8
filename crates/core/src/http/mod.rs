@@ -6,8 +6,8 @@ mod client;
 mod speed;
 
 use std::hash::BuildHasher;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use hs_m3u8_hls::ByteRange;
@@ -97,8 +97,8 @@ pub(crate) struct Http {
     deadline: Deadline,
     /// 请求的进展报给它（任务的进度）；探测、认出地址、取回小资源与调用接口时为 None
     observer: Option<Arc<dyn Observer>>,
-    /// 识别、探测与下载时允许根据 406 协商 Accept，取回小资源时保留原始响应。
-    negotiate: bool,
+    /// 单个文件的所有范围与重试沿用首个成功响应的请求方式，避免拼接随 Accept 改变的内容。
+    file_navigation: OnceLock<bool>,
     /// 已发出（或正要发出）、响应体还没读完的请求数；等限速、等引擎名额的不算
     in_flight: Arc<AtomicUsize>,
     /// 下一次退避的 [`RetryWaiting::id`]
@@ -207,15 +207,17 @@ impl Http {
             timeouts: options.timeouts,
             deadline,
             observer,
-            negotiate: true,
+            file_navigation: OnceLock::new(),
             in_flight: Arc::default(),
             next_wait: AtomicU64::new(0),
             jitter: std::hash::RandomState::new(),
         })
     }
 
-    pub(crate) fn without_negotiation(mut self) -> Self {
-        self.negotiate = false;
+    pub(crate) fn without_negotiation(self) -> Self {
+        self.file_navigation
+            .set(false)
+            .expect("取回小资源之前没有发出请求");
         self
     }
 
@@ -489,7 +491,8 @@ impl Http {
         Ok(parts)
     }
 
-    /// 每次 GET 只为本次被拒的默认 Accept 协商一次。重新调用回调以更新签名，与首次请求共用名额和范围。
+    /// 默认 Accept 被拒时至多协商一次。重新调用回调以更新签名，与首次请求共用名额和范围。
+    /// 文件任务先收到首个响应再启动其他连接。清单和分片各自协商。
     async fn send(
         &self,
         purpose: Purpose,
@@ -497,13 +500,20 @@ impl Http {
         request: &RangeRequest,
         cancel: &CancellationToken,
     ) -> Result<(Url, reqwest::Response, Clock), Error> {
-        let mut navigate = false;
+        let file = (purpose == Purpose::File).then_some(&self.file_navigation);
+        let fixed = file.and_then(OnceLock::get);
+        let mut navigate = fixed.is_some_and(|&n| n);
         loop {
             let parts = self.prepare(purpose, url).await?;
             let (response, clock) = self.send_get(navigate, &parts, request, cancel).await?;
+            if response.status().is_success()
+                && let Some(mode) = file
+            {
+                mode.get_or_init(|| navigate);
+            }
             if response.status() != StatusCode::NOT_ACCEPTABLE
                 || navigate
-                || !self.negotiate
+                || fixed.is_some()
                 || parts.headers.iter().any(|(name, _)| {
                     name.eq_ignore_ascii_case("accept") || name.eq_ignore_ascii_case("user-agent")
                 })
