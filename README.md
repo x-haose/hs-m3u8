@@ -100,6 +100,39 @@ request = JobRequest(
 )
 ```
 
+### 按硬条件选轨
+
+```python
+import asyncio
+
+from hs_m3u8 import Engine, SelectError, SelectFailure, Source
+
+
+async def inspect() -> None:
+    source = Source(
+        "https://example.com/film.mpd",
+        video_rule="height<=1080,?codec=avc1",
+        audio_rule="lang=zh|en,role!=commentary,?role=main,each=best",
+        subtitle_rule="role=forced",
+        period="id!=ad",
+    )
+    try:
+        probe = await Engine().probe(source)
+    except SelectError as error:
+        if isinstance(error.reason, SelectFailure.Unmatched):
+            print(error.reason.kind, error.reason.candidates)
+        raise
+    if probe.master is not None:
+        print(probe.master.periods, probe.master.selected.audios)
+
+
+asyncio.run(inspect())
+```
+
+把同一个 `source` 传给 `JobRequest` 即可下载。上例要求高度不超过 1080、至少一条中文或英文非解说音轨和强制字幕。每种命中语言各选一条，优先主声。没有 AVC 时允许其他视频编码。只希望优先中文可用 `audio_rule="?lang=zh"`，只有英文时仍可选中英文。只在静态 MPD 使用 `period`。HLS 没有独立声明的内封音频可按序号选，不能按未声明的语言筛选。
+
+完整字段、单位、角色识别、续传和[自制样本对照](crates/cli/README.md#自制样本与复现)见 [CLI 选轨说明](crates/cli/README.md#硬条件与偏好)。[端到端测试](tests/python/test_advanced_selection.py)使用两条同语言音轨，验证成品主声 800 Hz、解说 400 Hz 及指定日语时的候选错误。
+
 ### 全部音轨与字幕，存成 MKV
 
 ```python

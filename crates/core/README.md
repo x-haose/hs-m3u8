@@ -39,6 +39,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 音频组里的条目可用 `Renditions::These` 指定。没有音频声明时默认取变体内第一路音频。有声明时按清单选轨，未写 URI 的条目按语言匹配变体内音频，语言缺失或重复时按同组无 URI 声明的序号区分。`Renditions::Muxed(1)` 只取第二路（按输入顺序只数音频，从 0 起）。`Renditions::All` 保留所选各输入中的全部音频。`merged.report.unused` 列出所取类型中未选中的输入流，流下标包括视频。仅保存本地 HLS 时，所下载的分片原样保留。
 
+## 选轨规则
+
+```rust no_run
+use hs_m3u8_core::{Compare, Condition, Engine, Role, Source, Take, TrackRule};
+
+async fn inspect(engine: &Engine, source: &mut Source) -> Result<(), hs_m3u8_core::Error> {
+    source.rules.video = Some(TrackRule {
+        require: vec![Condition::Height(Compare::Le, 1080)],
+        ..Default::default()
+    });
+    source.rules.audio = Some(TrackRule {
+        require: vec![Condition::Language(vec!["zh".into(), "en".into()])],
+        exclude: vec![Condition::Role(vec![Role::Commentary])],
+        prefer: vec![Condition::Role(vec![Role::Main])],
+        take: Take::Each(Some(std::num::NonZeroUsize::MIN)),
+    });
+    let probe = engine.probe(source).await?;
+    if let Some(master) = probe.master {
+        println!("{:?}", master.selected.audio);
+    }
+    Ok(())
+}
+```
+
+`Source::new` 默认使用旧偏好。规则按类别独立生效，音频规则要求旧音频偏好为 Default，字幕规则要求旧字幕偏好为 None。视频规则与旧画质偏好可组合，先过滤再排序。上例每种命中语言选一条，语言别名归并，地区和文字子标签保留。缺失属性不能满足正向条件。没有组合满足要求时，`Error::Select(hls::SelectError::Unmatched { kind, candidates })` 给出原因。
+
+`TrackRules::parse(video, audio, subtitles, period)` 与 CLI、Python 使用相同的[表达式](../cli/README.md#硬条件与偏好)。类型化条件的帧率单位为千分之一帧每秒，码率为 bit/s，时长为微秒。`list_tracks` 只读入口，轨道时长条件需要 `probe`。静态 DASH 先保留指定 Period，跨段按同一组硬条件确定实际分片。动态 MPD 暂不接受高级规则。下载用 `JobRequest::new(source, output)`，已有任务按记录的身份找回原轨道并复核硬条件。
+
 ## FFmpeg
 
 FFmpeg 静态链接：在 aarch64-apple-darwin、x86_64 与 aarch64 的 unknown-linux-gnu、x86_64-pc-windows-msvc 四个目标上，构建时从 hs-m3u8 仓库的 GitHub Release 下载预编译的 FFmpeg 并按写死的 SHA-256 校验，不用装别的。

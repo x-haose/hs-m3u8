@@ -48,6 +48,34 @@ hs-m3u8 completions fish | source
 - 模板先探测并按轨道身份匹配，可能多请求一次清单。{resolution} 需要已声明的宽高，{language} 需要所选独立音频的语言，限英文字母、数字、连字符和下划线，多条以 + 相连。信息不全时报错。
 - `--clip 3:7` 按秒裁切，`--clip 3:` 保留到末尾。只转封装，实际边界受关键帧和音频包限制。本地 HLS 保留整片，内封流筛选和精确裁切仅对合并文件生效。`--hls DIR` 可以单独用，也可同时指定合并文件。`--subtitle-files srt` 或 vtt 另存字幕。`--no-embed` 关闭字幕内封。
 
+## 硬条件与偏好
+
+先用 `hs-m3u8 probe URL --json` 看各组声明。规则同样适用于 probe、download 和 record。含比较符、问号或竖线的参数要加引号。
+
+```sh
+hs-m3u8 "$URL" --video-rule 'height<=1080,?codec=avc1' --audio-rule 'lang=zh,role=main' -o film.mkv
+hs-m3u8 "$URL" --audio-rule 'role!=commentary,?role=main,each=best' --subtitle-rule 'role=forced' -o signs.mkv
+hs-m3u8 "$MPD" --period 'id=film,duration>=10' --audio-rule 'lang=zh|en,each=2' -o feature.mkv
+```
+
+- 逗号连接的硬条件须同时成立。缺少宽高时 `height<=720` 不命中。所有候选超限就失败。`--max-height 720` 仍按短边偏好回退。
+- `role!=commentary` 与 `!role=commentary` 均排除解说，`!height>720` 排除已知高度超过 720 的变体。排除只作用于命中项。要确保已声明为主声，用 `role=main`。
+- `?` 开头的偏好按书写顺序比较，全部落空仍从可用候选中选。先比视频偏好，再比音频和字幕偏好，最后用画质偏好。音轨与字幕同分时优先主声、默认、非强制、较高码率和较多声道，最后按原序。指定音频或字幕规则需要相应的轨道声明。与同类旧选项 `--audio` 或 `--subtitles` 互斥。
+- `lang=zh|en` 匹配任一语言，不要求两种都存在。`each=best`、`each=2`、`each=all` 分别取每种命中语言的最佳一条、至多两条、全部。语言别名合并，地区和文字子标签分别分组，未声明语言的同组。`take=best`、`take=2`、`take=all` 对整个组应用相同的数量规则。省略数量时只选一条。多选只用于音频和字幕，包含同一内容的不同码率声明。
+
+| 字段 | 匹配方式 |
+| --- | --- |
+| id、index | ID 区分大小写，取 HLS 稳定 ID 或 DASH 列出的 Representation ID。index 为同类声明从 0 开始的序号 |
+| lang、name、codec、role | 可用竖线列出多个值。语言支持主标签和别名，例如 zh 命中 zho、zh-Hans。名称按完整文本匹配，英文忽略大小写。编码可写 avc1 或 avc1.64000c |
+| channels | 音频声道数，6/JOC 按 6 算 |
+| width、height、resolution、fps | 视频原始宽高、精确宽高对如 1920x1080、帧每秒（至多三位小数） |
+| bitrate、duration | bit/s、分片声明时长之和（秒，至多六位小数）。HLS 时长筛选会读取可行候选的子清单，直播未结束时总时长未知 |
+| --period | 只用于静态 DASH。可按 id、index、duration 过滤，保留所有匹配段的原顺序。序号按原 MPD 从 0 起，时长按该段的声明或时间边界计算 |
+
+数值可用 `<`、`<=`、`=`、`>=`、`>` 或 `!=`，index 与 resolution 仅支持相等与排除。角色为 main 主声、dub 配音、commentary 解说、description 口述影像、forced 强制字幕。按 DASH Role、HLS CHARACTERISTICS 和 FORCED 标志识别，缺少可识别角色时还匹配完整音轨名称，如 Main、Commentary、解说。仅名称含有相关字样不能证明是强制字幕。HLS 音频组中有多种编码而无法区分时，按编码的必选条件不能命中。规则作用于清单声明，单个独立音频输入内仍取第一路。内封音频按声明筛选需要合并文件，本地 HLS 原样保存分片。
+
+静态 DASH 在保留的最长 Period 选轨，其他段在满足硬条件的候选中寻找对应轨道。音轨及字幕须保持同一语言标签和角色，找不到对应轨道时报错。纯音频 MPD 使用音频规则时只下载所选音轨，输出合并文件。动态 MPD 不接受高级规则。未命中时退出 2，`--json` 终态错误的 `selection.candidates` 列出候选及原因。续传使用原规则，按原身份复核硬条件，不因新增候选而自动换轨。
+
 ## 续传、停止和离线导出
 
 重复原命令可续传。默认任务目录与主输出同级，文件去掉扩展名加 .hsdl，可用 `--work-dir DIR` 指定。保留来源、选轨、区间和任务目录，MP4 合并不支持时把同名输出改为 MKV 重试。核心可能重取分片核对身份。对已有录制改选轨内音频时要同时指定合并文件。成功后默认清理任务目录，后续还要导出时加 `--keep-work-dir`。覆盖已有成品需要显式指定 `--overwrite`。
@@ -105,4 +133,24 @@ N_m3u8DL-RE "$URL" --disable-update-check --save-name movie -M format=mkv --thre
 
 恢复另测单并发，第四片断开连接，随后恢复服务重跑原命令。分别用 `--concurrency 1 --attempts 1`、`--thread-count 1 --download-retry-count 0`。自动命名时 hs-m3u8 重启请求四片（含一次内容复核），RE 用时间戳新建任务请求六片。固定文件名时 RE 首次继续取后两片，重启仅补一片，hs-m3u8 首次在故障处停止，重启仍需四片。两者重启后均得到 300 帧。
 
-这些结果只适用于指定样本和命令。未覆盖长时公网直播、原生 x86_64 机器和播放器人工验收。复杂选轨表达式、只下载字幕、导入外部轨道和在已有任务上补轨仍有限制。
+这些结果只适用于指定样本和命令。未覆盖长时公网直播、原生 x86_64 机器和播放器人工验收。
+
+### 高级选轨对照
+
+2026-12-13 使用上述 macOS 环境和同一官方 RE，hs-m3u8 为 0.3.0 release。取相同并发的 MKV 命令，保留输出、并发与重试参数，将选轨参数换为下表各项，交替三轮。RE 的 ID 过滤按 GroupId 匹配，role 的帮助限定为 DASH。
+
+```sh
+make UV_PYTHON=3.13 VENV=target/venv313 cli_test
+UV_PROJECT_ENVIRONMENT=target/venv313 uv run --no-sync pytest tests/python/test_advanced_selection.py
+cargo test -p hs-m3u8-core --test e2e rules::
+```
+
+| 样本、操作 | hs-m3u8 | RE |
+| --- | --- | --- |
+| 将 dash/test.mpd 两条音频都标为 zho，分别声明 commentary 和 main | `--audio-rule 'lang=zh,role=main'` 得 800 Hz，改为 commentary 得 400 Hz | `-sv best -sa 'lang=zho:role=main:for=best'` 及 commentary 结果相同 |
+| 原 MPD 缺日语 | `--audio-rule lang=ja` 列出英中候选，退出 2，无成品 | `-sv best -sa 'lang=ja:for=best'` 退出 0，只有视频 |
+| 将 list.m3u8、multi.m3u8 列为 320×180、500000 和 600000 bit/s 两档 | 分别用 `--video-rule 'height<=90'`、`--video-rule 'bitrate<=400000'`，退出 2，列出各档与未满足条件 | 分别用 `-sv 'res=^.*x([0-9]|[1-8][0-9]|90)$:for=best'`、`-sv bwMax=400:for=best`，退出 1，无成品 |
+| HLS 同语言普通字幕与 FORCED=YES 的 Signs，字幕内容为第 3 至 4 秒的 Signs | `--subtitle-rule role=forced` 与 `--subtitle-rule name=Signs` 都保留文字和 forced 标记 | `-ss role=ForcedSubtitle:for=best` 未选入，改用 `-ss name=Signs:for=best` 有文字，forced 为 0 |
+| 原 MPD 复制为两个 12 秒 Period，ID 为 ad、film，第一段媒体路径加 ad- 前缀 | `--period id=film --audio-rule lang=zh` 只请求第二段，300 帧和 800 Hz | `-sv period=film:for=best -sa period=film:lang=zho:for=best` 无匹配，退出 1 |
+
+这些结果只覆盖指定样本和命令。RE 的正则表达式、按 URL 筛选、只下载字幕和导入外部轨道等功能仍有差距。
