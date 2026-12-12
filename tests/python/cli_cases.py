@@ -181,6 +181,27 @@ def test_signal(server: Server, tmp_path: Path, command: str) -> None:
         assert output.is_file()
 
 
+def test_live_reselect_with_renewed_url(server: Server, tmp_path: Path) -> None:
+    serve(server)
+    manifest = (SAMPLES / "multi.m3u8").read_text().replace("#EXT-X-PLAYLIST-TYPE:VOD\n", "")
+    server.put("live.m3u8", manifest.replace("#EXT-X-ENDLIST\n", ""))
+    url = server.url("live.m3u8")
+    work = tmp_path / "capture"
+    options = ["--work-dir", str(work), "--keep-work-dir", "--max-duration", "12"]
+    run("record", url + "?t=1", *options, "--audio", "muxed:0", "-o", tmp_path / "first.mkv")
+    record = (work / "job.json").read_bytes()
+    error = run(
+        "record", url + "?t=1", *options, "--reselect", "--audio", "muxed:2", "--hls", tmp_path / "replay", code=2
+    )
+    assert error["kind"] == "invalid_input"
+    assert (work / "job.json").read_bytes() == record
+    output = tmp_path / "second.mkv"
+    run("record", url + "?t=2", *options, "--reselect", "--audio", "muxed:1", "-o", output)
+    check_tone(output, 0, 800)
+    run("export", work, "-o", tmp_path / "offline.mkv")
+    check_tone(tmp_path / "offline.mkv", 0, 800)
+
+
 def test_noninteractive(tmp_path: Path) -> None:
     assert run("probe", "x", "--speed-limit", "2", code=2)["kind"] == "invalid_input"
     assert run("download", "x", "-o", "x.mp4", "--attempts", "0", code=2)["kind"] == "invalid_input"

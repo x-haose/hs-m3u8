@@ -189,11 +189,26 @@ async fn run_live(
         cancel: &task.cancel,
         stop: &task.stop,
     };
+    let streams = resolved.streams();
+    if task.output.merged().is_none()
+        && dir.selection_pending()
+        && streams != dir.record().streams()
+    {
+        return Err(Error::InvalidInput(
+            "改选已录分片内的音频需要指定合并文件".into(),
+        ));
+    }
     let merge = task
         .output
         .merged()
-        .map(|(_, container)| (resolved.streams(), container));
+        .map(|(_, container)| (streams, container));
     let mut recording = live::record(ctx, resolved.tracks, options, merge).await?;
+    if dir.selection_pending() {
+        return Err(Error::WorkDir {
+            path: dir.layout().root().to_path_buf(),
+            problem: WorkDirProblem::SourceUnverified,
+        });
+    }
     fetcher
         .verify(&task.progress, |id, result, _| {
             match result {

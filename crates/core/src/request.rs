@@ -211,7 +211,7 @@ pub struct JobRequest {
     /// 内容而记录找不回、或偏好的写法变了（如重新探测后再选）；换清晰度另开任务目录。选出的轨与记录的身份不同时（含来源
     /// 从主播放列表换成某一档的媒体播放列表，或反过来），与地址变了一样先核对已下载的是同一份内容（见 [`Source::url`]、
     /// [`LiveOptions`]），核对上才沿用目录、改记，否则报 [`crate::WorkDirProblem::SourceUnverified`]、记录不变；身份相
-    /// 同只差偏好时直接改记。轨道结构（各轨的取流方式：独立音频、字幕的条数）与记录的不同仍报
+    /// 同只差偏好时直接改记。已有录制改选轨内音频时须指定合并文件，核对录制内容后才改记。轨道结构与记录的不同仍报
     /// [`crate::WorkDirProblem::TracksMismatch`]，点播的分片与记录的不一致仍报 [`crate::WorkDirProblem::PlanChanged`]
     pub reselect: bool,
 }
@@ -422,7 +422,7 @@ pub fn check_option_header(name: &str, value: &str) -> Result<(), String> {
 /// 这次不录的轨同样核对），且没有一条轨内容不同时，接着录：补上窗口内之前没录完的分片，时间线连续，之前没录到的轨从窗口
 /// 起点并入；否则另起一段，与之前的首尾相接（中断期间的内容不在输出中），之前录过的分片不重录，另起的一段里有轨这次不录
 /// （已录满或没有内容）时报 [`crate::WorkDirProblem::Unaligned`]。最后一并合并。地址与记录的不同时，接着录才改记，另起
-/// 一段报 [`crate::WorkDirProblem::SourceUnverified`]，这次没有要录的轨（都已录满或已结束）时不改记，直接合并；重新选
+/// 一段报 [`crate::WorkDirProblem::SourceUnverified`]，这次没有要录的轨时核对一致才改记，未核实的改选报错；重新选
 /// 出的轨身份与记录的不同（见 [`JobRequest::reselect`]）而目录里已有它的分片时，须它自己接得上（已录满的同样核对），
 /// 别的轨接得上不算，否则同样报错；字幕轨不参与核对，这种情况一定报错。不联网、只合并已录到的部分用
 /// [`crate::Engine::merge_recorded`]。
