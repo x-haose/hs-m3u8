@@ -153,6 +153,10 @@ pub(crate) async fn record(
 ) -> Result<Outcome, Error> {
     let dir = ctx.dir;
     let stored = dir.scan(tracks.len()).await?;
+    ctx.fetcher
+        .observed
+        .recorded(dir, &stored, ctx.cancel)
+        .await?;
     count_stored(&stored, ctx.progress);
     let now = Instant::now();
     // 按轨号：音视频轨为 true，字幕轨为 false

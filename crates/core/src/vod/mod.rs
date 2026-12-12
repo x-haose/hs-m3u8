@@ -6,7 +6,7 @@ use std::cmp::Reverse;
 use std::ops::Range;
 
 use hs_m3u8_hls::{InitSection, Segment};
-use hs_m3u8_remux::{Container, Streams, Timeline};
+use hs_m3u8_remux::{Container, Streams};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -55,10 +55,10 @@ pub(crate) async fn download(
         for lead_in in 1.. {
             let inits = store_inits(&direct, &plan, layout, &mut stored, &scratch, cancel).await?;
             let names = names(&plan, &inits);
+            fetcher.observed.load(dir, names.clone(), cancel).await?;
             // 往前多取的分片下载之前，也要核对过已完成的
             if !verified {
-                verified =
-                    verify_completed(&direct, fetcher.limit(), &plan, &names, dir, cancel).await?;
+                verified = verify_completed(fetcher, &plan, &names, dir, cancel).await?;
             }
             if starts_in_time(
                 fetcher,
@@ -88,8 +88,9 @@ pub(crate) async fn download(
     let inits = store_inits(&direct, &plan, layout, &mut stored, progress, cancel).await?;
     plan.check_inits(&inits)?;
     let names = names(&plan, &inits);
+    fetcher.observed.load(dir, names.clone(), cancel).await?;
     if !verified {
-        verified = verify_completed(&direct, fetcher.limit(), &plan, &names, dir, cancel).await?;
+        verify_completed(fetcher, &plan, &names, dir, cancel).await?;
     }
 
     let mut items = items(&plan, &names, layout);
@@ -114,19 +115,10 @@ pub(crate) async fn download(
     }
     let rest = items.into_iter().flatten().flatten().collect();
     fetch(fetcher, rest, progress).await?;
-    // 旧目录看似已全部完成，直到比对时间线才发现还要下载。此时也须先核对来源。
-    let limit = fetcher.limit();
-    let before_refetch = async {
-        if !verified {
-            verify_completed(&direct, limit, &plan, &names, dir, cancel).await?;
-        }
-        Ok(())
-    };
     fetcher
-        .verify(progress, before_refetch, |id, result, at| {
+        .verify(progress, |id, result, at| {
             if let Err(Error::Segment { cause, .. }) = &result
                 && matches!(**cause, Error::Incomplete { .. })
-                && let Some(at) = at
             {
                 incomplete(id, at);
             }
@@ -200,20 +192,26 @@ const RECHECK_TRIES: usize = 16;
 /// 见 [`download`]：要核对的组里已完成的分片重新下载，与已存的比较；都相同而记录须核对时改记。计划里的都已完成、不必核对时
 /// 返回 false。
 async fn verify_completed(
-    direct: &Direct,
-    limit: usize,
+    fetcher: &Fetcher,
     plan: &Plan,
     names: &[Vec<SegmentName>],
     dir: &WorkDir,
     cancel: &CancellationToken,
 ) -> Result<bool, Error> {
     let layout = dir.layout();
-    let groups = recheck_candidates(plan, names, layout);
+    // 截断片与完整响应必然不同，不得用作来源身份依据。补片也要先核对同组的正常片。
+    let mut damaged = false;
+    let groups = recheck_candidates(plan, names, layout, |track, name| {
+        let missing = fetcher.observed.missing(track, name).is_some();
+        damaged |= missing;
+        !missing
+    });
     let (tracks, changed) = (plan.tracks.len(), dir.source_change().is_some());
-    let Some(picked) = blocking(move || to_verify(groups, tracks, changed)).await?? else {
+    let Some(picked) = blocking(move || to_verify(groups, tracks, changed || damaged)).await??
+    else {
         return Ok(false);
     };
-    match recheck_all(direct, picked, limit, cancel).await? {
+    match recheck_all(&fetcher.direct(), picked, fetcher.limit(), cancel).await? {
         Recheck::Same => {}
         Recheck::Different | Recheck::Gone => {
             return Err(Error::WorkDir {
@@ -229,7 +227,12 @@ async fn verify_completed(
 }
 
 /// 计划里各组各轨的分片，作为核对的候选。
-fn recheck_candidates(plan: &Plan, names: &[Vec<SegmentName>], layout: &Layout) -> Vec<Group> {
+fn recheck_candidates(
+    plan: &Plan,
+    names: &[Vec<SegmentName>],
+    layout: &Layout,
+    mut include: impl FnMut(usize, SegmentName) -> bool,
+) -> Vec<Group> {
     plan.groups
         .iter()
         .flat_map(|ranges| ranges.iter().enumerate())
@@ -237,6 +240,7 @@ fn recheck_candidates(plan: &Plan, names: &[Vec<SegmentName>], layout: &Layout) 
             track,
             candidates: range
                 .clone()
+                .filter(|&i| include(track, names[track][i]))
                 .map(|i| Candidate {
                     segment: plan.tracks[track].segments[i].clone(),
                     stored: layout.segment(track, &names[track][i]),
@@ -348,9 +352,9 @@ async fn fetch(
 ) -> Result<(), Error> {
     let Split { pending, done } = blocking(move || split(items)).await??;
     progress.send_modify(|p| {
-        for (item, len, timeline) in done {
+        for (item, len) in done {
             let id = ItemInfo::of(&item);
-            fetcher.cached(item, len, timeline);
+            fetcher.observe(item, len, 0);
             p.count_segment(id.track, id.name.duration_us, len);
         }
     });
@@ -437,7 +441,7 @@ fn segment_name(segment: &Segment, init: Option<Fingerprint>) -> SegmentName {
 struct Split {
     pending: Vec<Item>,
     /// 已完成的项与其字节数
-    done: Vec<(Item, u64, Option<Timeline>)>,
+    done: Vec<(Item, u64)>,
 }
 
 fn split(items: Vec<Item>) -> Result<Split, Error> {
@@ -447,14 +451,7 @@ fn split(items: Vec<Item>) -> Result<Split, Error> {
     };
     for item in items {
         match workdir::completed_len(&item.path)? {
-            Some(len) => {
-                let read = |path: &std::path::PathBuf| {
-                    std::fs::read(path).map_err(crate::error::io_error("读取", path))
-                };
-                let init = item.init.as_ref().map(read).transpose()?;
-                let timeline = Timeline::read(&read(&item.path)?, init.as_deref());
-                split.done.push((item, len, timeline));
-            }
+            Some(len) => split.done.push((item, len)),
             None => split.pending.push(item),
         }
     }

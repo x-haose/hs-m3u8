@@ -237,3 +237,63 @@ def test_invalid_repair(server: Server, tmp_path: Path, fault: str) -> None:
     assert server.hits("seg2.ts") == 2
     assert not output.exists()
     assert not list(tmp_path.rglob("*-fresh-2-*.seg"))
+
+
+def test_largest_cached_part_is_truncated(server: Server, tmp_path: Path) -> None:
+    serve(server)
+    output = tmp_path / "result.mkv"
+    req = request(server.url("list.m3u8"), output)
+    req = h.JobRequest(req.source, h.OutputOptions(req.output.target, keep_work_dir=True, overwrite=True))
+    original = (SAMPLES / "seg2.ts").read_bytes()
+    # 空包使截断片比其余每片都大，不能拿这片与完整响应逐字节核对来源。
+    padding = (bytes.fromhex("471fff10") + bytes([255]) * 184) * 400
+    full = original[:564] + padding + original[564:]
+    server.put("seg2.ts", full)
+    asyncio.run(download(req))
+    (cached,) = tmp_path.rglob("*-fresh-2-*.seg")
+    cached.write_bytes(full[: 53016 + len(padding)])
+    (unfinished,) = tmp_path.rglob("*-fresh-5-*.seg")
+    unfinished.unlink()
+    result = asyncio.run(download(req))
+    assert result.merged is not None
+    assert result.merged.report.streams[0].packets == 300
+    assert cached.read_bytes() == full
+    assert server.hits("seg2.ts") == 2
+
+
+@pytest.mark.parametrize("action", ["offline", "resume"])
+def test_interrupted_live_gap(server: Server, tmp_path: Path, action: str) -> None:
+    serve(server)
+    manifest = (SAMPLES / "list.m3u8").read_text().replace("#EXT-X-PLAYLIST-TYPE:VOD\n", "")
+    server.put("live.m3u8", manifest.replace("#EXT-X-ENDLIST\n", ""))
+    server.put("seg2.ts", (SAMPLES / "seg2.ts").read_bytes()[:53016])
+    req = request(server.url("live.m3u8"), tmp_path / "recording.mkv")
+    req = h.JobRequest(req.source, req.output, live=h.LiveOptions(), concurrency=1)
+    gate = server.gate("seg5.ts")
+
+    async def interrupt() -> None:
+        job = h.Engine().start(req)
+        assert await asyncio.to_thread(gate.arrived.wait, 10)
+        job.cancel()
+        assert await asyncio.to_thread(gate.abandoned.wait, 10)
+        with pytest.raises(h.JobCancelledError):
+            await job.wait()
+        gate.release()
+
+    async def recover() -> h.Output:
+        if action == "offline":
+            return await h.Engine().merge_recorded(req.output).wait()
+        server.put("live.m3u8", manifest)
+        return await download(req)
+
+    asyncio.run(interrupt())
+    hits = server.hits("live.m3u8")
+    result = asyncio.run(recover())
+    if action == "offline":
+        assert server.hits("live.m3u8") == hits
+        assert all(server.hits(f"seg{i}.ts") == 1 for i in range(6))
+    assert result.segments == (4 if action == "offline" else 5)
+    (missed,) = result.missed
+    assert (missed.track, missed.first, missed.last) == (0, 2, 2)
+    assert isinstance(missed.reason, h.MissReason.Failed)
+    assert isinstance(missed.reason.cause, h.FetchErrorKind.Incomplete)

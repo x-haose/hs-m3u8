@@ -187,7 +187,7 @@ async fn run_live(
         .map(|(_, container)| (dir.record().streams(), container));
     let mut recording = live::record(ctx, resolved.tracks, options, merge).await?;
     fetcher
-        .verify(&task.progress, async { Ok(()) }, |id, result, _| {
+        .verify(&task.progress, |id, result, _| {
             match result {
                 Ok(len) => crate::fetch::count_done(&task.progress, id, len),
                 Err(error) => {
@@ -209,8 +209,9 @@ async fn run_live(
         })
         .await?;
     let streams = dir.record().streams();
-    let stored = dir.scan(streams.len()).await?;
-    let input = merge_live(&dir, &stored, streams, Some(recording))?;
+    let mut stored = dir.scan(streams.len()).await?;
+    let missing = fetcher.observed.exclude(&mut stored, &task.progress);
+    let input = merge_live(&dir, &stored, streams, Some(recording), missing)?;
     task.finish(dir, input).await
 }
 
@@ -318,7 +319,7 @@ pub(crate) async fn merge_recorded(
     }
     let dir = WorkDir::open(root, record, lock, SelectionCheck::SameTracks).await?;
     let streams = dir.record().streams();
-    let stored = dir.scan(streams.len()).await?;
+    let mut stored = dir.scan(streams.len()).await?;
     // 录到了字幕分片才要求字幕有去处：一片也没录到时什么都不会丢
     let recorded_subtitles = streams
         .iter()
@@ -331,7 +332,10 @@ pub(crate) async fn merge_recorded(
     let kinds = track_kinds(&streams);
     progress.send_modify(|p| p.set_tracks(&kinds));
     live::count_stored(&stored, &progress);
-    let content = merge_live(&dir, &stored, streams, None)?;
+    let mut observed = crate::fetch::Timelines::default();
+    observed.recorded(&dir, &stored, &cancel).await?;
+    let missing = observed.exclude(&mut stored, &progress);
+    let content = merge_live(&dir, &stored, streams, None, missing)?;
     finish(dir, content, &output, &cancel, &progress).await
 }
 
@@ -408,6 +412,7 @@ fn merge_live(
     stored: &Stored,
     streams: Vec<Streams>,
     recording: Option<Outcome>,
+    mut missing: Vec<crate::Missed>,
 ) -> Result<Content, Error> {
     let plan = live::merge_plan(&stored.segments, &dir.record().streams(), dir.layout())?;
     if plan.groups.is_empty() {
@@ -417,6 +422,7 @@ fn merge_live(
         Some(r) => (Some(r.end), r.missed, r.new_sessions, r.tails),
         None => (None, Vec::new(), Vec::new(), Vec::new()),
     };
+    missing.extend(known);
     let unrecorded_tails = dir
         .tails()
         .iter()
@@ -443,7 +449,7 @@ fn merge_live(
     };
     Ok(Content {
         streams,
-        missed: live::report_missed(&plan, known),
+        missed: live::report_missed(&plan, missing),
         groups: plan.groups,
         selection: dir.record().selection.clone(),
         live: Some(report),

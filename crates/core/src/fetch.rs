@@ -3,6 +3,9 @@
 //! 分片可以随时加入（点播一次加入全部，直播随刷新加入）；同时在途的不超过任务的并发数，其余排队。
 //! 每项完成后由驱动方取走结果（[`Fetcher::next`] / [`Fetcher::drain`]），据此更新进度、决定失败如何处理。
 
+mod timing;
+pub(crate) use timing::Timelines;
+
 use std::collections::{HashMap, VecDeque};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -114,8 +117,8 @@ pub(crate) struct Fetcher {
     pending: VecDeque<Item>,
     running: JoinSet<(Item, Result<Written, Error>)>,
     /// 按轨、会话与序号核对相邻分片，完成顺序不限。仅明显偏短的保留请求，确认缺失后扣除相应进度。
-    observed: HashMap<(usize, u32, u64), (SegmentName, Timeline)>,
-    short: Vec<(Item, u64, u32)>,
+    pub(crate) observed: Timelines,
+    short: HashMap<(usize, u32, u64), (Item, u64, u32)>,
     /// 任务取消令牌的子令牌；[`Fetcher::abort`] 只取消下载，不影响任务的其他部分
     abort: CancellationToken,
 }
@@ -151,8 +154,8 @@ impl Fetcher {
             limit: limit.get(),
             pending: VecDeque::new(),
             running: JoinSet::new(),
-            observed: HashMap::new(),
-            short: Vec::new(),
+            observed: Timelines::default(),
+            short: HashMap::new(),
             abort: cancel.child_token(),
         }
     }
@@ -180,32 +183,22 @@ impl Fetcher {
         Some((
             id,
             result.map(|written| {
-                self.observe(item, written.len, written.timeline, written.tried);
+                if let Some(timeline) = written.timeline {
+                    self.observed.insert(item.track, item.name, timeline);
+                    self.observe(item, written.len, written.tried);
+                }
                 written.len
             }),
         ))
     }
 
-    fn observe(&mut self, item: Item, len: u64, timeline: Option<Timeline>, tried: u32) {
-        if let Some(timeline) = timeline {
-            let name = item.name;
-            let short = timeline.short(name.duration_us);
-            self.observed
-                .insert((item.track, name.session, name.sequence), (name, timeline));
-            if short {
-                self.short.push((item, len, tried));
-            }
-        }
-    }
-
-    /// 裁切试读过的首片可能已在本次下载中核对过一次，沿用首次请求的重试次数。
-    pub(crate) fn cached(&mut self, item: Item, len: u64, timeline: Option<Timeline>) {
+    /// 裁切试读过的首片也会出现在最终计划里，沿用第一次拉取时已用掉的请求次数。
+    pub(crate) fn observe(&mut self, item: Item, len: u64, tried: u32) {
         let name = item.name;
-        if !self
-            .observed
-            .contains_key(&(item.track, name.session, name.sequence))
-        {
-            self.observe(item, len, timeline, 0);
+        if self.observed.short(item.track, name) {
+            self.short
+                .entry((item.track, name.session, name.sequence))
+                .or_insert((item, len, tried));
         }
     }
 
@@ -214,23 +207,11 @@ impl Fetcher {
     pub(crate) async fn verify(
         &mut self,
         progress: &watch::Sender<Progress>,
-        before_refetch: impl Future<Output = Result<(), Error>>,
-        mut finish: impl FnMut(ItemInfo, Result<u64, Error>, Option<u64>) -> Result<(), Error>,
+        mut finish: impl FnMut(ItemInfo, Result<u64, Error>, u64) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let mut missing = Vec::new();
-        for (item, len, tried) in self.short.drain(..) {
-            let n = item.name;
-            let key = |seq| (item.track, n.session, seq);
-            let this = &self.observed[&key(n.sequence)].1;
-            let next = n
-                .sequence
-                .checked_add(1)
-                .and_then(|seq| self.observed.get(&key(seq)));
-            if let Some((next_name, next)) = next
-                && n.discontinuity == next_name.discontinuity
-                && n.init == next_name.init
-                && let Some(at) = this.missing_before(next, n.duration_us)
-            {
+        for (_, (item, len, tried)) in self.short.drain() {
+            if let Some((at, this, next)) = self.observed.missing(item.track, item.name) {
                 missing.push((item, tried, at, (this, next), len));
             }
         }
@@ -243,9 +224,6 @@ impl Fetcher {
             })
             .await??;
             progress.send_modify(|p| p.remove_segment(item.track, item.name.duration_us, *len));
-        }
-        if missing.iter().any(|(_, tried, ..)| *tried == 0) {
-            before_refetch.await?;
         }
         for (item, mut tried, at, short, _) in missing {
             let id = ItemInfo::of(&item);
@@ -284,7 +262,7 @@ impl Fetcher {
             }
             .await
             .map_err(|e| segment_error(id.track, segment, e));
-            finish(id, result, Some(at))?;
+            finish(id, result, at)?;
         }
         Ok(())
     }
