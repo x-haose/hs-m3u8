@@ -37,6 +37,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+音频组里的条目可用 `Renditions::These` 指定。变体内有多路音频时，默认取第一路，`Renditions::Muxed(1)` 只取第二路（按输入顺序只数音频，从 0 起）。`Renditions::All` 保留所选各输入中的全部音频。`merged.report.unused` 列出所取类型中未选中的输入流，流下标包括视频。仅保存本地 HLS 时，所下载的分片原样保留。
+
 ## FFmpeg
 
 FFmpeg 静态链接：在 aarch64-apple-darwin、x86_64 与 aarch64 的 unknown-linux-gnu、x86_64-pc-windows-msvc 四个目标上，构建时从 hs-m3u8 仓库的 GitHub Release 下载预编译的 FFmpeg 并按写死的 SHA-256 校验，不用装别的。
