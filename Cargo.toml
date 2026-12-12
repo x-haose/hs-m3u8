@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/dash", "crates/ffmpeg-sys", "crates/hls", "crates/py", "crates/remux", "crates/subtitle", "crates/sysproxy"]
+members = ["crates/cli", "crates/core", "crates/dash", "crates/ffmpeg-sys", "crates/hls", "crates/py", "crates/remux", "crates/subtitle", "crates/sysproxy"]
 
 [workspace.package]
 # 发布到 crates.io 的各 Rust 包共用的版本（SemVer，接口未定型，所以是 0.x）；hs-m3u8-ffmpeg-sys 随 FFmpeg 单独编号，
