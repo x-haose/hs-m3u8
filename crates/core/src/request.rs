@@ -45,7 +45,19 @@ impl Source {
     /// 校验地址（[`Source::check_url`]）、选轨偏好（[`Source::check_preference`]）与 `http`
     /// （[`HttpOptions::validate`]），不合要求时报 [`Error::InvalidInput`]。探测与开始任务时也会校验。
     pub fn validate(&self) -> Result<(), Error> {
-        Self::check_url(&self.url)?;
+        self.validate_playlist(false)
+    }
+
+    pub(crate) fn validate_playlist(&self, local: bool) -> Result<(), Error> {
+        if !local || self.url.scheme() != "file" {
+            Self::check_url(&self.url)?;
+        } else if self.http.headers.iter().any(|(name, _)| {
+            name.eq_ignore_ascii_case("cookie") || name.eq_ignore_ascii_case("authorization")
+        }) {
+            return Err(Error::InvalidInput(
+                "本地清单带 Cookie 或 Authorization 时须指定 HTTP(S) 基准地址".into(),
+            ));
+        }
         Self::check_preference(&self.preference)?;
         self.http.validate()
     }
@@ -235,8 +247,8 @@ impl JobRequest {
     }
 
     /// 校验请求，返回补全为绝对路径的输出配置（见 [`OutputOptions::resolve`]）。
-    pub(crate) fn validate(&self) -> Result<ResolvedOutput, Error> {
-        self.source.validate()?;
+    pub(crate) fn validate(&self, local: bool) -> Result<ResolvedOutput, Error> {
+        self.source.validate_playlist(local)?;
         if self.clip.is_some_and(|clip| clip.is_empty()) {
             return Err(Error::InvalidInput("只要的一段终点不晚于起点".to_owned()));
         }

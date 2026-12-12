@@ -7,6 +7,7 @@ mod discard;
 mod file;
 mod http;
 mod live;
+mod local;
 mod merge;
 mod output;
 mod samples;

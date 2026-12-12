@@ -47,6 +47,7 @@ mod ident;
 mod info;
 mod job;
 mod live;
+mod local;
 mod output;
 mod probe;
 mod proxy;
@@ -223,6 +224,18 @@ impl Engine {
         probe::probe(&http, source).await
     }
 
+    /// 从本地文件探测。source.url 为入口文件的 file URL。base 为该文件原本的 HTTP(S) 地址，
+    /// 用于解析相对引用与确定凭据作用域，指定时只从本地读取入口。未指定时文件引用限于
+    /// 入口所在目录及其子目录。网络请求仍按 source.http 发出，本地读取不调用 on_request。
+    pub async fn probe_local(&self, source: &Source, base: Option<Url>) -> Result<Probe, Error> {
+        let mut source = source.clone();
+        let local = local::Manifest::new(&mut source, base)?;
+        source.validate_playlist(true)?;
+        let mut http = self.http(&source, Redirects::Follow)?;
+        http.local = Some(local);
+        probe::probe(&http, &source).await
+    }
+
     /// 认出地址 `source.url` 是什么（见 [`Resource`]），不碰任务目录：发一次带 `Range: bytes=0-` 的请求（回 416 或
     /// Content-Range 不对时不带 Range 再发一次），看响应头与内容开头。是播放列表时接着照 [`Engine::probe`] 解析选轨（主
     /// 播放列表还要拉所选轨的媒体播放列表；206 只给了开头一部分时不带 Range 再取一次完整的）；是文件时读到开头几个字节
@@ -305,10 +318,24 @@ impl Engine {
     /// 不访问文件系统；输出已存在等要读文件系统的检查、建出输出所在的目录在任务开头、任何下载之前进行，结果经
     /// [`Job::wait`] 返回。
     pub fn start(&self, request: JobRequest) -> Result<Job, Error> {
-        let output = request.validate()?;
+        self.start_manifest(request, None)
+    }
+
+    /// 从本地清单启动，地址规则同 [`Engine::probe_local`]。直播刷新重新读取文件。
+    pub fn start_local(&self, mut request: JobRequest, base: Option<Url>) -> Result<Job, Error> {
+        let local = local::Manifest::new(&mut request.source, base)?;
+        self.start_manifest(request, Some(local))
+    }
+
+    fn start_manifest(
+        &self,
+        request: JobRequest,
+        local: Option<local::Manifest>,
+    ) -> Result<Job, Error> {
+        let output = request.validate(local.is_some())?;
         let (progress_tx, progress) = watch::channel(Progress::default());
         let speed = SpeedLimit::new(request.speed_limit);
-        let http = Http::new(
+        let mut http = Http::new(
             &request.source,
             self.requests.clone(),
             SpeedLimits::new(self.speed.clone(), speed.clone()),
@@ -316,6 +343,7 @@ impl Engine {
             Deadline::Request,
             Redirects::Follow,
         )?;
+        http.local = local;
         let cancel = CancellationToken::new();
         let stop = CancellationToken::new();
         let incomplete = Arc::new(OnceLock::new());

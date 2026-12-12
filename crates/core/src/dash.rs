@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::hooks::{Hooks, Purpose};
-use crate::http::{Http, Permit, RangeRequest, Span, body_limit};
+use crate::http::{Http, MediaReader, Permit, RangeRequest, Span, body_limit};
 use crate::ident::Fingerprint;
 use crate::resolve::Attempts;
 use crate::{Error, Unsupported, resolve};
@@ -186,9 +186,22 @@ async fn read_index(http: &Http, file: &Url, cancel: &CancellationToken) -> Resu
         }),
         if_range: None,
     };
+    if let Some(local) = &http.local
+        && let Some(mut reader) = local.open(Purpose::Init, file, None, None).await?
+    {
+        return parse_index(file, MediaReader::Local(&mut reader), cancel).await;
+    }
     let mut stream = http
         .open(Purpose::Init, file, &request, Permit::Exempt, cancel)
         .await?;
+    parse_index(file, MediaReader::Remote(&mut stream), cancel).await
+}
+
+async fn parse_index(
+    file: &Url,
+    mut reader: MediaReader<'_>,
+    cancel: &CancellationToken,
+) -> Result<Index, Error> {
     let url = || Box::new(file.clone());
     let limit = body_limit(Purpose::Init).expect("init 段有大小上限");
     let mut head = Vec::new();
@@ -208,7 +221,7 @@ async fn read_index(http: &Http, file: &Url, cancel: &CancellationToken) -> Resu
             });
         }
         while (head.len() as u64) < needed {
-            if stream.read_into(&mut head, cancel).await? == 0 {
+            if reader.read_into(&mut head, cancel).await? == 0 {
                 return Err(Error::Incomplete { url: url() });
             }
         }

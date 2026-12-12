@@ -194,14 +194,14 @@ impl SpeedLimits {
 }
 
 /// 一个在途的请求，丢弃即结束。
-pub(super) struct Transfer {
+pub(crate) struct Transfer {
     limits: SpeedLimits,
     pace: Pace,
 }
 
 impl Transfer {
     /// 读下一块之前等到不欠额度，最多等 [`MAX_WAIT`]。
-    pub(super) async fn ready(&self) {
+    pub(crate) async fn ready(&self) {
         let paid = async {
             if self.pace != Pace::Free {
                 self.limits.job.ready().await;
@@ -217,7 +217,7 @@ impl Transfer {
     }
 
     /// 读到了 `len` 字节。
-    pub(super) fn charge(&self, len: usize) {
+    pub(crate) fn charge(&self, len: usize) {
         self.limits.job.charge(len, self.pace != Pace::Free);
         self.limits.engine.charge(len, self.pace == Pace::Both);
     }
