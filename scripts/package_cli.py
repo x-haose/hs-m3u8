@@ -18,6 +18,26 @@ def digest(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def binary_target(binary: Path) -> str:
+    """根据可执行文件头的格式与机器类型核对四个发行目标。"""
+    with binary.open("rb") as stream:
+        header = stream.read(64)
+        if header.startswith(bytes.fromhex("cf fa ed fe 0c 00 00 01")):
+            return "aarch64-apple-darwin"
+        if header.startswith(b"\x7fELF\x02\x01"):
+            match header[18:20]:
+                case b"\x3e\x00":
+                    return "x86_64-unknown-linux-gnu"
+                case b"\xb7\x00":
+                    return "aarch64-unknown-linux-gnu"
+        if header.startswith(b"MZ"):
+            stream.seek(int.from_bytes(header[60:64], "little"))
+            if stream.read(6) == b"PE\0\0\x64\x86":
+                return "x86_64-pc-windows-msvc"
+    message = f"无法识别可执行文件的目标平台，文件为 {binary}"
+    raise ValueError(message)
+
+
 def package(target: str, binary: Path, dest: Path) -> None:
     """Windows 使用 ZIP，其他目标使用 tar.gz 保留执行权限。"""
     version = tomllib.loads((ROOT / "crates/cli/Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
@@ -37,6 +57,10 @@ def package(target: str, binary: Path, dest: Path) -> None:
         licenses.mkdir(parents=True)
         executable = bundle / ("hs-m3u8.exe" if windows else "hs-m3u8")
         shutil.copyfile(binary, executable)
+        actual = binary_target(executable)
+        if actual != target:
+            message = f"期望目标平台为 {target}，二进制实际为 {actual}"
+            raise ValueError(message)
         executable.chmod(0o755)
         shutil.copyfile(ROOT / "crates/cli/README.md", bundle / "README.md")
         shutil.copyfile(ROOT / "LICENSE", bundle / "LICENSE")
