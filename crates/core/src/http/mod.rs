@@ -97,8 +97,8 @@ pub(crate) struct Http {
     deadline: Deadline,
     /// 请求的进展报给它（任务的进度）；探测、认出地址、取回小资源与调用接口时为 None
     observer: Option<Arc<dyn Observer>>,
-    /// 文件用途（[`Purpose::File`]）的请求按在地址栏打开发（见 [`browser`]）
-    navigate: bool,
+    /// 识别、探测与下载时允许根据 406 协商 Accept，取回小资源时保留原始响应。
+    negotiate: bool,
     /// 已发出（或正要发出）、响应体还没读完的请求数；等限速、等引擎名额的不算
     in_flight: Arc<AtomicUsize>,
     /// 下一次退避的 [`RetryWaiting::id`]
@@ -207,19 +207,16 @@ impl Http {
             timeouts: options.timeouts,
             deadline,
             observer,
-            navigate: false,
+            negotiate: true,
             in_flight: Arc::default(),
             next_wait: AtomicU64::new(0),
             jitter: std::hash::RandomState::new(),
         })
     }
 
-    /// 文件用途（[`Purpose::File`]）的请求改为按在地址栏打开发：网页导航的 Accept 等（见 [`browser`]）。
-    pub(crate) fn navigating(self) -> Self {
-        Http {
-            navigate: true,
-            ..self
-        }
+    pub(crate) fn without_negotiation(mut self) -> Self {
+        self.negotiate = false;
+        self
     }
 
     /// GET `url`；`range` 不为空时只取这段字节。失败按 [`Http::retrying`] 重试。
@@ -328,7 +325,6 @@ impl Http {
         cancel: &CancellationToken,
     ) -> Result<Response, Error> {
         let held = self.acquire(purpose, permit, cancel).await?;
-        let parts = self.prepare(purpose, url).await?;
         let request = RangeRequest {
             // hls 保证 offset + length 不溢出且 length ≥ 1
             span: range.map(|r| Span {
@@ -337,9 +333,9 @@ impl Http {
             }),
             if_range: None,
         };
-        let (response, clock) = self.send(purpose, &parts, &request, cancel).await?;
-        check_status(&response, &parts.url, range)?;
-        self.streaming(parts.url, response, clock, held)
+        let (url, response, clock) = self.send(purpose, url, &request, cancel).await?;
+        check_status(&response, &url, range)?;
+        self.streaming(url, response, clock, held)
             .read_to_end(Vec::new(), body_limit(purpose), purpose, range, cancel)
             .await
     }
@@ -358,10 +354,9 @@ impl Http {
     ) -> Result<Streaming, OpenFailure> {
         let held = self.acquire(purpose, permit, cancel).await?;
         let opened = async {
-            let parts = self.prepare(purpose, url).await?;
-            let (response, clock) = self.send(purpose, &parts, request, cancel).await?;
-            check_status(&response, &parts.url, None)?;
-            Ok((parts.url, response, clock))
+            let (url, response, clock) = self.send(purpose, url, request, cancel).await?;
+            check_status(&response, &url, None)?;
+            Ok((url, response, clock))
         };
         match opened.await {
             Ok((url, response, clock)) => Ok(self.streaming(url, response, clock, held)),
@@ -393,7 +388,7 @@ impl Http {
         };
         let parts = self.prepare(purpose, url).await.map_err(unsent)?;
         let mut builder = self
-            .request(http_method(method), purpose, &parts)
+            .request(http_method(method), false, &parts)
             .map_err(unsent)?;
         if let Some(body) = body {
             if parts.headers.iter().any(|(name, _)| is_content_type(name)) {
@@ -494,15 +489,39 @@ impl Http {
         Ok(parts)
     }
 
-    /// 发出用途为 `purpose` 的 GET，附加 `request` 的 Range 与 If-Range，收到响应头即返回；状态不在这里检查。
+    /// 每次 GET 只为本次被拒的默认 Accept 协商一次。重新调用回调以更新签名，与首次请求共用名额和范围。
     async fn send(
         &self,
         purpose: Purpose,
+        url: &Url,
+        request: &RangeRequest,
+        cancel: &CancellationToken,
+    ) -> Result<(Url, reqwest::Response, Clock), Error> {
+        let mut navigate = false;
+        loop {
+            let parts = self.prepare(purpose, url).await?;
+            let (response, clock) = self.send_get(navigate, &parts, request, cancel).await?;
+            if response.status() != StatusCode::NOT_ACCEPTABLE
+                || navigate
+                || !self.negotiate
+                || parts.headers.iter().any(|(name, _)| {
+                    name.eq_ignore_ascii_case("accept") || name.eq_ignore_ascii_case("user-agent")
+                })
+            {
+                return Ok((parts.url, response, clock));
+            }
+            navigate = true;
+        }
+    }
+
+    async fn send_get(
+        &self,
+        navigate: bool,
         parts: &RequestParts,
         request: &RangeRequest,
         cancel: &CancellationToken,
     ) -> Result<(reqwest::Response, Clock), Error> {
-        let mut builder = self.request(reqwest::Method::GET, purpose, parts)?;
+        let mut builder = self.request(reqwest::Method::GET, navigate, parts)?;
         if let Some(Span { start, end }) = request.span {
             let range = match end {
                 Some(end) => format!("bytes={start}-{}", end - 1),
@@ -555,19 +574,18 @@ impl Http {
         }
     }
 
-    /// 用途为 `purpose`、`method` 的 `parts` 请求，带上它的请求头、按浏览器补的请求头（见 [`browser`]）与
+    /// 用 `method` 发出 `parts` 请求，带上它的请求头、按浏览器补的请求头（见 [`browser`]）与
     /// `Accept-Encoding: identity`：本库不解压，要原样的字节（不带这个头即表示什么编码都接受，RFC 9110 12.5.3）。
     fn request(
         &self,
         method: reqwest::Method,
-        purpose: Purpose,
+        navigate: bool,
         parts: &RequestParts,
     ) -> Result<reqwest::RequestBuilder, Error> {
         let mut builder = self.clients.get()?.request(method, parts.url.as_str());
         for (name, value) in &parts.headers {
             builder = builder.header(name, value);
         }
-        let navigate = self.navigate && purpose == Purpose::File;
         for (name, value) in browser::headers(navigate, &parts.url, &parts.headers) {
             builder = builder.header(name, value);
         }

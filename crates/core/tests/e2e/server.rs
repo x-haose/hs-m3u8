@@ -19,8 +19,8 @@ enum Entry {
     Status(StatusCode),
     /// 返回该状态并带 Retry-After 头
     RetryAfter(StatusCode, String),
-    /// 网页（text/html）：请求的 Accept 不以 `text/html` 开头时回 406；不理 Range
-    HtmlOnly(Vec<u8>),
+    /// 请求的 Accept 不以 `text/html` 开头时回 406；不理 Range
+    Navigation(Vec<u8>, &'static str),
 }
 
 /// 收到请求后先通知测试，再等测试放行。
@@ -92,9 +92,9 @@ impl Server {
         self.insert_counted(path, entry);
     }
 
-    /// 之后请求该路径时，Accept 以 `text/html` 开头的回网页 `body`，其余回 406。
-    pub(crate) fn put_html_only(&self, path: &str, body: impl Into<Vec<u8>>) {
-        let entry = Entry::HtmlOnly(body.into());
+    /// 之后请求该路径时，Accept 以 `text/html` 开头的回 `body`，其余回 406。
+    pub(crate) fn put_navigation(&self, path: &str, body: impl Into<Vec<u8>>, mime: &'static str) {
+        let entry = Entry::Navigation(body.into(), mime);
         self.state
             .entries
             .lock()
@@ -244,12 +244,12 @@ async fn serve(State(state): State<Arc<ServerState>>, uri: Uri, headers: HeaderM
             };
             return (StatusCode::FOUND, [(header::LOCATION, location)]).into_response();
         }
-        Some(Entry::HtmlOnly(body)) => {
+        Some(Entry::Navigation(body, mime)) => {
             let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
             if !accept.is_some_and(|a| a.starts_with("text/html")) {
                 return StatusCode::NOT_ACCEPTABLE.into_response();
             }
-            return ([(header::CONTENT_TYPE, "text/html")], body.clone()).into_response();
+            return ([(header::CONTENT_TYPE, *mime)], body.clone()).into_response();
         }
         Some(Entry::Body(body)) => body.clone(),
         Some(Entry::Sequence(bodies)) => bodies[nth(bodies.len())].clone(),

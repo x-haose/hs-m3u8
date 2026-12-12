@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hs_m3u8_core::{
-    CookieHeader, CookieStore, Error, HttpErrorKind, Proxy, Purpose, Resource, RetryPolicy, Source,
-    Url,
+    CookieHeader, CookieStore, Error, Expected, FileOutputOptions, FileRequest, HttpErrorKind,
+    Proxy, Purpose, Resource, RetryPolicy, Source, Url,
 };
 use tokio::io::{AsyncWriteExt, copy_bidirectional};
 use tokio::net::{TcpListener, TcpStream};
@@ -211,7 +211,7 @@ async fn requests_look_like_chrome_unless_the_caller_names_its_client() {
         "index.m3u8",
         "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nseg0.ts\n#EXT-X-ENDLIST\n",
     );
-    server.put_html_only("live", "<html></html>");
+    server.put_navigation("live", "<html></html>", "text/html");
     let chrome = |agent: Option<String>| agent.is_some_and(|a| a.contains(" Chrome/"));
 
     engine()
@@ -632,4 +632,65 @@ async fn small_resources_follow_the_callers_proxy() {
         ),
         "{direct:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn navigation_for_playlists_works_through_download() {
+    let server = Server::start().await;
+    server.put_navigation(
+        "watch",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\nseg0.ts\n#EXT-X-ENDLIST\n",
+        "application/vnd.apple.mpegurl",
+    );
+    server.put("seg0.ts", fixture("benchmark/seg0.ts"));
+    let req = request(server.url("watch"), &test_dir("http_navigation_hls"));
+    assert!(matches!(
+        engine().identify(&req.source).await.unwrap(),
+        Resource::Playlist(_)
+    ));
+    engine().probe(&req.source).await.unwrap();
+    run(req).await.unwrap();
+    assert_eq!(server.hits("watch"), 6);
+    assert_eq!(server.received("seg0.ts", "accept").as_deref(), Some("*/*"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn navigation_for_files_keeps_range_and_caller_headers() {
+    let server = Server::start().await;
+    server.put_navigation("report", "report data", "application/octet-stream");
+    let mut source = Source::new(server.url("report"));
+    let Resource::File(info) = engine().identify(&source).await.unwrap() else {
+        panic!()
+    };
+    let path = test_dir("http_navigation_file").join("report");
+    let mut req = FileRequest::new(source.clone(), FileOutputOptions::new(path.clone()));
+    req.expected = Some(Expected::from(&info));
+    engine().start_file(req).unwrap().wait().await.unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), b"report data");
+    assert_eq!(
+        server.received("report", "range").as_deref(),
+        Some("bytes=0-")
+    );
+    assert_eq!(server.hits("report"), 4);
+    let refused = |e: Error| {
+        matches!(
+            e,
+            Error::Http {
+                kind: HttpErrorKind::Status(406),
+                ..
+            }
+        )
+    };
+    assert!(refused(engine().fetch(&source, 1024).await.unwrap_err()));
+    for (name, value) in [("aCcEpT", "application/json"), ("User-AGENT", "custom")] {
+        source.http.headers = vec![(name.into(), value.into())];
+        assert!(refused(engine().identify(&source).await.unwrap_err()));
+        assert_eq!(
+            server
+                .received("report", &name.to_ascii_lowercase())
+                .as_deref(),
+            Some(value)
+        );
+    }
+    assert_eq!(server.hits("report"), 7);
 }
