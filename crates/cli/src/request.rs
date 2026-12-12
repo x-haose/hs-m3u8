@@ -11,7 +11,8 @@ use crate::{Result, invalid, io_error};
 
 pub enum Task {
     Probe(Box<h::Probe>),
-    Job(h::Job),
+    Download(Box<JobRequest>, Option<Url>),
+    Export(Box<OutputOptions>),
 }
 
 fn parse<T: FromStr>(name: &str, s: &str) -> Result<T> {
@@ -111,8 +112,11 @@ fn expand(pattern: &str, selected: &h::Selected, source: &mut Source) -> Result<
             })
             .collect::<Result<Vec<_>>>()?;
         name = name.replace("{language}", &languages.join("+"));
-        source.preference.audio =
-            Renditions::These(selected.audio.iter().map(h::AudioInfo::choice).collect());
+        // All 也控制每个独立输入内部的取流方式，逐项指定会只取每个输入的第一路。
+        if source.preference.audio != Renditions::All {
+            source.preference.audio =
+                Renditions::These(selected.audio.iter().map(h::AudioInfo::choice).collect());
+        }
     }
     if name.contains(['{', '}']) {
         return Err(invalid("未知的命名模板变量"));
@@ -219,23 +223,6 @@ impl Args {
                 _ => return Err(invalid("--subtitle-files srt|vtt")),
             });
         }
-        if let Some(path) = self.get("metadata") {
-            let path = std::path::absolute(path).map_err(io_error("定位", path))?;
-            if path.starts_with(output.resolved_work_dir()?)
-                || [
-                    output.target.file().map(|f| f.path.as_path()),
-                    output.target.hls(),
-                ]
-                .into_iter()
-                .flatten()
-                .map(|p| std::path::absolute(p).map_err(io_error("定位", p)))
-                .collect::<Result<Vec<_>>>()?
-                .iter()
-                .any(|p| path.starts_with(p))
-            {
-                return Err(invalid("元数据路径与任务目录或输出冲突"));
-            }
-        }
         Ok(output)
     }
 
@@ -290,7 +277,7 @@ impl Args {
     pub async fn prepare(&self, engine: &Engine) -> Result<Task> {
         let mut name = self.get("output");
         if self.command == "export" {
-            return engine.merge_recorded(self.output(name)?).map(Task::Job);
+            return Ok(Task::Export(Box::new(self.output(name)?)));
         }
         let mut s = self.source()?;
         let local = s.url.scheme() == "file";
@@ -321,11 +308,6 @@ impl Args {
             name = Some(&expanded);
         }
         let req = self.job(s, self.output(name)?)?;
-        if local {
-            engine.start_local(req, base)
-        } else {
-            engine.start(req)
-        }
-        .map(Task::Job)
+        Ok(Task::Download(Box::new(req), base))
     }
 }

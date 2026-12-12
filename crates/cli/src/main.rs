@@ -1,4 +1,5 @@
 mod args;
+mod metadata;
 mod report;
 mod request;
 
@@ -54,50 +55,85 @@ struct Run {
     completed: Option<Value>,
 }
 
+// 管道写满时，信号处理仍可独立停止或取消任务。
+async fn supervise(job: Job, record: bool) -> Result<hs_m3u8_core::Output> {
+    let control = job.control();
+    let wait = job.wait();
+    tokio::pin!(wait);
+    let mut stopping = false;
+    loop {
+        tokio::select! {
+            biased;
+            received = tokio::signal::ctrl_c() => {
+                if let Err(cause) = received {
+                    control.cancel();
+                    return match wait.await {
+                        Err(failure) if !matches!(failure, Error::Cancelled) => Err(failure),
+                        _ => Err(io_error("监听", "Ctrl+C")(cause)),
+                    };
+                }
+                if record && !stopping && control.progress().borrow().stage == Stage::Recording {
+                    stopping = true;
+                    control.stop();
+                } else {
+                    control.cancel();
+                }
+            }
+            result = &mut wait => return result,
+        }
+    }
+}
+
 impl Run {
     async fn wait(&mut self, job: Job, record: bool) -> Result<Value> {
         let control = job.control();
         let updates = control.progress();
-        let wait = job.wait();
-        tokio::pin!(wait);
-        let mut stopping = false;
+        let mut wait = tokio::spawn(supervise(job, record));
         let mut interval = tokio::time::interval(Duration::from_millis(250));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let signal = tokio::signal::ctrl_c();
-        tokio::pin!(signal);
+        let mut write_error = None;
         let result = loop {
-            let step = tokio::select! {
+            tokio::select! {
                 biased;
-                received = &mut signal => {
-                    signal.set(tokio::signal::ctrl_c());
-                    received.map_err(io_error("监听", "Ctrl+C")).map(|()| {
-                        if record && !stopping && updates.borrow().stage == Stage::Recording {
-                            stopping = true;
-                            control.stop();
-                        } else {
-                            control.cancel();
-                        }
-                    })
-                },
                 result = &mut wait => break result,
                 _ = interval.tick() => {
                     let snapshot = updates.borrow().clone();
-                    progress(self.json, &snapshot)
-                },
-            };
-            if let Err(error) = step {
-                control.cancel();
-                match wait.await {
-                    Ok(output) => self.completed = Some(report::output(&output)),
-                    Err(Error::Cancelled) => (),
-                    Err(failure) => return Err(failure),
+                    if let Err(error) = progress(self.json, &snapshot) {
+                        write_error = Some(error);
+                        control.cancel();
+                        break wait.await;
+                    }
                 }
-                return Err(error);
             }
-        };
+        }
+        .expect("任务控制线程不应异常终止");
         self.incomplete = control.incomplete_range();
-        let output = result?;
-        Ok(report::output(&output))
+        match (result, write_error) {
+            (Ok(out), None) => Ok(report::output(&out)),
+            (Ok(out), Some(e)) => {
+                self.completed = Some(report::output(&out));
+                Err(e)
+            }
+            (Err(Error::Cancelled), Some(e)) => Err(e),
+            (Err(failure), _) => Err(failure),
+        }
+    }
+
+    async fn run_task(
+        &mut self,
+        engine: &Engine,
+        task: request::Task,
+        record: bool,
+    ) -> Result<Value> {
+        let job = match task {
+            request::Task::Probe(probe) => return Ok(report::probe(&probe)),
+            request::Task::Export(output) => engine.merge_recorded(*output)?,
+            request::Task::Download(req, base) if req.source.url.scheme() == "file" => {
+                engine.start_local(*req, base)?
+            }
+            request::Task::Download(req, _) => engine.start(*req)?,
+        };
+        self.wait(job, record).await
     }
 
     async fn execute(&mut self) -> Result<()> {
@@ -109,13 +145,6 @@ impl Run {
             return stdout(concat!("hs-m3u8 ", env!("CARGO_PKG_VERSION")));
         }
         let engine = Engine::new(Engine::DEFAULT_MAX_REQUESTS);
-        if let Some(path) = args.get("metadata")
-            && Path::new(path)
-                .try_exists()
-                .map_err(io_error("检查", path))?
-        {
-            return Err(Error::OutputExists(path.into()));
-        }
         let task = tokio::select! {
             biased;
             signal = tokio::signal::ctrl_c() => {
@@ -124,17 +153,23 @@ impl Run {
             }
             prepared = args.prepare(&engine) => prepared?,
         };
-        let value = match task {
-            request::Task::Probe(probe) => report::probe(&probe),
-            request::Task::Job(job) => self.wait(job, args.command == "record").await?,
+        let output = match &task {
+            request::Task::Probe(_) => None,
+            request::Task::Export(out) => Some(out.as_ref()),
+            request::Task::Download(req, _) => Some(&req.output),
         };
-        self.completed = Some(value.clone());
-        if let Some(path) = args.get("metadata") {
-            let mut file = std::fs::File::create_new(path).map_err(io_error("创建", path))?;
-            writeln!(file, "{value:#}")
-                .and_then(|()| file.sync_all())
-                .map_err(io_error("写入", path))?;
+        let metadata = args
+            .get("metadata")
+            .map(|p| metadata::Metadata::prepare(p, output))
+            .transpose()?;
+        let result = self.run_task(&engine, task, args.command == "record").await;
+        if let Ok(value) = &result {
+            self.completed = Some(value.clone());
         }
+        let value = match metadata {
+            Some(file) => file.finish(result)?,
+            None => result?,
+        };
         if self.json {
             stdout(value)
         } else {
@@ -156,8 +191,9 @@ async fn main() -> ExitCode {
         } else {
             stderr(format_args!("{event:#}"))
         };
-        if let Err(failure) = emitted {
-            eprintln!("{error}\n{failure}");
+        if let Err(failure) = emitted
+            && (!run.json || stderr(format_args!("{error}\n{failure}")).is_err())
+        {
             return ExitCode::FAILURE;
         }
         return ExitCode::from(code);

@@ -52,6 +52,18 @@ def test_template_config_and_metadata(tmp_path: Path) -> None:
     check_tone(path, 1, 800)
 
 
+def test_template_preserves_all_streams(server: Server, tmp_path: Path) -> None:
+    serve(server)
+    server.put(
+        "master.m3u8",
+        '#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="en",LANGUAGE="en",URI="multi.m3u8"\n'
+        '#EXT-X-STREAM-INF:BANDWIDTH=500000,AUDIO="a"\nlist.m3u8\n',
+    )
+    out = run("download", server.url("master.m3u8"), "--audio", "all", "--template", tmp_path / "{language}.mkv")
+    assert [s["packets"] for s in out["merged"]["streams"]] == [300, 564, 564]
+    check_tone(tmp_path / "en.mkv", 1, 800)
+
+
 def test_base_url_and_unused(server: Server, tmp_path: Path) -> None:
     serve(server)
     output = tmp_path / "selected.mp4"
@@ -132,7 +144,14 @@ def test_live_gap_and_export(server: Server, tmp_path: Path) -> None:
     (missed,) = out["missed"]
     assert (missed["track"], missed["first"], missed["last"], missed["reason"]) == (0, 2, 2, "failed")
     hits = server.hits("live.m3u8")
-    offline = run("export", work, "-o", tmp_path / "offline.mp4")
+    output = tmp_path / "offline.mp4"
+    (tmp_path / "auxdir").mkdir()
+    alias = tmp_path / "auxdir/../saved/outputs.json"
+    assert run("export", work, "-o", output, "--metadata", alias, code=2)["kind"] == "invalid_input"
+    assert run("export", work, "-o", output, "--metadata", tmp_path / "missing/info.json", code=1)["kind"] == "io"
+    assert not output.exists()
+    assert not alias.exists()
+    offline = run("export", work, "-o", output)
     (old,) = offline["missed"]
     assert (old["track"], old["first"], old["last"], old["reason"]) == (0, 2, 2, "unknown")
     assert server.hits("live.m3u8") == hits
