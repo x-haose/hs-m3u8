@@ -531,9 +531,9 @@ async fn changed_sources_are_not_resumed() {
     );
 }
 
-/// 调用方担保了内容身份：地址变了也沿用已下的范围，记录里没有验证器、或新地址给的 ETag 与旧地址的不同都一样；新地址的
-/// 第一个请求不带记录的验证器，之后带新地址给的；中间有一次没给身份时记录的照旧保留。身份不同（地址没变、验证器对得上
-/// 也是）、总长度不同报来源的文件变了；只有一方给了身份时同没给，核对不了报核对不上。身份不能为空串。
+/// 调用方担保了内容身份：地址变了也沿用已下的范围，记录里没有验证器、或新地址给的 ETag 与旧地址的不同都一样；续传与
+/// 后续分段请求均不带单源 If-Range；中间有一次没给身份时记录的照旧保留。身份不同（地址没变、验证器对得上也是）、总长度
+/// 不同报来源的文件变了；只有一方给了身份时同没给，核对不了报核对不上。身份不能为空串。
 #[tokio::test(flavor = "multi_thread")]
 async fn vouched_identities_resume_at_new_addresses() {
     let dir = test_dir("file_identity");
@@ -573,7 +573,7 @@ async fn vouched_identities_resume_at_new_addresses() {
         assert_downloaded(&output.unwrap(), &body);
         let seen = server.seen();
         let if_ranges: Vec<_> = seen.iter().map(|s| s.if_range.as_deref()).collect();
-        assert_eq!(if_ranges, [None, Some("\"node-b\"")], "{from}：{seen:?}");
+        assert_eq!(if_ranges, [None, None], "{from}：{seen:?}");
         assert!(
             seen.iter().all(|s| span(s).unwrap().0 >= MIB as u64),
             "{from}：{seen:?}"
@@ -613,6 +613,165 @@ async fn vouched_identities_resume_at_new_addresses() {
         engine().start_file(request),
         Err(Error::InvalidInput(_))
     ));
+}
+
+/// 同一地址后方的多源 CDN 在 Range 请求间交替返回不同强 ETag 与 Last-Modified、且忽略 If-Range 返回 206 与相同字节体：
+/// 未担保内容身份时多连接分段下载报来源的文件变了；给了内容身份时，多连接分段下载与同地址中断续传均成功且内容逐字节一致，
+/// 发出请求均不带 If-Range。
+#[tokio::test(flavor = "multi_thread")]
+async fn vouched_identities_tolerate_multi_origin_etags_across_ranges_and_resumes() {
+    struct MultiOriginState {
+        body: Vec<u8>,
+        seen: Mutex<Vec<Seen>>,
+        hits: AtomicUsize,
+        held: watch::Sender<Option<u64>>,
+    }
+
+    async fn serve_multi_origin(
+        State(state): State<Arc<MultiOriginState>>,
+        uri: Uri,
+        headers: HeaderMap,
+    ) -> Response {
+        let path = uri.path().trim_start_matches('/').to_owned();
+        let text = |name| {
+            headers
+                .get(name)
+                .map(|v: &HeaderValue| v.to_str().unwrap().to_owned())
+        };
+        let (range, if_range) = (text(header::RANGE), text(header::IF_RANGE));
+        state.seen.lock().unwrap().push(Seen {
+            path,
+            range: range.clone(),
+            if_range,
+        });
+        let hit = state.hits.fetch_add(1, Ordering::Relaxed);
+        let (etag, last_modified) = if hit % 2 == 0 {
+            ("\"s3-multipart-2\"", "Wed, 21 Oct 2015 07:28:00 GMT")
+        } else {
+            ("\"gcs-md5\"", "Thu, 22 Oct 2015 07:28:00 GMT")
+        };
+        let total = state.body.len() as u64;
+        let mut response_headers = HeaderMap::new();
+        response_headers.insert(header::ETAG, etag.parse().unwrap());
+        response_headers.insert(header::LAST_MODIFIED, last_modified.parse().unwrap());
+        response_headers.insert(
+            header::CONTENT_TYPE,
+            "application/octet-stream".parse().unwrap(),
+        );
+        let Some(range) = range else {
+            return (StatusCode::OK, response_headers, state.body.clone()).into_response();
+        };
+        let (first, last) = range
+            .strip_prefix("bytes=")
+            .unwrap()
+            .split_once('-')
+            .unwrap();
+        let first: u64 = first.parse().unwrap();
+        let last = match last {
+            "" => total.saturating_sub(1),
+            last => last.parse::<u64>().unwrap().min(total.saturating_sub(1)),
+        };
+        if first >= total {
+            response_headers.insert(
+                header::CONTENT_RANGE,
+                format!("bytes */{total}").parse().unwrap(),
+            );
+            return (StatusCode::RANGE_NOT_SATISFIABLE, response_headers).into_response();
+        }
+        let mut held = state.held.subscribe();
+        if held.borrow().is_some_and(|at| first >= at) {
+            held.wait_for(Option::is_none).await.unwrap();
+        }
+        response_headers.insert(
+            header::CONTENT_RANGE,
+            format!("bytes {first}-{last}/{total}").parse().unwrap(),
+        );
+        let body = state.body[first as usize..=last as usize].to_vec();
+        (StatusCode::PARTIAL_CONTENT, response_headers, body).into_response()
+    }
+
+    let dir = test_dir("file_multi_origin_identity");
+    let body = content(4 * MIB + 37);
+    let state = Arc::new(MultiOriginState {
+        body: body.clone(),
+        seen: Mutex::new(Vec::new()),
+        hits: AtomicUsize::new(0),
+        held: watch::channel(None).0,
+    });
+    let app = axum::Router::new()
+        .fallback(serve_multi_origin)
+        .with_state(state.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = Url::parse(&format!(
+        "http://{}/wheel.whl",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    // 1. identity: None 时多连接分段下载因跨源 ETag 矛盾报 FileChanged
+    let mut unvouched = file_request(url.clone(), &dir.join("unvouched"));
+    unvouched.connections = NonZeroUsize::new(4).unwrap();
+    unvouched.chunk_size = NonZeroU64::new(MIB as u64);
+    let (result, _) = run_file(unvouched).await;
+    assert!(
+        matches!(
+            result,
+            Err(Error::WorkDir {
+                problem: WorkDirProblem::FileChanged,
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+    let seen = state.seen.lock().unwrap().clone();
+    assert!(seen.len() >= 2, "{seen:?}");
+    assert!(
+        seen[1..].iter().any(|s| s.if_range.is_some()),
+        "未担保内容身份时后续分段应带 If-Range：{seen:?}"
+    );
+
+    // 2a. identity: Some(...) 时多连接分段下载成功，所有请求均不带 If-Range
+    state.seen.lock().unwrap().clear();
+    state.hits.store(0, Ordering::Relaxed);
+    let mut vouched = file_request(url.clone(), &dir.join("vouched_ranged"));
+    vouched.connections = NonZeroUsize::new(4).unwrap();
+    vouched.chunk_size = NonZeroU64::new(MIB as u64);
+    vouched.identity = Some("sha256:multi-origin-wheel".into());
+    let (output, _) = run_file(vouched).await;
+    assert_downloaded(&output.unwrap(), &body);
+    let seen = state.seen.lock().unwrap().clone();
+    assert!(seen.len() >= 5, "{seen:?}");
+    assert!(
+        seen.iter().all(|s| s.if_range.is_none()),
+        "已担保内容身份时分段请求不应带 If-Range：{seen:?}"
+    );
+
+    // 2b. identity: Some(...) 时同 URL 中断续传也跨源成功，所有续传请求均不带 If-Range
+    state.seen.lock().unwrap().clear();
+    state.hits.store(0, Ordering::Relaxed);
+    let mut resumed = file_request(url, &dir.join("vouched_resume"));
+    resumed.connections = NonZeroUsize::new(2).unwrap();
+    resumed.chunk_size = NonZeroU64::new(MIB as u64);
+    resumed.identity = Some("sha256:multi-origin-wheel".into());
+    state.held.send_replace(Some(2 * MIB as u64));
+    interrupt_at(resumed.clone(), 2 * MIB as u64).await;
+    state.held.send_replace(None);
+    state.seen.lock().unwrap().clear();
+    // 从另一个源站 ETag 开始续传，并继续交替切换源站
+    state.hits.store(1, Ordering::Relaxed);
+    let (output, _) = run_file(resumed).await;
+    assert_downloaded(&output.unwrap(), &body);
+    let seen = state.seen.lock().unwrap().clone();
+    assert!(seen.len() >= 3, "{seen:?}");
+    assert!(
+        seen.iter().all(|s| span(s).unwrap().0 >= 2 * MIB as u64),
+        "续传只应请求未完成范围：{seen:?}"
+    );
+    assert!(
+        seen.iter().all(|s| s.if_range.is_none()),
+        "已担保内容身份时续传请求不应带 If-Range：{seen:?}"
+    );
 }
 
 /// 不支持范围请求：一个连接从头读到尾。
