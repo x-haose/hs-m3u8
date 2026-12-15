@@ -65,8 +65,8 @@ pub struct FileInfo {
 /// 时，第一个响应按它核对，对不上报 [`Error::NotExpected`]：签名地址过期、会话失效后服务器常回一个 HTML 错误页或登录
 /// 页，不核对就会把它当成文件下完。
 ///
-/// - 支持范围请求且有验证器（强 ETag，没有时 Last-Modified）时请求带 If-Range，回了整个文件、或响应带的验证器与它不同
-///   即对不上；
+/// - 支持范围请求、有验证器（强 ETag，没有时 Last-Modified）且未设 [`FileRequest::identity`] 时请求带 If-Range，回了
+///   整个文件、或响应带的验证器与它不同即对不上；
 /// - `length` 有值而总长度不同即对不上。
 ///
 /// `content_type` 不是 text/html 或未指定时，任何用于写入的响应（含重试与续传）变为 text/html 都对不上，即使长度相同。
@@ -150,12 +150,13 @@ pub struct FileRequest {
     /// 调用方确知的内容身份（如网盘的文件编号加内容哈希），不能为空串。给了即由调用方担保身份相同的内容逐字节相同，内容
     /// 对不对由调用方在下完后核对；任务目录只记它的摘要。
     ///
-    /// 给了内容身份时，多连接分段下载的后续请求不带单源的 If-Range（多源 CDN 对同一内容可能返回不同的 ETag 或
-    /// Last-Modified），仍核对 206、Content-Range 起止与总长度，以及 [`Expected`] 要求的非 HTML 类型。续传时这次与记
-    /// 录的都有：不同报 [`WorkDirProblem::FileChanged`]；相同则无论地址是否变化都沿用已下的范围、不报
-    /// [`WorkDirProblem::SourceUnverified`]，续传与后续分段请求均不带单源 If-Range（地址变了时记录也不沿用旧地址的验证
-    /// 器），总长度与非 HTML 类型照常核对。一方没有时同两方都没有，按地址与记录的验证器核对；核对过之后，这次给的身份记
-    /// 下，这次没给时记录的照旧保留。
+    /// 给了内容身份时，首次请求（即使同时给了带单源验证器的 [`Expected`]）与多连接分段下载的后续请求均不带单源的
+    /// If-Range（多源 CDN 对同一内容可能返回不同的 ETag 或 Last-Modified），仍核对 206、Content-Range 起止与总长度，
+    /// 以及 [`Expected`] 要求的总长度与非 HTML 类型。续传时这次与记录的都有：不同报 [`WorkDirProblem::FileChanged`]；相
+    /// 同则无论地址是否变化都沿用已下的范围、不报 [`WorkDirProblem::SourceUnverified`]，续传与后续分段请求均不带单源
+    /// If-Range（地址变了时记录也不沿用旧地址的验证器），总长度与非 HTML 类型照常核对。一方没有时同两方都没有，首请求按
+    /// 地址与记录的验证器核对；核对过之后，这次给的身份记下（这次给了身份时后续分段不带单源 If-Range），这次没给时记录
+    /// 的照旧保留。
     pub identity: Option<String>,
 }
 
@@ -275,7 +276,11 @@ async fn first_response(
     }
     let url = &request.source.url;
     let expected = request.expected.as_ref();
-    let if_range = expected.and_then(Expected::validator);
+    let if_range = request
+        .identity
+        .is_none()
+        .then(|| expected.and_then(Expected::validator))
+        .flatten();
     let first_end = request.chunk_size.map(NonZeroU64::get);
     let not_expected = || Error::NotExpected {
         url: Box::new(url.clone()),
