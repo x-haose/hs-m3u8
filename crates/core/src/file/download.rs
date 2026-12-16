@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
@@ -21,8 +22,9 @@ use crate::http::{Http, OpenFailure, Permit, RangeRequest, Streaming};
 use crate::workdir::FileDir;
 use crate::{Error, FileProgress, HttpErrorKind, HttpFailure, Throttled, WorkDirProblem, blocking};
 
-/// 每个连接攒够这么多再写一次数据文件。
+/// 每个连接攒够这么多或等到 `WRITE_INTERVAL` 就写入，慢速连接也能及时报出已写的字节数。
 const WRITE_BUFFER: usize = 1 << 20;
+const WRITE_INTERVAL: Duration = Duration::from_millis(250);
 
 /// 写了这么多还没记下时，不等定时就落盘、记一次。
 const RECORD_BYTES: u64 = 8 << 20;
@@ -158,26 +160,24 @@ async fn read_whole(
     data: &Path,
     length: Option<u64>,
 ) -> Result<u64, Error> {
-    let mut buf = Vec::new();
-    let mut written = 0u64;
-    loop {
-        let n = stream.read_into(&mut buf, &download.cancel).await?;
-        let end = n == 0;
-        if end || buf.len() >= WRITE_BUFFER {
-            let len = buf.len() as u64;
-            buf = write_at(file, data, buf, written).await?;
-            written += len;
-            download.progress.send_modify(|p| {
-                p.bytes = written;
-                p.completed = std::iter::once(0..written)
-                    .filter(|r| !r.is_empty())
-                    .collect();
-            });
-        }
-        if end {
-            break;
+    let mut buf = Buffer::new(0);
+    let flush = async |buf: &mut Buffer| {
+        buf.write(file, data).await?;
+        download.progress.send_modify(|p| {
+            p.bytes = buf.start;
+            p.completed = std::iter::once(0..buf.start).collect();
+        });
+        Ok(())
+    };
+    while buf.read(&mut stream, &download.cancel, flush).await? > 0 {
+        if buf.bytes.len() >= WRITE_BUFFER {
+            flush(&mut buf).await?;
         }
     }
+    if !buf.bytes.is_empty() {
+        flush(&mut buf).await?;
+    }
+    let written = buf.start;
     if length.is_some_and(|l| l != written) {
         return Err(Error::Incomplete {
             url: Box::new(stream.url().clone()),
@@ -410,6 +410,49 @@ enum Outcome {
 struct Buffer {
     start: u64,
     bytes: Vec<u8>,
+    due: Instant,
+}
+
+impl Buffer {
+    fn new(start: u64) -> Self {
+        Self {
+            start,
+            bytes: Vec::new(),
+            due: Instant::now(),
+        }
+    }
+
+    /// 从第一块进入空缓冲开始计时。写入时保留同一次读取，避免重新计算限速等待和读空闲超时。
+    async fn read(
+        &mut self,
+        stream: &mut Streaming,
+        cancel: &CancellationToken,
+        flush: impl AsyncFnOnce(&mut Self) -> Result<(), Error>,
+    ) -> Result<usize, Error> {
+        let mut next = std::pin::pin!(stream.read_chunk(cancel));
+        let chunk = tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(self.due), if !self.bytes.is_empty() => {
+                flush(self).await?;
+                next.await?
+            }
+            result = &mut next => result?,
+        };
+        let Some(chunk) = chunk else { return Ok(0) };
+        if self.bytes.is_empty() {
+            self.due = Instant::now() + WRITE_INTERVAL;
+        }
+        self.bytes.extend_from_slice(chunk.as_ref());
+        Ok(chunk.as_ref().len())
+    }
+
+    async fn write(&mut self, file: &Arc<File>, data: &Path) -> Result<(), Error> {
+        let bytes = std::mem::take(&mut self.bytes);
+        let len = bytes.len() as u64;
+        self.bytes = write_at(file, data, bytes, self.start).await?;
+        self.start += len;
+        Ok(())
+    }
 }
 
 /// 一个连接：下完分到的段 `id` 就要下一段，直到没有可分的；`first` 为已收到响应头的请求。
@@ -572,10 +615,7 @@ impl Ctx {
             start,
             end,
         } = opened;
-        let mut buf = Buffer {
-            start,
-            bytes: Vec::new(),
-        };
+        let mut buf = Buffer::new(start);
         loop {
             // 劈开处按已写入的位置算，写盘期间被劈时它可能落在正写的数据中间：写完后位置已越过终点（越过的部分内容相
             // 同，接手的连接会再写一遍），不用再读
@@ -583,7 +623,11 @@ impl Ctx {
             if buf.start >= limit {
                 return Ok(());
             }
-            let read = stream.read_into(&mut buf.bytes, &self.cancel).await;
+            let read = buf
+                .read(&mut stream, &self.cancel, async |buf| {
+                    self.flush(id, buf).await
+                })
+                .await;
             let limit = end.min(self.lock().schedule.remaining(id).end);
             // 被劈之后多收到的属于别的连接
             let kept = limit.saturating_sub(buf.start).min(buf.bytes.len() as u64);
@@ -618,10 +662,9 @@ impl Ctx {
         if len == 0 {
             return Ok(());
         }
-        let bytes = std::mem::take(&mut buf.bytes);
-        buf.bytes = write_at(&self.file, &self.data, bytes, buf.start).await?;
-        let range = buf.start..buf.start + len;
-        buf.start = range.end;
+        let start = buf.start;
+        buf.write(&self.file, &self.data).await?;
+        let range = start..buf.start;
         let due = {
             let mut shared = self.lock();
             shared.schedule.advance(id, len);
