@@ -836,6 +836,62 @@ async fn servers_without_ranges_get_one_connection() {
     assert_eq!(progress.limit, 1);
 }
 
+/// 响应中途停住，没攒满一块也会写入并报告进度。取消后只有范围请求能沿用这些字节。
+#[tokio::test]
+async fn slow_files_report_written_bytes_before_the_next_chunk() {
+    let total = 586_862u64;
+    let prefix = content(32_768);
+    let written = prefix.len() as u64;
+    for ranged in [false, true] {
+        let dir = test_dir(if ranged { "slow_range" } else { "slow_whole" });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}/a.mp4", listener.local_addr().unwrap())).unwrap();
+        let job = engine().start_file(file_request(url, &dir)).unwrap();
+        let mut progress = job.control().progress();
+        let (mut stream, _) = listener.accept().await.unwrap();
+        read_request_head(&mut stream).await.unwrap();
+        let status = if ranged {
+            format!(
+                "206 Partial Content\r\nContent-Range: bytes 0-{}/{total}",
+                total - 1
+            )
+        } else {
+            "200 OK".to_owned()
+        };
+        let head = format!("HTTP/1.1 {status}\r\nContent-Length: {total}\r\n\r\n");
+        stream.write_all(head.as_bytes()).await.unwrap();
+        let mut sent = 0;
+        for chunk in prefix.chunks(16_384) {
+            stream.write_all(chunk).await.unwrap();
+            sent += chunk.len() as u64;
+            let snapshot = tokio::time::timeout(
+                Duration::from_secs(3),
+                progress.wait_for(|p| p.bytes == sent),
+            )
+            .await
+            .expect("服务器尚未发送下一块，已收的内容应及时写入")
+            .unwrap();
+            let range = 0..sent;
+            assert_eq!(snapshot.completed, [range]);
+            assert_eq!(snapshot.received, sent);
+        }
+        let work = dir.join("out.hsdl");
+        assert_eq!(
+            &std::fs::read(work.join("data")).unwrap()[..prefix.len()],
+            prefix
+        );
+        job.control().cancel();
+        assert!(matches!(job.wait().await, Err(Error::Cancelled)));
+        assert_eq!(
+            engine().inspect(&work).await.unwrap(),
+            Some(Saved::File(FileSaved {
+                bytes: if ranged { written } else { 0 },
+                total: Some(total),
+            }))
+        );
+    }
+}
+
 /// 不知道长度（响应没有 Content-Length、发完即关连接，也不支持范围请求）：读到结束。
 #[tokio::test(flavor = "multi_thread")]
 async fn files_of_unknown_length_are_read_to_the_end() {
@@ -1108,6 +1164,9 @@ async fn a_restarted_whole_download_keeps_only_the_new_bytes() {
     let output = job.wait().await;
 
     assert_downloaded(&output.unwrap(), &second);
+    let last = progress.borrow();
+    assert_eq!(last.bytes, second.len() as u64);
+    assert!(last.received >= MIB as u64 + last.bytes);
 }
 
 /// 服务器每个 206 至多给 1 MiB：从它给到的地方接着请求，照常下完；认出地址时这样截短的播放列表不带 Range 重新取完整的。

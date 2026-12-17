@@ -824,6 +824,18 @@ impl Streaming {
         buf: &mut Vec<u8>,
         cancel: &CancellationToken,
     ) -> Result<usize, Error> {
+        let Some(chunk) = self.read_chunk(cancel).await? else {
+            return Ok(0);
+        };
+        buf.extend_from_slice(chunk.as_ref());
+        Ok(chunk.as_ref().len())
+    }
+
+    /// 不借用目标缓冲，等下一块时调用方可以先写出已经收到的内容。
+    pub(crate) async fn read_chunk(
+        &mut self,
+        cancel: &CancellationToken,
+    ) -> Result<Option<impl AsRef<[u8]>>, Error> {
         let asked = Instant::now();
         tokio::select! {
             _ = cancel.cancelled() => return Err(Error::Cancelled),
@@ -839,13 +851,12 @@ impl Streaming {
                 .map_err(|_| http_error(&self.url, HttpErrorKind::Timeout))?
                 .map_err(|e| http_error(&self.url, classify(e)))?,
         };
-        let Some(chunk) = chunk else { return Ok(0) };
+        let Some(chunk) = chunk else { return Ok(None) };
         self.held.transfer.charge(chunk.len());
         if let Some(observer) = &self.observer {
             observer.received(chunk.len() as u64);
         }
-        buf.extend_from_slice(&chunk);
-        Ok(chunk.len())
+        Ok(Some(chunk))
     }
 }
 
