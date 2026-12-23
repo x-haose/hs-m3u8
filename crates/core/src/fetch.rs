@@ -189,6 +189,12 @@ impl Fetcher {
         self.fill();
     }
 
+    /// 批量排入全部待下载项后再统一调度，确保进入主下载前积压的快进提权能看到完整队列。
+    pub(crate) fn push_all(&mut self, items: impl IntoIterator<Item = Item>) {
+        self.pending.extend(items);
+        self.fill();
+    }
+
     /// 下一项的结果；没有排队也没有在途的项时为 None。
     pub(crate) async fn next(&mut self) -> Option<Finished> {
         let joined = self.running.join_next().await?;
@@ -342,7 +348,11 @@ fn reprioritize_pending(pending: &mut VecDeque<Item>, target_track: usize, targe
     let seq_end = target_seq.saturating_add(PRIORITY_WINDOW_SEGMENTS);
     let target_us = pending
         .iter()
-        .filter(|item| item.track == target_track && item.name.sequence >= target_seq)
+        .filter(|item| {
+            item.track == target_track
+                && item.name.sequence >= target_seq
+                && item.name.sequence < seq_end
+        })
         .min_by_key(|item| item.name.sequence)
         .map(|item| item.start_us);
     let sync_range = target_us.map(|t| {
@@ -750,5 +760,18 @@ mod tests {
                 .skip(41)
                 .any(|i| i.track == 0 && i.name.sequence == 0)
         );
+
+        // 主轨目标窗口（40..72）已全不在 pending，仅剩远处 80..90 时，不得错抓 80 的时间戳提权远处伴随轨
+        let mut skewed = VecDeque::new();
+        for seq in 80..90 {
+            skewed.push_back(mk(0, seq, seq * 4_000_000));
+        }
+        for seq in 10..90 {
+            skewed.push_back(mk(1, seq, seq * 4_000_000));
+        }
+        let before: Vec<(usize, u64)> = skewed.iter().map(|i| (i.track, i.name.sequence)).collect();
+        reprioritize_pending(&mut skewed, 0, 40);
+        let after: Vec<(usize, u64)> = skewed.iter().map(|i| (i.track, i.name.sequence)).collect();
+        assert_eq!(after, before);
     }
 }

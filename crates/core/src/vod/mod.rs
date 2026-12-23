@@ -13,7 +13,7 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 pub(crate) use self::plan::{Clipping, Plan};
-use crate::fetch::{Direct, Fetcher, Item, ItemInfo, count_done};
+use crate::fetch::{Direct, Fetcher, Item, ItemInfo, PriorityTarget, count_done};
 use crate::http::Permit;
 use crate::ident::Fingerprint;
 use crate::output::{self, GroupTrack};
@@ -42,6 +42,7 @@ pub(crate) struct DownloadTarget<'a> {
     pub dir: &'a WorkDir,
     pub track_kinds: &'a [TrackKind],
     pub manifest: &'a Arc<OnceLock<Arc<VodManifest>>>,
+    pub priority: PriorityTarget,
     pub merge: Option<(&'a [Streams], Container)>,
 }
 
@@ -57,6 +58,7 @@ pub(crate) async fn download(
         dir,
         track_kinds,
         manifest,
+        priority,
         merge,
     } = target;
     let direct = fetcher.direct();
@@ -132,6 +134,7 @@ pub(crate) async fn download(
         blocking(move || output::check_merge(&streams, &groups, container, &root)).await??;
     }
     let rest = items.into_iter().flatten().flatten().collect();
+    fetcher.set_priority_source(priority);
     fetch(fetcher, rest, progress).await?;
     fetcher
         .verify(progress, |id, result, at| {
@@ -402,9 +405,7 @@ async fn fetch(
             p.count_segment(id.track, id.name.duration_us, len);
         }
     });
-    for item in pending {
-        fetcher.push(item);
-    }
+    fetcher.push_all(pending);
     fetcher
         .drain(|id, result| {
             count_done(progress, id, result?);

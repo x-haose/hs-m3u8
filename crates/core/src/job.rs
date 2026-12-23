@@ -255,7 +255,6 @@ async fn run_vod(
     .await?;
     task.output = with_subtitle_files(&task.output, &dir).await?;
     let mut fetcher = task.fetcher(&dir, Permit::Vod);
-    fetcher.set_priority_source(task.vod.priority.clone());
     let kinds = track_kinds(&streams);
     let merge = task
         .output
@@ -268,6 +267,7 @@ async fn run_vod(
             dir: &dir,
             track_kinds: &kinds,
             manifest: &task.vod.manifest,
+            priority: task.vod.priority.clone(),
             merge,
         },
         &task.progress,

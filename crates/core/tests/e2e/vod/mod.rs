@@ -62,7 +62,7 @@ async fn vod_manifest_and_prioritize_segment_hoists_later_piece() {
     }
     m3u8.push_str("#EXT-X-ENDLIST\n");
     server.put("index.m3u8", m3u8);
-    let gate_p1 = server.gate("p1.ts");
+    let gate_p0 = server.gate("p0.ts");
     let gate_p6 = server.gate("p6.ts");
 
     let dir = crate::test_dir("vod_manifest_prioritize");
@@ -77,10 +77,10 @@ async fn vod_manifest_and_prioritize_segment_hoists_later_piece() {
     let job = engine.start(req).unwrap();
     let control = job.control();
 
-    // 等 p1 到达门控时，manifest 必已定稿且列出全部 8 片
-    tokio::time::timeout(Duration::from_secs(10), gate_p1.arrived.notified())
+    // 在 heads 探针阶段（p0 刚到达门控）manifest 已定稿且列出全部 8 片
+    tokio::time::timeout(Duration::from_secs(10), gate_p0.arrived.notified())
         .await
-        .expect("等待 p1 门控超时");
+        .expect("等待 p0 门控超时");
     let manifest = control.vod_manifest().expect("点播清单应已就绪");
     assert_eq!(manifest.tracks.len(), 1);
     assert_eq!(manifest.tracks[0].kind, TrackKind::Video);
@@ -88,13 +88,13 @@ async fn vod_manifest_and_prioritize_segment_hoists_later_piece() {
     assert_eq!(manifest.tracks[0].segments[6].sequence, 6);
     assert!(manifest.tracks[0].segments[6].file_name.ends_with(".seg"));
 
-    // 快进提权到第 6 片后再放行 p1：下载器应立即先拉 p6 而不是 p2
+    // 即使在 heads 探针阶段提前调用提权，进入主下载阶段后也应立即先拉 p6 而不是 p1
     control.prioritize_segment(0, 6);
-    gate_p1.release.notify_waiters();
+    gate_p0.release.notify_waiters();
     tokio::time::timeout(Duration::from_secs(10), gate_p6.arrived.notified())
         .await
         .expect("提权后应立即请求 p6");
-    assert_eq!(server.hits("p2.ts"), 0, "p6 应抢在 p2 之前拉取");
+    assert_eq!(server.hits("p1.ts"), 0, "p6 应抢在 p1 之前拉取");
 
     gate_p6.release.notify_waiters();
     let output = job.wait().await.unwrap();
