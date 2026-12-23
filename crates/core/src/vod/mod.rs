@@ -4,6 +4,7 @@ mod plan;
 
 use std::cmp::Reverse;
 use std::ops::Range;
+use std::sync::{Arc, OnceLock};
 
 use hs_m3u8_hls::{InitSection, Segment};
 use hs_m3u8_remux::{Container, Streams};
@@ -12,13 +13,16 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 pub(crate) use self::plan::{Clipping, Plan};
-use crate::fetch::{Direct, Fetcher, Item, ItemInfo, count_done};
+use crate::fetch::{Direct, Fetcher, Item, ItemInfo, PriorityTarget, count_done};
 use crate::http::Permit;
 use crate::ident::Fingerprint;
 use crate::output::{self, GroupTrack};
 use crate::recheck::{Candidate, OnTransient, Recheck, recheck};
 use crate::workdir::{self, Layout, SegmentName, SessionStart, WorkDir};
-use crate::{Error, Progress, Stage, WorkDirProblem, blocking};
+use crate::{
+    Error, Progress, Stage, TrackKind, VodManifest, VodSegmentManifest, VodTrackManifest,
+    WorkDirProblem, blocking,
+};
 
 /// 下载计划（`planner` 按开头往前多取的分片数给出，见 [`starts_in_time`]）中的 init 段与尚未完成的分片到任务目录 `dir`，返回
 /// 定下的计划与合并输入；返回 `Ok` 即全部已在任务目录中。合并时 `merge`
@@ -33,15 +37,30 @@ use crate::{Error, Progress, Stage, WorkDirProblem, blocking};
 ///
 /// init 段每次都重新拉取（地址常带每次会话不同的签名，内容决定文件名）；任一项失败时取消其余项并返回该错误，
 /// 任务被取消时返回 [`Error::Cancelled`]。
+/// 点播下载目标与清单暴露上下文。
+pub(crate) struct DownloadTarget<'a> {
+    pub dir: &'a WorkDir,
+    pub track_kinds: &'a [TrackKind],
+    pub manifest: &'a Arc<OnceLock<Arc<VodManifest>>>,
+    pub priority: PriorityTarget,
+    pub merge: Option<(&'a [Streams], Container)>,
+}
+
 pub(crate) async fn download(
     fetcher: &mut Fetcher,
     planner: impl Fn(usize) -> Result<Plan, Error>,
-    dir: &WorkDir,
-    merge: Option<(&[Streams], Container)>,
+    target: DownloadTarget<'_>,
     progress: &watch::Sender<Progress>,
     mut incomplete: impl FnMut(ItemInfo, u64),
     cancel: &CancellationToken,
 ) -> Result<(Plan, Vec<Vec<GroupTrack>>), Error> {
+    let DownloadTarget {
+        dir,
+        track_kinds,
+        manifest,
+        priority,
+        merge,
+    } = target;
     let direct = fetcher.direct();
     let layout = dir.layout();
     let mut plan = planner(0)?;
@@ -88,6 +107,7 @@ pub(crate) async fn download(
     let inits = store_inits(&direct, &plan, layout, &mut stored, progress, cancel).await?;
     plan.check_inits(&inits)?;
     let names = names(&plan, &inits);
+    let _ = manifest.set(Arc::new(build_manifest(&names, track_kinds)));
     fetcher.observed.load(dir, names.clone(), cancel).await?;
     if !verified {
         verify_completed(fetcher, &plan, &names, dir, cancel).await?;
@@ -114,6 +134,7 @@ pub(crate) async fn download(
         blocking(move || output::check_merge(&streams, &groups, container, &root)).await??;
     }
     let rest = items.into_iter().flatten().flatten().collect();
+    fetcher.set_priority_source(priority);
     fetch(fetcher, rest, progress).await?;
     fetcher
         .verify(progress, |id, result, at| {
@@ -164,14 +185,18 @@ fn items(plan: &Plan, names: &[Vec<SegmentName>], layout: &Layout) -> Vec<Vec<Op
         .zip(names)
         .enumerate()
         .map(|(track, (t, names))| {
+            let mut cursor_us = 0u64;
             t.segments
                 .iter()
                 .zip(names)
                 .map(|(segment, name)| {
+                    let start_us = cursor_us;
+                    cursor_us = cursor_us.saturating_add(name.duration_us);
                     Some(Item {
                         track,
                         segment: Box::new(segment.clone()),
                         name: *name,
+                        start_us,
                         path: layout.segment(track, name),
                         init: layout.segment_init(track, name),
                     })
@@ -179,6 +204,28 @@ fn items(plan: &Plan, names: &[Vec<SegmentName>], layout: &Layout) -> Vec<Vec<Op
                 .collect()
         })
         .collect()
+}
+
+fn build_manifest(names: &[Vec<SegmentName>], kinds: &[TrackKind]) -> VodManifest {
+    let tracks = names
+        .iter()
+        .enumerate()
+        .map(|(idx, segs)| {
+            let kind = kinds.get(idx).copied().unwrap_or(TrackKind::Video);
+            let segments = segs
+                .iter()
+                .map(|n| VodSegmentManifest {
+                    sequence: n.sequence,
+                    discontinuity: n.discontinuity,
+                    init_file: n.init.map(workdir::init_file_name),
+                    duration_us: n.duration_us,
+                    file_name: workdir::segment_file_name(n),
+                })
+                .collect();
+            VodTrackManifest { kind, segments }
+        })
+        .collect();
+    VodManifest { tracks }
 }
 
 /// 核对已完成的分片时每条轨最多核对几组：取已完成的字节数最多的，主体内容在其中，各视频共用的片头片尾这类小组排在
@@ -358,9 +405,7 @@ async fn fetch(
             p.count_segment(id.track, id.name.duration_us, len);
         }
     });
-    for item in pending {
-        fetcher.push(item);
-    }
+    fetcher.push_all(pending);
     fetcher
         .drain(|id, result| {
             count_done(progress, id, result?);

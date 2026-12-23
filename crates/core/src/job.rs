@@ -1,7 +1,7 @@
 //! 任务编排：点播下载、直播录制、直播只合并三条流程，共用写出与收尾。
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use hs_m3u8_remux::Streams;
@@ -26,6 +26,13 @@ use crate::{
     Unsettled, WorkDirProblem, blocking,
 };
 
+/// 点播计划暴露与按需提权的共享通道。
+pub(crate) struct VodChannels {
+    pub incomplete: Arc<OnceLock<crate::Clip>>,
+    pub manifest: Arc<OnceLock<Arc<crate::VodManifest>>>,
+    pub priority: crate::fetch::PriorityTarget,
+}
+
 /// 一次运行用到的共享对象。
 struct Task {
     request: JobRequest,
@@ -35,7 +42,7 @@ struct Task {
     cancel: CancellationToken,
     stop: CancellationToken,
     progress: watch::Sender<Progress>,
-    incomplete: Arc<std::sync::OnceLock<crate::Clip>>,
+    vod: VodChannels,
 }
 
 pub(crate) async fn run(
@@ -45,7 +52,7 @@ pub(crate) async fn run(
     cancel: CancellationToken,
     stop: CancellationToken,
     progress: watch::Sender<Progress>,
-    incomplete: Arc<std::sync::OnceLock<crate::Clip>>,
+    vod: VodChannels,
 ) -> Result<Output, Error> {
     let lock = prepare(&output).await?;
     let task = Task {
@@ -55,7 +62,7 @@ pub(crate) async fn run(
         cancel,
         stop,
         progress,
-        incomplete,
+        vod,
     };
     let (request, root) = (&task.request, &task.output.work_dir);
     let preference = preference_digest(&request.source.preference);
@@ -248,6 +255,7 @@ async fn run_vod(
     .await?;
     task.output = with_subtitle_files(&task.output, &dir).await?;
     let mut fetcher = task.fetcher(&dir, Permit::Vod);
+    let kinds = track_kinds(&streams);
     let merge = task
         .output
         .merged()
@@ -255,8 +263,13 @@ async fn run_vod(
     let (plan, groups) = vod::download(
         &mut fetcher,
         planner,
-        &dir,
-        merge,
+        vod::DownloadTarget {
+            dir: &dir,
+            track_kinds: &kinds,
+            manifest: &task.vod.manifest,
+            priority: task.vod.priority.clone(),
+            merge,
+        },
         &task.progress,
         |id, at| {
             let before: Duration = tracks[id.track]
@@ -266,7 +279,8 @@ async fn run_vod(
                 .take_while(|s| s.sequence != id.name.sequence)
                 .map(|s| Duration::from_micros(s.duration_us))
                 .sum();
-            task.incomplete
+            task.vod
+                .incomplete
                 .set(crate::Clip {
                     start: before + Duration::from_micros(at),
                     end: Some(before + Duration::from_micros(id.name.duration_us)),

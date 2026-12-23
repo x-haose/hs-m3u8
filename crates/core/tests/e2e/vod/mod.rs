@@ -41,3 +41,64 @@ fn put_ts_a(server: &Server, playlist: &str, duration: f64) {
         ),
     );
 }
+
+#[tokio::test]
+async fn vod_manifest_and_prioritize_segment_hoists_later_piece() {
+    use std::num::NonZeroUsize;
+    use std::time::Duration;
+
+    use hs_m3u8_core::{Engine, JobRequest, OutputOptions, Source, TrackKind};
+
+    let server = Server::start().await;
+    let mut m3u8 = String::from("#EXTM3U\n#EXT-X-TARGETDURATION:2\n");
+    for i in 0..8 {
+        if i == 4 {
+            m3u8.push_str("#EXT-X-DISCONTINUITY\n");
+        }
+        let name = format!("p{i}.ts");
+        let src = format!("ts_long/seg{}.ts", i % 4);
+        server.put(&name, fixture(&src));
+        m3u8.push_str(&format!("#EXTINF:1.0,\n{name}\n"));
+    }
+    m3u8.push_str("#EXT-X-ENDLIST\n");
+    server.put("index.m3u8", m3u8);
+    let gate_p0 = server.gate("p0.ts");
+    let gate_p6 = server.gate("p6.ts");
+
+    let dir = crate::test_dir("vod_manifest_prioritize");
+    let out = dir.join("out.mp4");
+    let mut req = JobRequest::new(
+        Source::new(server.url("index.m3u8")),
+        OutputOptions::new(crate::mp4_target(&out)),
+    );
+    req.concurrency = NonZeroUsize::new(1).unwrap();
+
+    let engine = Engine::new(NonZeroUsize::new(4).unwrap());
+    let job = engine.start(req).unwrap();
+    let control = job.control();
+
+    // 在 heads 探针阶段（p0 刚到达门控）manifest 已定稿且列出全部 8 片
+    tokio::time::timeout(Duration::from_secs(10), gate_p0.arrived.notified())
+        .await
+        .expect("等待 p0 门控超时");
+    let manifest = control.vod_manifest().expect("点播清单应已就绪");
+    assert_eq!(manifest.tracks.len(), 1);
+    assert_eq!(manifest.tracks[0].kind, TrackKind::Video);
+    assert_eq!(manifest.tracks[0].segments.len(), 8);
+    assert_eq!(manifest.tracks[0].segments[6].sequence, 6);
+    assert!(manifest.tracks[0].segments[6].file_name.ends_with(".seg"));
+
+    // 即使在 heads 探针阶段提前调用提权，进入主下载阶段后也应立即先拉 p6 而不是 p1
+    control.prioritize_segment(0, 6);
+    gate_p0.release.notify_waiters();
+    tokio::time::timeout(Duration::from_secs(10), gate_p6.arrived.notified())
+        .await
+        .expect("提权后应立即请求 p6");
+    assert_eq!(server.hits("p1.ts"), 0, "p6 应抢在 p1 之前拉取");
+
+    gate_p6.release.notify_waiters();
+    let output = job.wait().await.unwrap();
+    assert!(output.merged.is_some());
+    assert!(out.is_file());
+    server.stop().await;
+}

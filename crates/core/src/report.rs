@@ -568,3 +568,31 @@ pub enum MissReason {
     /// 之前的运行中缺失，原因没有记录
     Unknown,
 }
+
+/// 点播下载计划的只读完整分片清单（定稿后一次性写入，用于边下边播生成全片播放列表与按需定位）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VodManifest {
+    /// 各轨的完整分片清单，按轨号排列，与 [`Progress::tracks`] 一一对应
+    pub tracks: Vec<VodTrackManifest>,
+}
+
+/// 点播计划中的一条轨道快照。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VodTrackManifest {
+    pub kind: TrackKind,
+    /// 本轨全部计划分片，按播放顺序排列
+    pub segments: Vec<VodSegmentManifest>,
+}
+
+/// 点播计划中的一个分片快照（与任务目录 `tracks/<轨号>/` 下的落盘文件名精确对应）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VodSegmentManifest {
+    pub sequence: u64,
+    pub discontinuity: u64,
+    /// 所用 init 段在轨道目录中的文件名（如 `init-<16hex>.mp4`）；无 init 段时为 `None`
+    pub init_file: Option<String>,
+    /// EXTINF 声明的时长，微秒
+    pub duration_us: u64,
+    /// 分片在任务目录中的规范文件名（不含目录，以 `.seg` 结尾）
+    pub file_name: String,
+}

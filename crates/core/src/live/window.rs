@@ -509,6 +509,7 @@ impl Window {
         update.items.push(Item {
             track: scope.track,
             segment: Box::new(segment.clone()),
+            start_us: 0,
             path: scope.layout.segment(scope.track, &name),
             init: scope.layout.segment_init(scope.track, &name),
             name,

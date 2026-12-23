@@ -65,7 +65,7 @@ mod workdir;
 
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -96,7 +96,8 @@ pub use report::{
     FileCount, FileOutput, FileProgress, FileSaved, HlsSaved, Leftover, LeftoverKind, LiveEnd,
     LiveReport, MergedOutput, MissReason, Missed, NewSession, Output, Progress, RefreshReason,
     Retrying, Saved, SegmentCounts, SourceBreak, Stage, StallCause, SubtitleFile, TailCause,
-    Throttled, TrackKind, TrackProgress, TrackSaved, UnrecordedTail, Writing,
+    Throttled, TrackKind, TrackProgress, TrackSaved, UnrecordedTail, VodManifest,
+    VodSegmentManifest, VodTrackManifest, Writing,
 };
 pub use request::{
     Body, Call, HttpOptions, JobRequest, KeyOverride, LiveOptions, LiveStart, Method, Proxy,
@@ -318,6 +319,8 @@ impl Engine {
         let cancel = CancellationToken::new();
         let stop = CancellationToken::new();
         let incomplete = Arc::new(OnceLock::new());
+        let manifest = Arc::new(OnceLock::new());
+        let priority = Arc::new(Mutex::new(None));
         let task = tokio::spawn(job::run(
             request,
             output,
@@ -325,10 +328,16 @@ impl Engine {
             cancel.clone(),
             stop.clone(),
             progress_tx,
-            incomplete.clone(),
+            job::VodChannels {
+                incomplete: incomplete.clone(),
+                manifest: manifest.clone(),
+                priority: priority.clone(),
+            },
         ));
         let mut job = Job::new(task, cancel, Some(stop), speed, progress);
         job.control.incomplete = Some(incomplete);
+        job.control.manifest = Some(manifest);
+        job.control.priority = Some(priority);
         Ok(job)
     }
 
@@ -516,6 +525,8 @@ impl<O, P> Job<O, P> {
                 speed,
                 progress,
                 incomplete: None,
+                manifest: None,
+                priority: None,
             },
             task,
             _guard: cancel.drop_guard(),
@@ -545,6 +556,8 @@ pub struct JobControl<P = Progress> {
     speed: Arc<SpeedLimit>,
     progress: watch::Receiver<P>,
     incomplete: Option<Arc<OnceLock<Clip>>>,
+    manifest: Option<Arc<OnceLock<Arc<VodManifest>>>>,
+    priority: Option<fetch::PriorityTarget>,
 }
 
 impl<P> Clone for JobControl<P> {
@@ -555,6 +568,8 @@ impl<P> Clone for JobControl<P> {
             speed: self.speed.clone(),
             progress: self.progress.clone(),
             incomplete: self.incomplete.clone(),
+            manifest: self.manifest.clone(),
+            priority: self.priority.clone(),
         }
     }
 }
@@ -585,6 +600,19 @@ impl JobControl<Progress> {
     /// 点播因片尾截断失败时估计的缺失区间，按该轨清单从头计时（含声明的缺口，裁切前）。不能确定时为 None。
     pub fn incomplete_range(&self) -> Option<Clip> {
         self.incomplete.as_ref()?.get().copied()
+    }
+
+    /// 点播下载计划定稿后的完整分片清单（直播、只合并或尚未完成计划解析时为 None）。
+    pub fn vod_manifest(&self) -> Option<Arc<VodManifest>> {
+        self.manifest.as_ref()?.get().cloned()
+    }
+
+    /// 通知点播下载器优先拉取第 `track` 条轨从 `sequence` 起的预读窗口及伴随音轨/字幕轨同期分片（用于边下边播快进）。
+    /// 直播、非点播或已结束任务调用不起作用。
+    pub fn prioritize_segment(&self, track: usize, sequence: u64) {
+        if let Some(priority) = &self.priority {
+            *priority.lock().expect("提权通道持锁期间不会 panic") = Some((track, sequence));
+        }
     }
 
     /// 直播：停止刷新，把已拉到的播放列表处理完、已列出的分片下完后写出，[`Job::wait`] 返回录到的部分；续录时
