@@ -36,8 +36,10 @@ use std::time::Duration;
 pub(crate) use self::lock::Lock;
 use self::lock::acquire;
 pub use self::lock::{ForkGuard, LockFiles, close_inherited_locks, prepare_fork};
-pub(crate) use self::names::{GroupKey, SegmentName, SessionStart};
-use self::names::{init_file_name, parse_init_name, parse_segment_name, segment_file_name};
+pub(crate) use self::names::{
+    GroupKey, SegmentName, SessionStart, init_file_name, segment_file_name,
+};
+use self::names::{parse_init_name, parse_segment_name};
 pub(crate) use self::outputs::{
     OutputKind, PendingOutput, clear_outputs, outputs_file, read_outputs, record_outputs,
 };

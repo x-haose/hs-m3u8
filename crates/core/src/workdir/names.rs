@@ -39,7 +39,7 @@ impl SegmentName {
 }
 
 /// `<会话>-<起点>-<序号>-<不连续段>-<init 指纹|none>-<时长>-<身份>.seg`，起点写作 `fresh` 或 `after<序号>`。
-pub(super) fn segment_file_name(name: &SegmentName) -> String {
+pub(crate) fn segment_file_name(name: &SegmentName) -> String {
     let start = match name.start {
         SessionStart::Fresh => "fresh".to_owned(),
         SessionStart::After(through) => format!("after{through}"),
@@ -76,7 +76,7 @@ pub(super) fn parse_segment_name(file_name: &str) -> Option<SegmentName> {
 }
 
 /// `init-<指纹>.mp4`。
-pub(super) fn init_file_name(fingerprint: Fingerprint) -> String {
+pub(crate) fn init_file_name(fingerprint: Fingerprint) -> String {
     format!("init-{fingerprint}.mp4")
 }
 

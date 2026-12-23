@@ -34,6 +34,8 @@ pub(crate) struct Item {
     pub track: usize,
     pub segment: Box<Segment>,
     pub name: SegmentName,
+    /// 该分片在所在轨道播放时间线上的起始时刻（微秒），供边下边播快进时多轨同步提权；直播恒为 0
+    pub start_us: u64,
     pub path: PathBuf,
     pub init: Option<PathBuf>,
 }
@@ -111,6 +113,15 @@ struct Written {
     tried: u32,
 }
 
+/// 边下边播快进提权时，单次提到队头的主轨预读分片数。
+const PRIORITY_WINDOW_SEGMENTS: u64 = 32;
+/// 伴随音轨/字幕轨相对目标播放点向前/向后的同步提权时间窗（微秒）。
+const PRIORITY_SYNC_BEFORE_US: u64 = 5_000_000;
+const PRIORITY_SYNC_AFTER_US: u64 = 120_000_000;
+
+/// 外部快进提权目标 `(track, sequence)` 的共享槽位。
+pub(crate) type PriorityTarget = Arc<Mutex<Option<(usize, u64)>>>;
+
 pub(crate) struct Fetcher {
     ctx: Arc<Ctx>,
     limit: usize,
@@ -119,6 +130,8 @@ pub(crate) struct Fetcher {
     /// 按轨、会话与序号核对相邻分片，完成顺序不限。仅明显偏短的保留请求，确认缺失后扣除相应进度。
     pub(crate) observed: Timelines,
     short: HashMap<(usize, u32, u64), (Item, u64, u32)>,
+    /// 外部通过 [`crate::JobControl::prioritize_segment`] 传入的最新快进提权请求 `(track, sequence)`
+    priority: Option<PriorityTarget>,
     /// 任务取消令牌的子令牌；[`Fetcher::abort`] 只取消下载，不影响任务的其他部分
     abort: CancellationToken,
 }
@@ -156,8 +169,14 @@ impl Fetcher {
             running: JoinSet::new(),
             observed: Timelines::default(),
             short: HashMap::new(),
+            priority: None,
             abort: cancel.child_token(),
         }
+    }
+
+    /// 绑定外部快进提权通道（点播任务用）。
+    pub(crate) fn set_priority_source(&mut self, source: PriorityTarget) {
+        self.priority = Some(source);
     }
 
     /// 同时下载的分片数上限（任务的并发数）。
@@ -299,6 +318,12 @@ impl Fetcher {
     }
 
     fn fill(&mut self) {
+        if let Some(source) = &self.priority
+            && let Some((track, sequence)) =
+                source.lock().expect("提权通道持锁期间不会 panic").take()
+        {
+            reprioritize_pending(&mut self.pending, track, sequence);
+        }
         while self.running.len() < self.limit
             && let Some(item) = self.pending.pop_front()
         {
@@ -306,6 +331,50 @@ impl Fetcher {
                 .spawn(run(self.ctx.clone(), item, self.abort.clone()));
         }
     }
+}
+
+/// 将 `pending` 中满足目标 `(target_track, target_seq)` 及其后预读窗口（以及伴随音轨/字幕轨同期时间窗）的待下载项
+/// 提到队头并按 `(start_us, track, sequence)` 交错排序，其余项保持原相对顺序。
+fn reprioritize_pending(pending: &mut VecDeque<Item>, target_track: usize, target_seq: u64) {
+    if pending.is_empty() {
+        return;
+    }
+    let seq_end = target_seq.saturating_add(PRIORITY_WINDOW_SEGMENTS);
+    let target_us = pending
+        .iter()
+        .filter(|item| item.track == target_track && item.name.sequence >= target_seq)
+        .min_by_key(|item| item.name.sequence)
+        .map(|item| item.start_us);
+    let sync_range = target_us.map(|t| {
+        (
+            t.saturating_sub(PRIORITY_SYNC_BEFORE_US),
+            t.saturating_add(PRIORITY_SYNC_AFTER_US),
+        )
+    });
+
+    let mut boosted = Vec::new();
+    let mut rest = VecDeque::with_capacity(pending.len());
+    for item in pending.drain(..) {
+        let in_primary = item.track == target_track
+            && item.name.sequence >= target_seq
+            && item.name.sequence < seq_end;
+        let in_companion = item.track != target_track
+            && sync_range.is_some_and(|(lo, hi)| item.start_us >= lo && item.start_us < hi);
+        if in_primary || in_companion {
+            boosted.push(item);
+        } else {
+            rest.push_back(item);
+        }
+    }
+    if boosted.is_empty() {
+        *pending = rest;
+        return;
+    }
+    boosted.sort_by_key(|item| (item.start_us, item.track, item.name.sequence));
+    let mut next = VecDeque::with_capacity(boosted.len() + rest.len());
+    next.extend(boosted);
+    next.extend(rest);
+    *pending = next;
 }
 
 /// 立即拉取分片（经回调、解密、校验）与 init 段（解密、校验）的句柄，可交给后台任务；用于拉 init 段与续传、续录时
@@ -616,5 +685,70 @@ mod tests {
         assert_eq!(keys.cells.len(), KEY_CACHE);
         assert!(keys.cells.contains_key(&url(0)));
         assert!(!keys.cells.contains_key(&url(1)));
+    }
+
+    #[test]
+    fn reprioritize_pending_hoists_window_and_syncs_companion_tracks() {
+        use crate::ident::Fingerprint;
+        use crate::workdir::SessionStart;
+
+        let mk = |track: usize, seq: u64, start_us: u64| {
+            let uri = Url::parse(&format!("https://media.example/{track}/{seq}.ts")).unwrap();
+            let seg = Segment {
+                uri: uri.clone(),
+                duration_us: 4_000_000,
+                sequence: seq,
+                discontinuity: 0,
+                local_offset_us: 0,
+                byte_range: None,
+                key: None,
+                init: None,
+                gap: false,
+            };
+            let name = SegmentName {
+                session: 0,
+                start: SessionStart::Fresh,
+                sequence: seq,
+                discontinuity: 0,
+                init: None,
+                duration_us: 4_000_000,
+                id: Fingerprint::of_segment(&uri, None),
+            };
+            Item {
+                track,
+                segment: Box::new(seg),
+                name,
+                start_us,
+                path: PathBuf::new(),
+                init: None,
+            }
+        };
+
+        let mut pending = VecDeque::new();
+        for seq in 0..60 {
+            pending.push_back(mk(0, seq, seq * 4_000_000));
+        }
+        for seq in 0..60 {
+            pending.push_back(mk(1, seq, seq * 4_000_000));
+        }
+        // 快进到第 0 轨第 40 片（160s）：主轨 40..60 与伴随音轨同步时间窗（155s..280s -> 39..60）应交错提到队头
+        reprioritize_pending(&mut pending, 0, 40);
+        let head: Vec<(usize, u64)> = pending
+            .iter()
+            .take(6)
+            .map(|i| (i.track, i.name.sequence))
+            .collect();
+        assert_eq!(
+            head,
+            vec![(1, 39), (0, 40), (1, 40), (0, 41), (1, 41), (0, 42)]
+        );
+        // 其余未提权分片保持原序（第 0 轨 0..40 仍在后面且未丢失）
+        assert_eq!(pending.len(), 120);
+        assert!(
+            pending
+                .iter()
+                .skip(41)
+                .any(|i| i.track == 0 && i.name.sequence == 0)
+        );
     }
 }
