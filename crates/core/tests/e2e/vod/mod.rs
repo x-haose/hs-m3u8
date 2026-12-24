@@ -90,13 +90,13 @@ async fn vod_manifest_and_prioritize_segment_hoists_later_piece() {
 
     // 即使在 heads 探针阶段提前调用提权，进入主下载阶段后也应立即先拉 p6 而不是 p1
     control.prioritize_segment(0, 6);
-    gate_p0.release.notify_waiters();
+    server.ungate("p0.ts");
     tokio::time::timeout(Duration::from_secs(10), gate_p6.arrived.notified())
         .await
         .expect("提权后应立即请求 p6");
     assert_eq!(server.hits("p1.ts"), 0, "p6 应抢在 p1 之前拉取");
 
-    gate_p6.release.notify_waiters();
+    server.ungate("p6.ts");
     let output = job.wait().await.unwrap();
     assert!(output.merged.is_some());
     assert!(out.is_file());
@@ -215,7 +215,7 @@ async fn vod_manifest_and_prioritize_segment_syncs_multi_audio_dash() {
     // 提权第 0 轨第 10 片（p1/chunk-stream0-00005.m4s，约 20s）：伴随双音轨应同步从 16s（p1/00003）起插队
     let target_seq = manifest.tracks[0].segments[10].sequence;
     control.prioritize_segment(0, target_seq);
-    gate_head.release.notify_waiters();
+    server.ungate("p0/chunk-stream0-00001.m4s");
 
     // 双伴随音轨的 p1/00003（约 16s）应抢在 p0/00002（2s）之前到达
     tokio::time::timeout(Duration::from_secs(10), gate_a1_boost.arrived.notified())
@@ -224,19 +224,19 @@ async fn vod_manifest_and_prioritize_segment_syncs_multi_audio_dash() {
     assert_eq!(server.hits("p0/chunk-stream0-00002.m4s"), 0);
     assert_eq!(server.hits("p0/chunk-stream1-00002.m4s"), 0);
     assert_eq!(server.hits("p0/chunk-stream2-00002.m4s"), 0);
-    gate_a1_boost.release.notify_waiters();
+    server.ungate("p1/chunk-stream1-00003.m4s");
 
     tokio::time::timeout(Duration::from_secs(10), gate_a2_boost.arrived.notified())
         .await
         .expect("伴随音轨 2 应抢先拉取 p1/00003");
     assert_eq!(server.hits("p0/chunk-stream0-00002.m4s"), 0);
-    gate_a2_boost.release.notify_waiters();
+    server.ungate("p1/chunk-stream2-00003.m4s");
 
     tokio::time::timeout(Duration::from_secs(10), gate_v_boost.arrived.notified())
         .await
         .expect("视频轨目标分片 p1/00005 应抢在 p0/00002 之前到达");
     assert_eq!(server.hits("p0/chunk-stream0-00002.m4s"), 0);
-    gate_v_boost.release.notify_waiters();
+    server.ungate("p1/chunk-stream0-00005.m4s");
 
     let output = job.wait().await.unwrap();
     let merged = output.merged.expect("应产出双音轨 MKV");
