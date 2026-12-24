@@ -228,10 +228,10 @@ impl SelectionContext {
             ..Default::default()
         }
     }
-    fn audio_rule(&self, rules: &TrackRules, pref: &Preference) -> Option<TrackRule> {
+    fn audio_rule(&self, rules: &TrackRules, fixed: Option<usize>) -> Option<TrackRule> {
         let mut rule = rules.audio.clone()?;
         if self.audio_variants
-            && let VariantChoice::Index(i) = pref.variant
+            && let Some(i) = fixed
         {
             rule.require.push(Condition::Index(i));
         }
@@ -332,7 +332,7 @@ impl TrackRules {
             return hls::select(master, pref);
         }
         let explicit = fixed_variant(master, pref)?;
-        let audio = context.audio_rule(self, pref);
+        let audio = context.audio_rule(self, explicit);
         let mut groups = HashMap::new();
         let mut rejected = vec![];
         let mut choices = vec![];
@@ -679,11 +679,11 @@ impl TrackRules {
         pref: &Preference,
         context: &SelectionContext,
     ) -> Result<Vec<Url>, SelectError> {
-        let audio = context.audio_rule(self, pref);
         let fixed = match previous {
             Some(s) => Some(s.variant_index),
             None => fixed_variant(m, pref)?,
         };
+        let audio = context.audio_rule(self, fixed);
         let mut urls = vec![];
         let mut seen = HashSet::new();
         for (i, v) in m.variants.iter().enumerate() {

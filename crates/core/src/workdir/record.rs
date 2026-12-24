@@ -251,7 +251,7 @@ pub(crate) fn preference_digest(source: &crate::Source) -> String {
         legacy
     } else {
         let mut rules = source.rules.clone();
-        for rule in [&mut rules.audio, &mut rules.subtitles]
+        for rule in [&mut rules.video, &mut rules.audio, &mut rules.subtitles]
             .into_iter()
             .flatten()
         {
@@ -261,10 +261,15 @@ pub(crate) fn preference_digest(source: &crate::Source) -> String {
                 .chain(&mut rule.exclude)
                 .chain(&mut rule.prefer)
             {
-                if let crate::Condition::Language(tags) = condition {
-                    for tag in tags {
-                        tag.make_ascii_lowercase();
+                match condition {
+                    crate::Condition::Language(values)
+                    | crate::Condition::Codec(values)
+                    | crate::Condition::Name(values) => {
+                        for value in values {
+                            value.make_ascii_lowercase();
+                        }
                     }
+                    _ => {}
                 }
             }
         }
@@ -1337,6 +1342,21 @@ mod tests {
             "d4a4b713d923808efce6617c0012c0b8fb5e73be0b8fbce5c36a81c64617b895"
         );
         assert_ne!(legacy_digest(&all), legacy_digest(&Preference::default()));
+    }
+
+    /// 规则中按 ASCII 大小写不敏感匹配的属性（lang/codec/name）产生相同偏好摘要，区分大小写的 id 则不同。
+    #[test]
+    fn rule_preference_digest_normalizes_case_insensitive_conditions() {
+        let digest = |video: Option<&str>, audio: Option<&str>| {
+            let mut source = crate::Source::new(Url::parse("https://a.example/m.m3u8").unwrap());
+            source.rules = crate::TrackRules::parse(video, audio, None, None).unwrap();
+            preference_digest(&source)
+        };
+        assert_eq!(
+            digest(Some("codec=AVC1,name=Main"), Some("lang=ZH,codec=MP4A")),
+            digest(Some("codec=avc1,name=main"), Some("lang=zh,codec=mp4a")),
+        );
+        assert_ne!(digest(Some("id=V1"), None), digest(Some("id=v1"), None));
     }
 }
 

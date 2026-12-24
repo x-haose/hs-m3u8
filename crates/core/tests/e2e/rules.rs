@@ -299,3 +299,53 @@ fn invalid_rules_do_not_become_preferences() {
     assert!(TrackRules::parse(None, Some("height=720"), None, None).is_err());
     assert!(TrackRules::parse(None, None, None, Some("?id=1")).is_err());
 }
+
+/// 纯音频 DASH 下，通过 `VariantInfo::choice()`（`VariantChoice::Matching`）固定低码率变体并与
+/// `TrackRules::audio` 组合时，应与 `VariantChoice::Index` 同样选中该变体而不是误报不符。
+#[tokio::test(flavor = "multi_thread")]
+async fn audio_only_dash_matching_variant_combines_with_audio_rule() {
+    let server = Server::start().await;
+    for name in ["init.mp4", "seg0.m4s", "seg1.m4s", "seg2.m4s"] {
+        server.put(name, fixture(&format!("fmp4_a/audio/{name}")));
+    }
+    let mpd = r#"<?xml version="1.0" encoding="utf-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT3.0S">
+  <Period id="0" start="PT0S">
+    <AdaptationSet contentType="audio" lang="en">
+      <Representation id="a0" mimeType="audio/mp4" codecs="mp4a.40.2" bandwidth="64000">
+        <SegmentTemplate initialization="init.mp4" media="seg$Number$.m4s" startNumber="0">
+          <SegmentTimeline><S t="0" d="1" r="2" /></SegmentTimeline>
+        </SegmentTemplate>
+      </Representation>
+    </AdaptationSet>
+    <AdaptationSet contentType="audio" lang="ja">
+      <Representation id="a1" mimeType="audio/mp4" codecs="mp4a.40.2" bandwidth="128000">
+        <SegmentTemplate initialization="init.mp4" media="seg$Number$.m4s" startNumber="0">
+          <SegmentTimeline><S t="0" d="1" r="2" /></SegmentTimeline>
+        </SegmentTemplate>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>"#;
+    server.put("audio.mpd", mpd);
+
+    let url = server.url("audio.mpd");
+    let mut inspect = Source::new(url.clone());
+    inspect.rules = TrackRules::parse(None, Some("lang=en|ja"), None, None).unwrap();
+    let master = engine()
+        .list_tracks(&inspect)
+        .await
+        .unwrap()
+        .expect("DASH 应返回主清单");
+    assert_eq!(master.variants.len(), 2);
+
+    let mut source = Source::new(url);
+    source.preference.variant = master.variants[0].choice();
+    source.rules = TrackRules::parse(None, Some("lang=en|ja,duration>=1"), None, None).unwrap();
+    let probed = engine().probe(&source).await.unwrap();
+    let selected = probed.master.expect("应返回选轨结果").selected;
+    assert_eq!(selected.variant.index, 0);
+    assert_eq!(selected.audio.len(), 1);
+    assert_eq!(selected.audio[0].language.as_deref(), Some("en"));
+    server.stop().await;
+}

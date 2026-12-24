@@ -180,18 +180,18 @@ async fn starts_in_time(
 
 /// 各轨各分片的下载项：`items[t][i]` 为第 t 条轨第 i 个分片的，先下的取走后为 None。
 fn items(plan: &Plan, names: &[Vec<SegmentName>], layout: &Layout) -> Vec<Vec<Option<Item>>> {
+    let starts = plan.segment_starts_us();
     plan.tracks
         .iter()
         .zip(names)
+        .zip(starts)
         .enumerate()
-        .map(|(track, (t, names))| {
-            let mut cursor_us = 0u64;
+        .map(|(track, ((t, names), track_starts))| {
             t.segments
                 .iter()
                 .zip(names)
-                .map(|(segment, name)| {
-                    let start_us = cursor_us;
-                    cursor_us = cursor_us.saturating_add(name.duration_us);
+                .zip(track_starts)
+                .map(|((segment, name), start_us)| {
                     Some(Item {
                         track,
                         segment: Box::new(segment.clone()),
