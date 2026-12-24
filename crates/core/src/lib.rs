@@ -47,6 +47,7 @@ mod ident;
 mod info;
 mod job;
 mod live;
+mod local;
 mod output;
 mod probe;
 mod proxy;
@@ -54,6 +55,7 @@ mod recheck;
 mod report;
 mod request;
 mod resolve;
+mod rules;
 #[cfg(test)]
 mod scratch;
 mod selection;
@@ -103,6 +105,7 @@ pub use request::{
     Body, Call, HttpOptions, JobRequest, KeyOverride, LiveOptions, LiveStart, Method, Proxy,
     RetryPolicy, Source, Timeouts, check_option_header,
 };
+pub use rules::{Compare, Condition, Role, Take, TrackRule, TrackRules};
 pub use tokio_util::sync::CancellationToken;
 pub use url::Url;
 
@@ -147,7 +150,7 @@ pub async fn merge_files(
 }
 
 /// DASH 清单用到的不支持的特性（[`Unsupported::Dash`]）。
-pub use hs_m3u8_dash::Feature as DashFeature;
+pub use hs_m3u8_dash::{Feature as DashFeature, PeriodInfo};
 
 /// 公开接口用到的播放列表解析与选轨类型。
 pub mod hls {
@@ -169,6 +172,7 @@ use crate::http::{
 pub struct Engine {
     requests: Arc<Permits>,
     speed: Arc<SpeedLimit>,
+    track_info: bool,
 }
 
 impl Engine {
@@ -186,7 +190,15 @@ impl Engine {
         Engine {
             requests: Permits::new(max_requests.get()),
             speed: SpeedLimit::new(None),
+            track_info: false,
         }
+    }
+
+    /// 保留下载与录制实际解析的主清单选轨信息，供 [`JobControl::track_info`] 读取。
+    /// 不增加清单请求。默认只在进度里保留已选轨道。
+    pub fn with_track_info(mut self) -> Self {
+        self.track_info = true;
+        self
     }
 
     /// 所有任务合计的下载速度上限，字节每秒；None（默认）不限。随时可改，对在途的请求立即生效，已欠的额度照旧，反复设置不
@@ -221,6 +233,41 @@ impl Engine {
         source.validate()?;
         let http = self.http(source, Redirects::Follow)?;
         probe::probe(&http, source).await
+    }
+
+    /// 从本地文件探测。source.url 为入口文件的 file URL。base 为该文件原本的 HTTP(S) 地址，
+    /// 用于解析相对引用与确定凭据作用域，指定时只从本地读取入口。未指定时文件引用限于
+    /// 入口所在目录及其子目录。网络请求仍按 source.http 发出，本地读取不调用 on_request。
+    pub async fn probe_local(&self, source: &Source, base: Option<Url>) -> Result<Probe, Error> {
+        let (source, http) = self.local_http(source, base)?;
+        probe::probe(&http, &source).await
+    }
+
+    /// 只读入口清单，列出声明的候选和按偏好选中的轨道。单层清单返回 None。HLS 主清单无法列出时长，带时长规则时请用 probe。
+    /// 不访问子清单，不核实字幕格式。可在默认画质不可用时选择其他变体。
+    pub async fn list_tracks(&self, source: &Source) -> Result<Option<MasterInfo>, Error> {
+        source.validate()?;
+        let http = self.http(source, Redirects::Follow)?;
+        resolve::list_tracks(&http, source).await
+    }
+
+    /// 只读本地入口列出候选，地址规则同 [`Engine::probe_local`]。
+    pub async fn list_tracks_local(
+        &self,
+        source: &Source,
+        base: Option<Url>,
+    ) -> Result<Option<MasterInfo>, Error> {
+        let (source, http) = self.local_http(source, base)?;
+        resolve::list_tracks(&http, &source).await
+    }
+
+    fn local_http(&self, source: &Source, base: Option<Url>) -> Result<(Source, Http), Error> {
+        let mut source = source.clone();
+        let local = local::Manifest::new(&mut source, base)?;
+        source.validate_playlist(true)?;
+        let mut http = self.http(&source, Redirects::Follow)?;
+        http.local = Some(local);
+        Ok((source, http))
     }
 
     /// 认出地址 `source.url` 是什么（见 [`Resource`]），不碰任务目录：发一次带 `Range: bytes=0-` 的请求（回 416 或
@@ -305,10 +352,24 @@ impl Engine {
     /// 不访问文件系统；输出已存在等要读文件系统的检查、建出输出所在的目录在任务开头、任何下载之前进行，结果经
     /// [`Job::wait`] 返回。
     pub fn start(&self, request: JobRequest) -> Result<Job, Error> {
-        let output = request.validate()?;
+        self.start_manifest(request, None)
+    }
+
+    /// 从本地清单启动，地址规则同 [`Engine::probe_local`]。直播刷新重新读取文件。
+    pub fn start_local(&self, mut request: JobRequest, base: Option<Url>) -> Result<Job, Error> {
+        let local = local::Manifest::new(&mut request.source, base)?;
+        self.start_manifest(request, Some(local))
+    }
+
+    fn start_manifest(
+        &self,
+        request: JobRequest,
+        local: Option<local::Manifest>,
+    ) -> Result<Job, Error> {
+        let output = request.validate(local.is_some())?;
         let (progress_tx, progress) = watch::channel(Progress::default());
         let speed = SpeedLimit::new(request.speed_limit);
-        let http = Http::new(
+        let mut http = Http::new(
             &request.source,
             self.requests.clone(),
             SpeedLimits::new(self.speed.clone(), speed.clone()),
@@ -316,11 +377,15 @@ impl Engine {
             Deadline::Request,
             Redirects::Follow,
         )?;
+        http.local = local;
         let cancel = CancellationToken::new();
         let stop = CancellationToken::new();
-        let incomplete = Arc::new(OnceLock::new());
-        let manifest = Arc::new(OnceLock::new());
-        let priority = Arc::new(Mutex::new(None));
+        let info = Arc::new(JobInfo {
+            incomplete: OnceLock::new(),
+            tracks: self.track_info.then(OnceLock::new),
+            manifest: OnceLock::new(),
+            priority: Arc::new(Mutex::new(None)),
+        });
         let task = tokio::spawn(job::run(
             request,
             output,
@@ -328,16 +393,10 @@ impl Engine {
             cancel.clone(),
             stop.clone(),
             progress_tx,
-            job::VodChannels {
-                incomplete: incomplete.clone(),
-                manifest: manifest.clone(),
-                priority: priority.clone(),
-            },
+            info.clone(),
         ));
         let mut job = Job::new(task, cancel, Some(stop), speed, progress);
-        job.control.incomplete = Some(incomplete);
-        job.control.manifest = Some(manifest);
-        job.control.priority = Some(priority);
+        job.control.info = Some(info);
         Ok(job)
     }
 
@@ -524,9 +583,7 @@ impl<O, P> Job<O, P> {
                 stop,
                 speed,
                 progress,
-                incomplete: None,
-                manifest: None,
-                priority: None,
+                info: None,
             },
             task,
             _guard: cancel.drop_guard(),
@@ -555,9 +612,14 @@ pub struct JobControl<P = Progress> {
     stop: Option<CancellationToken>,
     speed: Arc<SpeedLimit>,
     progress: watch::Receiver<P>,
-    incomplete: Option<Arc<OnceLock<Clip>>>,
-    manifest: Option<Arc<OnceLock<Arc<VodManifest>>>>,
-    priority: Option<fetch::PriorityTarget>,
+    info: Option<Arc<JobInfo>>,
+}
+
+struct JobInfo {
+    incomplete: OnceLock<Clip>,
+    tracks: Option<OnceLock<MasterInfo>>,
+    manifest: OnceLock<Arc<VodManifest>>,
+    priority: fetch::PriorityTarget,
 }
 
 impl<P> Clone for JobControl<P> {
@@ -567,9 +629,7 @@ impl<P> Clone for JobControl<P> {
             stop: self.stop.clone(),
             speed: self.speed.clone(),
             progress: self.progress.clone(),
-            incomplete: self.incomplete.clone(),
-            manifest: self.manifest.clone(),
-            priority: self.priority.clone(),
+            info: self.info.clone(),
         }
     }
 }
@@ -599,19 +659,33 @@ impl<P> JobControl<P> {
 impl JobControl<Progress> {
     /// 点播因片尾截断失败时估计的缺失区间，按该轨清单从头计时（含声明的缺口，裁切前）。不能确定时为 None。
     pub fn incomplete_range(&self) -> Option<Clip> {
-        self.incomplete.as_ref()?.get().copied()
+        self.info.as_ref()?.incomplete.get().copied()
+    }
+
+    /// 开启 [`Engine::with_track_info`] 后，本次任务从主清单中选出的轨道及所选无 URI 音频声明的编号
+    /// （与 [`AudioInfo::index`] 一致）。续传时含按记录找回的选择。未选字幕的支持情况不会额外探测。
+    /// 解析完成前、单层媒体清单或离线合并时为 None，任务结束后仍可读取。
+    pub fn track_info(&self) -> Option<&MasterInfo> {
+        self.info.as_ref()?.tracks.as_ref()?.get()
+    }
+
+    /// 已请求停止直播，正在完成剩余下载或写出。
+    pub fn stop_requested(&self) -> bool {
+        self.stop
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
     }
 
     /// 点播下载计划定稿后的完整分片清单（直播、只合并或尚未完成计划解析时为 None）。
     pub fn vod_manifest(&self) -> Option<Arc<VodManifest>> {
-        self.manifest.as_ref()?.get().cloned()
+        self.info.as_ref()?.manifest.get().cloned()
     }
 
     /// 通知点播下载器优先拉取第 `track` 条轨从 `sequence` 起的预读窗口及伴随音轨/字幕轨同期分片（用于边下边播快进）。
     /// 直播、非点播或已结束任务调用不起作用。
     pub fn prioritize_segment(&self, track: usize, sequence: u64) {
-        if let Some(priority) = &self.priority {
-            *priority.lock().expect("提权通道持锁期间不会 panic") = Some((track, sequence));
+        if let Some(info) = &self.info {
+            *info.priority.lock().expect("提权通道持锁期间不会 panic") = Some((track, sequence));
         }
     }
 

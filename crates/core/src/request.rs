@@ -28,6 +28,8 @@ pub struct Source {
     /// 新探测后再 `choice()` 得到的身份可能不同（来源没写稳定 ID 时身份含码率等属性），选的仍是同一内容时用
     /// [`JobRequest::reselect`]。按语言选的（`Languages`、`FirstLanguage`）还认同一种语言的别的代码：`zh` 也匹配 `chi`、`zho`
     pub preference: hls::Preference,
+    /// 高级选轨。硬条件在续传找回原轨后仍须满足。
+    pub rules: crate::TrackRules,
     pub http: HttpOptions,
     pub hooks: Arc<dyn Hooks>,
 }
@@ -37,6 +39,7 @@ impl Source {
         Source {
             url,
             preference: hls::Preference::default(),
+            rules: crate::TrackRules::default(),
             http: HttpOptions::default(),
             hooks: Arc::new(NoHooks),
         }
@@ -45,8 +48,21 @@ impl Source {
     /// 校验地址（[`Source::check_url`]）、选轨偏好（[`Source::check_preference`]）与 `http`
     /// （[`HttpOptions::validate`]），不合要求时报 [`Error::InvalidInput`]。探测与开始任务时也会校验。
     pub fn validate(&self) -> Result<(), Error> {
-        Self::check_url(&self.url)?;
+        self.validate_playlist(false)
+    }
+
+    pub(crate) fn validate_playlist(&self, local: bool) -> Result<(), Error> {
+        if !local || self.url.scheme() != "file" {
+            Self::check_url(&self.url)?;
+        } else if self.http.headers.iter().any(|(name, _)| {
+            name.eq_ignore_ascii_case("cookie") || name.eq_ignore_ascii_case("authorization")
+        }) {
+            return Err(Error::InvalidInput(
+                "本地清单带 Cookie 或 Authorization 时须指定 HTTP(S) 基准地址".into(),
+            ));
+        }
         Self::check_preference(&self.preference)?;
+        self.rules.validate(&self.preference)?;
         self.http.validate()
     }
 
@@ -58,6 +74,11 @@ impl Source {
     /// 逐个指定或按语言选音频、字幕时至少一项；按语言选的音频、字幕的语言不能有换行：选轨偏好的摘要按行编码，
     /// 播放列表里的语言也不会有换行。
     pub fn check_preference(preference: &hls::Preference) -> Result<(), Error> {
+        if matches!(preference.subtitles, hls::Renditions::Muxed(_)) {
+            return Err(Error::InvalidInput(
+                hls::SelectError::MuxedSubtitles.to_string(),
+            ));
+        }
         for (what, renditions) in [("音频", &preference.audio), ("字幕", &preference.subtitles)]
         {
             let (count, languages): (usize, Vec<&String>) = match renditions {
@@ -194,9 +215,13 @@ pub struct JobRequest {
     /// 内容而记录找不回、或偏好的写法变了（如重新探测后再选）；换清晰度另开任务目录。选出的轨与记录的身份不同时（含来源
     /// 从主播放列表换成某一档的媒体播放列表，或反过来），与地址变了一样先核对已下载的是同一份内容（见 [`Source::url`]、
     /// [`LiveOptions`]），核对上才沿用目录、改记，否则报 [`crate::WorkDirProblem::SourceUnverified`]、记录不变；身份相
-    /// 同只差偏好时直接改记。轨道结构（各轨的取流方式：独立音频、字幕的条数）与记录的不同仍报
+    /// 同只差偏好时直接改记。已有录制改选轨内音频时须指定合并文件，核对录制内容后才改记。轨道结构与记录的不同仍报
     /// [`crate::WorkDirProblem::TracksMismatch`]，点播的分片与记录的不一致仍报 [`crate::WorkDirProblem::PlanChanged`]
     pub reselect: bool,
+    /// 要求实际所选变体声明该分辨率。未声明或不符时在下载前失败，None 不检查。
+    pub expected_resolution: Option<hls::Resolution>,
+    /// 要求只选这些独立音轨，核对组、身份、语言和顺序。None 不检查，不改变每个输入内的取流方式。
+    pub expected_audio: Option<Vec<crate::AudioInfo>>,
 }
 
 /// 自定义 key：加密的分片与 init 段一律用它解密，不请求播放列表里的 key 地址，也不经过 [`crate::Hooks::on_key`]。用于
@@ -226,12 +251,42 @@ impl JobRequest {
             audio_only: false,
             live: Some(LiveOptions::default()),
             reselect: false,
+            expected_resolution: None,
+            expected_audio: None,
         }
     }
 
+    pub(crate) fn check_selection(&self, selected: Option<&crate::Selected>) -> Result<(), Error> {
+        if let Some(resolution) = self.expected_resolution
+            && selected.and_then(|s| s.variant.resolution) != Some(resolution)
+        {
+            return Err(Error::InvalidInput(
+                "变体分辨率与预期不符，请重新探测".into(),
+            ));
+        }
+        if let Some(expected) = &self.expected_audio {
+            let matches = selected.is_some_and(|s| {
+                !s.muxed_audio
+                    && s.audio.len() == expected.len()
+                    && s.audio.iter().zip(expected).all(|(a, b)| {
+                        b.separate
+                            && a.group == b.group
+                            && a.key == b.key
+                            && a.language == b.language
+                    })
+            });
+            if !matches {
+                return Err(Error::InvalidInput(
+                    "独立音轨或顺序与预期不符，请重新探测".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// 校验请求，返回补全为绝对路径的输出配置（见 [`OutputOptions::resolve`]）。
-    pub(crate) fn validate(&self) -> Result<ResolvedOutput, Error> {
-        self.source.validate()?;
+    pub(crate) fn validate(&self, local: bool) -> Result<ResolvedOutput, Error> {
+        self.source.validate_playlist(local)?;
         if self.clip.is_some_and(|clip| clip.is_empty()) {
             return Err(Error::InvalidInput("只要的一段终点不晚于起点".to_owned()));
         }
@@ -247,7 +302,9 @@ impl JobRequest {
                 ));
             }
         }
-        if self.source.preference.subtitles != hls::Renditions::None {
+        if self.source.rules.subtitles.is_some()
+            || self.source.preference.subtitles != hls::Renditions::None
+        {
             output.require_subtitle_use()?;
         }
         Ok(output)
@@ -405,7 +462,7 @@ pub fn check_option_header(name: &str, value: &str) -> Result<(), String> {
 /// 这次不录的轨同样核对），且没有一条轨内容不同时，接着录：补上窗口内之前没录完的分片，时间线连续，之前没录到的轨从窗口
 /// 起点并入；否则另起一段，与之前的首尾相接（中断期间的内容不在输出中），之前录过的分片不重录，另起的一段里有轨这次不录
 /// （已录满或没有内容）时报 [`crate::WorkDirProblem::Unaligned`]。最后一并合并。地址与记录的不同时，接着录才改记，另起
-/// 一段报 [`crate::WorkDirProblem::SourceUnverified`]，这次没有要录的轨（都已录满或已结束）时不改记，直接合并；重新选
+/// 一段报 [`crate::WorkDirProblem::SourceUnverified`]，这次没有要录的轨时核对一致才改记，未核实的改选报错；重新选
 /// 出的轨身份与记录的不同（见 [`JobRequest::reselect`]）而目录里已有它的分片时，须它自己接得上（已录满的同样核对），
 /// 别的轨接得上不算，否则同样报错；字幕轨不参与核对，这种情况一定报错。不联网、只合并已录到的部分用
 /// [`crate::Engine::merge_recorded`]。

@@ -14,6 +14,9 @@ pub struct MasterPlaylist {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Variant {
+    /// DASH 的 Label 与 Role
+    pub name: Option<String>,
+    pub roles: Vec<String>,
     pub uri: Url,
     /// BANDWIDTH，bit/s；规范要求必填，缺失时为 None
     pub bandwidth: Option<u64>,
@@ -40,6 +43,10 @@ pub struct Resolution {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rendition {
+    /// DASH 的编码，或 HLS 引用组的变体中能唯一确定的编码
+    pub codecs: Vec<String>,
+    /// DASH Role 或 HLS CHARACTERISTICS。强制字幕另见 forced
+    pub roles: Vec<String>,
     pub kind: RenditionKind,
     pub group: String,
     /// NAME；规范要求必填，缺失时为 None
@@ -63,7 +70,7 @@ pub struct Rendition {
     pub stable_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RenditionKind {
     Audio,
     Video,
@@ -109,6 +116,8 @@ pub(crate) fn parse(text: &str, url: &Url) -> Result<MasterPlaylist, Malformed> 
                     expected: "EXT-X-STREAM-INF",
                 }))?;
                 playlist.variants.push(Variant {
+                    name: None,
+                    roles: vec![],
                     uri: resolve(url, uri).map_err(at)?,
                     bandwidth: info.bandwidth,
                     resolution: info.resolution,
@@ -124,6 +133,28 @@ pub(crate) fn parse(text: &str, url: &Url) -> Result<MasterPlaylist, Malformed> 
     }
     if let Some((line, _)) = pending {
         return Err(stream_inf_without_uri(line));
+    }
+    // CODECS 列出整组的编码，不能把不同语言或不同声道的编码都算到同一条上。
+    let mut groups = std::collections::HashMap::new();
+    for v in &playlist.variants {
+        for codec in &v.codecs {
+            let (kind, group) = match crate::CodecKind::of(codec) {
+                crate::CodecKind::Video => continue,
+                crate::CodecKind::Audio => (RenditionKind::Audio, &v.audio),
+                crate::CodecKind::Subtitles => (RenditionKind::Subtitles, &v.subtitles),
+            };
+            if let Some(group) = group {
+                let known = groups.entry((kind, group)).or_insert(Some(codec));
+                if known.is_some_and(|c| !c.eq_ignore_ascii_case(codec)) {
+                    *known = None;
+                }
+            }
+        }
+    }
+    for r in &mut playlist.renditions {
+        if let Some(&Some(codec)) = groups.get(&(r.kind, &r.group)) {
+            r.codecs.push(codec.clone());
+        }
     }
     Ok(playlist)
 }
@@ -195,6 +226,15 @@ fn parse_media(value: &str, url: &Url) -> Result<Rendition, SyntaxError> {
             .is_some_and(|v| v.eq_ignore_ascii_case("YES"))
     };
     Ok(Rendition {
+        codecs: vec![],
+        roles: attrs
+            .get("CHARACTERISTICS")
+            .into_iter()
+            .flat_map(|s| s.split(','))
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned)
+            .collect(),
         kind,
         group: attrs.require("EXT-X-MEDIA", "GROUP-ID")?.to_owned(),
         name: attrs.get("NAME").map(str::to_owned),

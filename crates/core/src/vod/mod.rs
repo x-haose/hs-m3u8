@@ -41,7 +41,7 @@ use crate::{
 pub(crate) struct DownloadTarget<'a> {
     pub dir: &'a WorkDir,
     pub track_kinds: &'a [TrackKind],
-    pub manifest: &'a Arc<OnceLock<Arc<VodManifest>>>,
+    pub manifest: &'a OnceLock<Arc<VodManifest>>,
     pub priority: PriorityTarget,
     pub merge: Option<(&'a [Streams], Container)>,
 }
@@ -167,31 +167,31 @@ async fn starts_in_time(
     }
     let track = streams
         .iter()
-        .position(|&s| s != Streams::Subtitles)
+        .position(|s| *s != Streams::Subtitles)
         .expect("至少一条音视频轨");
     let first = plan.groups[0][track].start;
     let item = items(plan, names, layout)[track][first].take();
     fetch(fetcher, item.into_iter().collect(), scratch).await?;
     let head = GroupTrack::of(layout, track, &names[track][first..=first]);
-    let (streams, start) = (streams[track], clipping.lead());
+    let (streams, start) = (streams[track].clone(), clipping.lead());
     let root = layout.root().to_path_buf();
     blocking(move || output::decodable_at(&head, streams, container, start, &root)).await?
 }
 
 /// 各轨各分片的下载项：`items[t][i]` 为第 t 条轨第 i 个分片的，先下的取走后为 None。
 fn items(plan: &Plan, names: &[Vec<SegmentName>], layout: &Layout) -> Vec<Vec<Option<Item>>> {
+    let starts = plan.segment_starts_us();
     plan.tracks
         .iter()
         .zip(names)
+        .zip(starts)
         .enumerate()
-        .map(|(track, (t, names))| {
-            let mut cursor_us = 0u64;
+        .map(|(track, ((t, names), track_starts))| {
             t.segments
                 .iter()
                 .zip(names)
-                .map(|(segment, name)| {
-                    let start_us = cursor_us;
-                    cursor_us = cursor_us.saturating_add(name.duration_us);
+                .zip(track_starts)
+                .map(|((segment, name), start_us)| {
                     Some(Item {
                         track,
                         segment: Box::new(segment.clone()),

@@ -66,9 +66,15 @@ pub enum Error {
     /// 合并完整文件时，输出与这个输入是同一个文件（含经符号链接、硬链接）：换上输出时会把它替换掉
     #[error("输出与{at}是同一个文件")]
     OutputIsInput { at: Origin },
-    /// 合并完整文件时，这个输入里没有调用方指定要取的这类流
-    #[error("{at}里没有{kind}流")]
+    /// 指定的流不存在，或输入里的流与所选声明无法一一对应
+    #[error("{at}里找不到与所选轨道匹配的{kind}流")]
     MissingStream { at: Origin, kind: StreamKind },
+    #[error("{at}的音频序号 {index} 超出范围，共 {count} 路音频")]
+    AudioIndexOutOfRange {
+        at: Origin,
+        index: usize,
+        count: usize,
+    },
     /// 合并完整文件时，这个输入的格式不收：`format` 为 FFmpeg 认出的格式（解复用器名），认不出时为 None
     #[error(
         "{at} {} 的格式{}不收，合并文件只收 MP4（含 M4A）、Matroska（含 WebM）、TS 与裸 AAC、MP3",
@@ -192,7 +198,7 @@ pub enum Unsupported {
     /// mov_text 的一个样本最多放 65535 字节：同时显示的几条字幕的文字合计超过了它（只出在 MP4 里，Matroska 放得下）
     #[error("{at}同时显示的字幕有 {bytes} 字节，超出 MP4 字幕样本的上限 65535，可改存 MKV")]
     SubtitleTooLong { at: Origin, bytes: usize },
-    #[error("{at}的流种类与第 0 组不同，无法放进同一个输出")]
+    #[error("{at}的流布局或音频语言与第 0 组不同，无法放进同一个输出")]
     LayoutChanged { at: Origin },
     #[error("{at}的{kind}参数 {found:?} 与第 0 组 {first:?} 不同，无法放进输出的同一条轨")]
     ParamsChanged {
@@ -209,9 +215,8 @@ pub enum Unsupported {
         "{at}的{kind}解码配置（如 AAC 的 profile、H.264 的参数集，或分片封装）与第 0 组不同，无法放进输出的同一条轨"
     )]
     ConfigChanged { at: Origin, kind: StreamKind },
-    /// TS 的一条轨在组内（或一个 TS 文件中途）换了要取的那一路的 PID：PMT 更新后原来那路不再列出、换成了另一路
-    /// （RFC 8216 要求这时标 EXT-X-DISCONTINUITY）。不报的话新 PID 的包都不进输出
-    #[error("{at}的{kind}流中途换了 PID（PMT 更新后原来那路不再列出），无法放进输出的同一条轨")]
+    /// TS 的节目表在组内撤掉了所选的 PID，或全选时中途出现了新音频流
+    #[error("{at}的{kind}流中途增减或换了 PID，无法按原有轨道布局写入")]
     StreamChangedInGroup { at: Origin, kind: StreamKind },
     /// 参数随帧携带的输入（TS 与裸音频）里，这路流在组内（或文件）中途换了编码或编码参数（采样率、声道、画面宽高
     /// 等）：输出的一条轨只有一个样本描述

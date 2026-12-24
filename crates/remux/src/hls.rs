@@ -36,7 +36,7 @@ pub fn remux(
 ) -> Result<Merged, Error> {
     init();
     check_clip(control.clip)?;
-    let streams: Vec<Streams> = tracks.iter().map(|t| t.streams).collect();
+    let streams: Vec<Streams> = tracks.iter().map(|t| t.streams.clone()).collect();
     let groups: Vec<Numbered<'_>> = groups.iter().enumerate().collect();
     validate(&streams, &groups)?;
     let Some(path) = ffmpeg_path(output) else {
@@ -124,7 +124,7 @@ fn write_groups(
     let cancel = &control.cancel;
     let embed_subtitles = mode == SubtitleMode::Embed;
     let read_subtitles = mode != SubtitleMode::Omit;
-    let streams: Vec<Streams> = tracks.iter().map(|t| t.streams).collect();
+    let streams: Vec<Streams> = tracks.iter().map(|t| t.streams.clone()).collect();
     let first = open_group(&streams, groups[0], None, container, cancel)?;
     let layout = layout_of(&first, tracks.len())?;
     let mut unused = Vec::new();
@@ -196,9 +196,7 @@ fn write_groups(
             muxer.set_discarded_cues(output, lane.aligned_discarded + lane.packet_discarded);
         }
     }
-    if control.clip.is_some() {
-        check_written(&muxer, &layout, groups[0].0)?;
-    }
+    check_written(&muxer, &layout, groups[0].0)?;
     let end_us = muxer.clip_end_us();
     let report = muxer.finish_verified(path, cancel, unused)?;
     Ok(Merged {
@@ -286,7 +284,7 @@ fn offset_of(
     Ok((offset_us, min_pts_us))
 }
 
-/// 只要一段时，各路音视频流在这一段里都有内容，否则报 [`Error::EmptyInput`]：MP4 封装器不写没有包的轨，回读对不上。
+/// 各路音视频流在输出范围内都要有内容，否则报 [`Error::EmptyInput`]：MP4 封装器不写没有包的轨，回读对不上。
 fn check_written(muxer: &Muxer, layout: &[Vec<Desc>], group: usize) -> Result<(), Error> {
     let outputs = layout
         .iter()

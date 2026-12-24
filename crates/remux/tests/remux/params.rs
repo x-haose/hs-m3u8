@@ -293,6 +293,27 @@ fn a_pid_change_within_a_group_is_rejected() {
     assert!(video.unused.is_empty());
 }
 
+#[test]
+fn all_audio_requires_a_stable_layout() {
+    let dir = work_dir("all_audio_layout");
+    let output = dir.join("out.mp4");
+    let streams = [Streams::AllAudio { video: true }];
+    let two = group([track("ts_two_audio")]);
+    let one = group([track("ts_a")]);
+    assert!(matches!(
+        check(&streams, &[two, one]),
+        Err(Error::Unsupported(Unsupported::LayoutChanged { .. }))
+    ));
+    let changed = group([track("ts_pid_change")]);
+    assert!(matches!(
+        remux(&streams, &[changed], &output, &Control::default()),
+        Err(Error::Unsupported(Unsupported::StreamChangedInGroup {
+            kind: StreamKind::Audio,
+            ..
+        }))
+    ));
+}
+
 /// 同一个 PID 中途从 AAC 换成 AC-3（漏标 EXT-X-DISCONTINUITY）：编码在组内变了。
 #[test]
 fn a_codec_switch_on_one_pid_is_rejected() {

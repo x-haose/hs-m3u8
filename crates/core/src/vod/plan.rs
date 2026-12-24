@@ -16,6 +16,8 @@ use crate::{Error, MissReason, Missed, Unsupported};
 pub(crate) struct Track {
     /// 要下载的分片，按播放顺序
     pub segments: Vec<Segment>,
+    /// 各分片在所属不连续段组内相对组起点的偏移（微秒，含前置 EXT-X-GAP 分片时长），与 `segments` 一一对应
+    offsets_us: Vec<u64>,
     /// 不下载的分片的序号与原因，按播放顺序：来源标了 EXT-X-GAP 的（[`MissReason::Gap`]），所在的不连续段有音视频轨只有
     /// GAP 分片、合并不进输出的（[`MissReason::Unmergeable`]），字幕轨所在的不连续段在音视频轨里没有的
     /// （[`MissReason::NoMatchingDiscontinuity`]）
@@ -40,26 +42,34 @@ impl Track {
         runs: &[(u64, Range<usize>)],
         groups: usize,
         place: impl Fn(u64) -> Placement,
-    ) -> (Self, Vec<Range<usize>>) {
+    ) -> (Self, Vec<Range<usize>>, Vec<u64>) {
         let mut track = Track {
             segments: Vec::new(),
+            offsets_us: Vec::new(),
             skipped: Vec::new(),
             inits: Vec::new(),
         };
         let mut ranges: Vec<Option<Range<usize>>> = vec![None; groups];
+        let mut group_durations_us = vec![0u64; groups];
         // 各段按播放顺序，可合并的组也按播放顺序：段落进的组号递增，分片下标随之递增
         for (number, run) in runs {
             let placement = place(*number);
             let start = track.segments.len();
+            let mut offset_us = 0u64;
             for s in &segments[run.clone()] {
                 match &placement {
                     _ if s.gap => track.skipped.push((s.sequence, MissReason::Gap)),
                     Placement::Skip(reason) => track.skipped.push((s.sequence, reason.clone())),
-                    Placement::Group(_) => track.segments.push(s.clone()),
+                    Placement::Group(_) => {
+                        track.segments.push(s.clone());
+                        track.offsets_us.push(offset_us);
+                    }
                 }
+                offset_us = offset_us.saturating_add(s.duration_us);
             }
             if let Placement::Group(group) = placement {
                 ranges[group] = Some(start..track.segments.len());
+                group_durations_us[group] = offset_us;
             }
         }
         for init in track.segments.iter().filter_map(|s| s.init.as_ref()) {
@@ -77,7 +87,7 @@ impl Track {
                 range
             })
             .collect();
-        (track, ranges)
+        (track, ranges, group_durations_us)
     }
 
     /// 分片所用 init 段在 `inits` 中的下标；无 init 段时为 None。
@@ -93,6 +103,8 @@ pub(crate) struct Plan {
     /// 不连续段组，按播放顺序；每组为各轨在组内的分片下标范围（轨道顺序同 `tracks`）。音视频轨的范围都不为空，字幕轨在
     /// 这一组里没有分片时为空
     pub groups: Vec<Vec<Range<usize>>>,
+    /// 各可合并组在统一播放时间线上的基准起点（微秒），按第一条音视频轨前序各组总时长累计
+    group_starts_us: Vec<u64>,
     /// 音视频轨的轨号
     media: Vec<usize>,
     /// 见 [`Plan::digest`]
@@ -226,8 +238,9 @@ impl Plan {
         };
         let mut planned = Vec::with_capacity(tracks.len());
         let mut ranges = Vec::with_capacity(tracks.len());
+        let mut primary_group_durations = Vec::new();
         for (index, (t, runs)) in tracks.iter().zip(&runs).enumerate() {
-            let (track, track_ranges) = if is_media(index) {
+            let (track, track_ranges, group_durations) = if is_media(index) {
                 let place = |number| group_of(number).expect("音视频轨的不连续段序列相同");
                 Track::new(&t.playlist.segments, runs, groups, place)
             } else {
@@ -237,8 +250,17 @@ impl Plan {
                 Track::new(&t.playlist.segments, runs, groups, place)
             };
             resolve::require_key_uris(&t.url, &track.segments, custom_key)?;
+            if index == media[0] {
+                primary_group_durations = group_durations;
+            }
             planned.push(track);
             ranges.push(track_ranges);
+        }
+        let mut group_starts_us = Vec::with_capacity(primary_group_durations.len());
+        let mut cursor_us = 0u64;
+        for duration_us in primary_group_durations {
+            group_starts_us.push(cursor_us);
+            cursor_us = cursor_us.saturating_add(duration_us);
         }
         // 各轨的组数相同（都按音视频轨的可合并段），转置成按组排
         let groups = (0..ranges[media[0]].len())
@@ -249,6 +271,7 @@ impl Plan {
             digest,
             tracks: planned,
             groups,
+            group_starts_us,
             clip: clipping,
         })
     }
@@ -256,6 +279,25 @@ impl Plan {
     /// 要全部时为 None。
     pub(crate) fn clip(&self) -> Option<&Clipping> {
         self.clip.as_ref()
+    }
+
+    /// 各轨要下载分片在统一播放时间线上的起始时刻（微秒），与 `tracks[t].segments` 一一对应。
+    /// 组内计入前置 EXT-X-GAP 分片时长，跨组按第一条音视频轨前序各组总时长对齐，保证伴随轨提权时间窗不漂移。
+    pub(crate) fn segment_starts_us(&self) -> Vec<Vec<u64>> {
+        let mut starts: Vec<Vec<u64>> = self
+            .tracks
+            .iter()
+            .map(|t| vec![0u64; t.segments.len()])
+            .collect();
+        for (group_index, ranges) in self.groups.iter().enumerate() {
+            let base_us = self.group_starts_us[group_index];
+            for (track, range) in ranges.iter().enumerate() {
+                for i in range.clone() {
+                    starts[track][i] = base_us.saturating_add(self.tracks[track].offsets_us[i]);
+                }
+            }
+        }
+        starts
     }
 
     /// 各轨要下载的分片数与来源标了 EXT-X-GAP 的分片数，按轨号。
@@ -559,5 +601,57 @@ mod tests {
             digest_of(plain),
             digest_of(&plain.replace("#EXTINF:10,\nseg1", "#EXT-X-GAP\n#EXTINF:10,\nseg1"))
         );
+    }
+
+    /// 含前置 EXT-X-GAP 与前序组缺失字幕时，各轨分片的统一播放时间线起点仍与主轨对齐。
+    #[test]
+    fn segment_starts_align_across_gaps_and_missing_subtitle_groups() {
+        let url = |name: &str| Url::parse(&format!("https://cdn.example/{name}")).unwrap();
+        let parse_track = |name: &str, text: &str| {
+            let u = url(name);
+            let Ok(Playlist::Media(playlist)) = parse(text, &u) else {
+                panic!("应解析为媒体播放列表");
+            };
+            ResolvedTrack {
+                url: u,
+                playlist,
+                dash: None,
+            }
+        };
+        let video = parse_track(
+            "v.m3u8",
+            "#EXTM3U\n#EXT-X-TARGETDURATION:10\n\
+             #EXTINF:10,\nv0.ts\n#EXTINF:10,\nv1.ts\n#EXTINF:10,\nv2.ts\n\
+             #EXT-X-DISCONTINUITY\n\
+             #EXTINF:10,\nv3.ts\n#EXTINF:10,\nv4.ts\n#EXT-X-ENDLIST\n",
+        );
+        // 第 0 组前两片（20s）为 GAP，第 3 片起正常
+        let audio = parse_track(
+            "a.m3u8",
+            "#EXTM3U\n#EXT-X-TARGETDURATION:10\n\
+             #EXT-X-GAP\n#EXTINF:10,\na0.ts\n#EXT-X-GAP\n#EXTINF:10,\na1.ts\n#EXTINF:10,\na2.ts\n\
+             #EXT-X-DISCONTINUITY\n\
+             #EXTINF:10,\na3.ts\n#EXTINF:10,\na4.ts\n#EXT-X-ENDLIST\n",
+        );
+        // 第 0 组（30s）无字幕，第 1 组（从 30s 起）才有字幕
+        let subtitle = parse_track(
+            "s.m3u8",
+            "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXT-X-DISCONTINUITY-SEQUENCE:1\n\
+             #EXTINF:10,\ns3.vtt\n#EXTINF:10,\ns4.vtt\n#EXT-X-ENDLIST\n",
+        );
+        let plan = Plan::new(
+            vec![video, audio, subtitle],
+            &[Streams::Video, Streams::Audio, Streams::Subtitles],
+            false,
+            None,
+        )
+        .unwrap();
+        let starts = plan.segment_starts_us();
+        assert_eq!(
+            starts[0],
+            vec![0, 10_000_000, 20_000_000, 30_000_000, 40_000_000]
+        );
+        assert_eq!(starts[1], vec![20_000_000, 30_000_000, 40_000_000]);
+        assert_eq!(starts[2], vec![30_000_000, 40_000_000]);
     }
 }

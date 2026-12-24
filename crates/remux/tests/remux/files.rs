@@ -9,7 +9,7 @@ use hs_m3u8_remux::{
     Unsupported, WriteProgress, merge_files,
 };
 
-use crate::media::codecs;
+use crate::media::{MediaFile, codecs};
 use crate::{Timeline, earliest, fixtures, span, timelines, track, work_dir};
 
 fn file(name: &str) -> PathBuf {
@@ -207,6 +207,28 @@ fn inputs_with_different_starts_each_begin_at_zero() {
             container,
         );
         assert_copied(&output, &report, [&ts, &audio], &container.to_string());
+    }
+}
+
+#[test]
+fn file_audio_tracks_keep_their_languages() {
+    let dir = work_dir("files_dual");
+    let inputs = [FileInput {
+        path: fixtures().join("benchmark/dual0.ts"),
+        streams: Streams::AllAudio { video: true },
+    }];
+    for (container, zh) in [(Container::Matroska, "chi"), (Container::Mp4, "zho")] {
+        let (output, report) = merge(&dir, &inputs, container);
+        assert!(report.unused.is_empty());
+        let streams = MediaFile::open(&output).unwrap().streams();
+        assert_eq!(
+            (streams[1].language.as_str(), streams[1].default),
+            ("eng", true)
+        );
+        assert_eq!(
+            (streams[2].language.as_str(), streams[2].default),
+            (zh, false)
+        );
     }
 }
 

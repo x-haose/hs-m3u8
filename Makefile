@@ -1,6 +1,6 @@
 .PHONY: check ffmpeg ffmpeg_present licenses fuzz \
 	rs_check rs_fmt rs_lint rs_clippy rs_clippy_bindgen rs_doc rs_test rs_cov \
-	py_check py_cov py_env py_develop py_stubs py_test compat
+	py_check py_cov py_env py_develop py_stubs py_test cli_test compat
 
 FFMPEG_DIST := third_party/ffmpeg/dist
 
@@ -16,7 +16,11 @@ export PYO3_PYTHON := $(PYTHON)
 # README 里的 Python 示例抽成文件（每个代码块一个）放在这里做类型检查
 README_EXAMPLES := target/readme-examples
 
-check: rs_check py_check py_cov compat
+check: rs_check py_check cli_test py_cov compat
+
+cli_test: py_develop
+	cargo build --locked -p hs-m3u8-cli --target-dir target
+	uv run --no-sync pytest tests/python/cli_cases.py
 
 # 播放列表与字幕解析器的模糊测试（fuzz/，独立的工作区）：先查它的依赖安全公告与 clippy，再每个目标跑 FUZZ_SECONDS 秒。
 # 目标平台取这个工具链的主机平台：cargo-fuzz 默认取它自己编译时的平台，预编译的 Linux 版是 musl，与 sanitizer 不兼容。

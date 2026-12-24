@@ -11,6 +11,7 @@ use super::session::{Decision, Start, Undecided, Verdict, Verdicts};
 use super::track::Fetched;
 use super::window::overlaps;
 use super::{Phase, Recorder};
+use crate::fetch::Timelines;
 use crate::recheck::{Candidate, Recheck};
 use crate::workdir::{SessionStart, WorkDir};
 use crate::{Error, WorkDirProblem};
@@ -18,7 +19,11 @@ use crate::{Error, WorkDirProblem};
 impl Recorder<'_> {
     /// 开始录制，`first` 为各轨首次拉到的播放列表。目录里没有录过的分片时直接定下第 0 个会话；否则开始判定：
     /// 已录满的轨这次不录，拿它核对作证据，其余以 `first` 作为判定期间拉到的第一份。
-    pub(super) async fn start(&mut self, first: Vec<Fetched>) -> Result<(), Error> {
+    pub(super) async fn start(
+        &mut self,
+        first: Vec<Fetched>,
+        observed: &Timelines,
+    ) -> Result<(), Error> {
         if matches!(self.phase, Phase::Decided { .. }) {
             let tracks = first.len();
             for (track, fetched) in first.into_iter().enumerate() {
@@ -33,18 +38,23 @@ impl Recorder<'_> {
             if self.tracks[track].is_full(max_us) {
                 self.verdicts().mark_full(track);
                 if self.verdicts().judges(track) {
-                    self.check(track, &fetched.playlist);
+                    self.check(track, &fetched.playlist, observed);
                 }
             } else {
-                self.note(track, fetched);
+                self.note(track, fetched, observed);
             }
         }
         self.decide_if_complete().await
     }
 
     /// 会话定下之前第 `track` 条轨刷新拿到一份播放列表。
-    pub(super) async fn undecided(&mut self, track: usize, fetched: Fetched) -> Result<(), Error> {
-        self.note(track, fetched);
+    pub(super) async fn undecided(
+        &mut self,
+        track: usize,
+        fetched: Fetched,
+        observed: &Timelines,
+    ) -> Result<(), Error> {
+        self.note(track, fetched, observed);
         self.decide_if_complete().await
     }
 
@@ -86,7 +96,7 @@ impl Recorder<'_> {
 
     /// 记下第 `track` 条轨拉到的播放列表是否列出了新分片、安排下次刷新；有分片时暂存，其中第一份开始核对。
     /// 还没拿到候选就拉到已结束而没有分片的，这条轨这次没有可录的，不影响判定。字幕轨只暂存（空而没结束的不暂存），会话定下后按顺序处理。
-    fn note(&mut self, track: usize, fetched: Fetched) {
+    fn note(&mut self, track: usize, fetched: Fetched, observed: &Timelines) {
         let judges = self.verdicts().judges(track);
         let t = &mut self.tracks[track];
         t.note_undecided(&fetched.playlist, fetched.started, Instant::now());
@@ -106,14 +116,14 @@ impl Recorder<'_> {
         }
         if !t.has_candidate() {
             t.mark_candidate();
-            self.check(track, &fetched.playlist);
+            self.check(track, &fetched.playlist, observed);
         }
         self.tracks[track].hold(fetched);
     }
 
     /// 核对第 `track` 条轨的 `playlist` 能否接着它最近的会话录；没有录过分片时没有可核对的，没有可核对的重叠（见
     /// [`overlaps`]）时直接得出：要录的轨接不上，已录满的轨核对不了。
-    fn check(&mut self, track: usize, playlist: &MediaPlaylist) {
+    fn check(&mut self, track: usize, playlist: &MediaPlaylist, observed: &Timelines) {
         let dir: &WorkDir = self.dir;
         let verdicts = self.verdicts();
         let Some(recorded) = verdicts.recorded(track) else {
@@ -122,6 +132,12 @@ impl Recorder<'_> {
         };
         let found: Vec<Candidate> = overlaps(recorded, playlist)
             .into_iter()
+            // 截断片保留原序号供会话接续与缺口统计，不能用来逐字节核对来源。
+            .filter(|segment| {
+                observed
+                    .missing(track, recorded.segments()[&segment.sequence])
+                    .is_none()
+            })
             .map(|segment| {
                 let name = &recorded.segments()[&segment.sequence];
                 Candidate {

@@ -423,7 +423,10 @@ fn write_merged(
             content.selection.as_ref(),
             content.streams.len(),
         ))
-        .map(|(&streams, label)| Track { streams, label })
+        .map(|(streams, label)| Track {
+            streams: streams.clone(),
+            label,
+        })
         .collect();
     let groups: Vec<DiscontinuityGroup> = content.groups.iter().map(|g| remux_group(g)).collect();
     let clipping = content.clip.as_ref();
@@ -529,6 +532,14 @@ fn remux_error(error: hs_m3u8_remux::Error, work_dir: &Path) -> Error {
             path,
             cause,
         },
+        hs_m3u8_remux::Error::AudioIndexOutOfRange { index, count, .. } => {
+            hs_m3u8_hls::SelectError::IndexOutOfRange {
+                kind: hs_m3u8_hls::RenditionKind::Audio,
+                index,
+                count,
+            }
+            .into()
+        }
         hs_m3u8_remux::Error::Cancelled => Error::Cancelled,
         hs_m3u8_remux::Error::Unsupported(unsupported) => {
             Error::Unsupported(crate::Unsupported::Merge(unsupported))

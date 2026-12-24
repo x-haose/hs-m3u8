@@ -1,7 +1,7 @@
 //! 任务编排：点播下载、直播录制、直播只合并三条流程，共用写出与收尾。
 
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use hs_m3u8_remux::Streams;
@@ -26,13 +26,6 @@ use crate::{
     Unsettled, WorkDirProblem, blocking,
 };
 
-/// 点播计划暴露与按需提权的共享通道。
-pub(crate) struct VodChannels {
-    pub incomplete: Arc<OnceLock<crate::Clip>>,
-    pub manifest: Arc<OnceLock<Arc<crate::VodManifest>>>,
-    pub priority: crate::fetch::PriorityTarget,
-}
-
 /// 一次运行用到的共享对象。
 struct Task {
     request: JobRequest,
@@ -42,7 +35,7 @@ struct Task {
     cancel: CancellationToken,
     stop: CancellationToken,
     progress: watch::Sender<Progress>,
-    vod: VodChannels,
+    info: Arc<crate::JobInfo>,
 }
 
 pub(crate) async fn run(
@@ -52,7 +45,7 @@ pub(crate) async fn run(
     cancel: CancellationToken,
     stop: CancellationToken,
     progress: watch::Sender<Progress>,
-    vod: VodChannels,
+    info: Arc<crate::JobInfo>,
 ) -> Result<Output, Error> {
     let lock = prepare(&output).await?;
     let task = Task {
@@ -62,10 +55,10 @@ pub(crate) async fn run(
         cancel,
         stop,
         progress,
-        vod,
+        info,
     };
     let (request, root) = (&task.request, &task.output.work_dir);
-    let preference = preference_digest(&request.source.preference);
+    let preference = preference_digest(&request.source);
     // 任务目录里有可续的记录时，选轨偏好不符在联网之前就报（WorkDir::open 加锁后照样核对）；相符时按记录的选轨找回同一
     // 条轨（重新选轨时两样都不做，按这次的偏好选）。记录的是直播且请求开启了直播时按直播继续，即使播放列表已出现
     // ENDLIST（中断期间直播结束了）。没开启直播时按点播运行，由 WorkDir::open 报类型不符；记录的是文件任务时同样由它
@@ -104,7 +97,31 @@ pub(crate) async fn run(
         path: root.clone(),
         problem: WorkDirProblem::SelectionGone,
     })?;
-    let selection = resolved.master.as_ref().map(Selected::of);
+    let selection = resolved.master.as_ref().map(|chosen| {
+        if let Some(tracks) = &task.info.tracks {
+            let master = crate::MasterInfo::of(chosen);
+            let selected = master.selected.clone();
+            tracks.set(master).expect("每个任务只解析一次初始清单");
+            selected
+        } else {
+            Selected::of(chosen)
+        }
+    });
+    request.check_selection(selection.as_ref())?;
+    if resolved.audio_only {
+        task.output.require_no_hls()?;
+    }
+    if task.output.merged().is_none()
+        && request.source.rules.audio.is_some()
+        && resolved
+            .master
+            .as_ref()
+            .is_some_and(|m| !m.selection.embedded_audio.is_empty())
+    {
+        return Err(Error::InvalidInput(
+            "本地 HLS 保留原始分片，按规则筛选内封音频需要指定合并文件".into(),
+        ));
+    }
     let kinds = track_kinds(&resolved.streams());
     task.progress.send_modify(|p| {
         p.selected = selection;
@@ -167,7 +184,8 @@ async fn run_live(
         preference_digest,
         url_digest: url_digest(&task.request.source.url),
         selection: resolved.selection_record(),
-        audio_only: task.request.audio_only,
+        audio_only: resolved.audio_only,
+        audio_streams: resolved.audio_streams,
         kind: RecordKind::Live,
     };
     let dir = WorkDir::open(
@@ -188,11 +206,26 @@ async fn run_live(
         cancel: &task.cancel,
         stop: &task.stop,
     };
+    let streams = resolved.streams();
+    if task.output.merged().is_none()
+        && dir.selection_pending()
+        && streams != dir.record().streams()
+    {
+        return Err(Error::InvalidInput(
+            "改选已录分片内的音频需要指定合并文件".into(),
+        ));
+    }
     let merge = task
         .output
         .merged()
-        .map(|(_, container)| (dir.record().streams(), container));
+        .map(|(_, container)| (streams, container));
     let mut recording = live::record(ctx, resolved.tracks, options, merge).await?;
+    if dir.selection_pending() {
+        return Err(Error::WorkDir {
+            path: dir.layout().root().to_path_buf(),
+            problem: WorkDirProblem::SourceUnverified,
+        });
+    }
     fetcher
         .verify(&task.progress, |id, result, _| {
             match result {
@@ -241,7 +274,8 @@ async fn run_vod(
         preference_digest,
         url_digest: url_digest(&task.request.source.url),
         selection,
-        audio_only: task.request.audio_only,
+        audio_only: resolved.audio_only,
+        audio_streams: resolved.audio_streams,
         kind: RecordKind::Vod {
             plan_digest: planner(0)?.digest(),
         },
@@ -266,8 +300,8 @@ async fn run_vod(
         vod::DownloadTarget {
             dir: &dir,
             track_kinds: &kinds,
-            manifest: &task.vod.manifest,
-            priority: task.vod.priority.clone(),
+            manifest: &task.info.manifest,
+            priority: task.info.priority.clone(),
             merge,
         },
         &task.progress,
@@ -279,7 +313,7 @@ async fn run_vod(
                 .take_while(|s| s.sequence != id.name.sequence)
                 .map(|s| Duration::from_micros(s.duration_us))
                 .sum();
-            task.vod
+            task.info
                 .incomplete
                 .set(crate::Clip {
                     start: before + Duration::from_micros(at),

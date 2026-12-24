@@ -209,6 +209,14 @@ impl WorkDir {
         self.pending.as_ref().map(|pending| &pending.change)
     }
 
+    /// 新选轨是否仍在等待内容核对。只有地址变化时可继续用原记录合并。
+    pub(crate) fn selection_pending(&self) -> bool {
+        !self.adopted.load(Ordering::Relaxed)
+            && self.pending.as_ref().is_some_and(|p| {
+                p.change.tracks.contains(&true) || p.record.streams() != self.record.streams()
+            })
+    }
+
     /// 把 `job.json` 中的记录换成打开时给的，此后它是生效的记录；只在有须核对的差别（见 [`WorkDir::source_change`]）且
     /// 已核对上时调用。
     pub(crate) async fn adopt_record(&self) -> Result<(), Error> {
@@ -439,7 +447,9 @@ fn open(
                 url: previous.url_digest != record.url_digest,
                 tracks: previous.changed_tracks(&record),
             };
-            if change.url || change.tracks.contains(&true) {
+            let reselect_audio =
+                matches!(record.kind, RecordKind::Live) && previous.streams() != record.streams();
+            if change.url || change.tracks.contains(&true) || reselect_audio {
                 (previous, Some(Pending { record, change }), tails)
             } else {
                 if previous != record {
@@ -1110,6 +1120,7 @@ mod tests {
             url_digest: "u".into(),
             selection: None,
             audio_only: false,
+            audio_streams: crate::selection::AudioStreams::First,
             kind: RecordKind::Live,
         };
         let job = encode_hls(&record, &[]);

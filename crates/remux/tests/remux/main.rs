@@ -138,7 +138,8 @@ fn remux(
 fn unlabeled(streams: &[Streams]) -> Vec<Track> {
     streams
         .iter()
-        .map(|&streams| Track {
+        .cloned()
+        .map(|streams| Track {
             streams,
             label: Label::default(),
         })

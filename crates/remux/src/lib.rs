@@ -8,11 +8,10 @@
 //!   时间戳在 33 位的 90 kHz 时钟上，各输入的起点跨在回绕点附近两侧时按回绕对齐。
 //! - 组间：整组使用同一个时间偏移，保留组内各轨（如视频与独立音频 rendition）原有的相对时序；
 //!   各组首尾相接，下一组从上一组所有流的最晚结束时刻之后开始。
-//! - 每条轨按调用方指定的 [`Streams`] 贡献第一路视频和（或）第一路音频，没有这类流的轨不贡献（各轨合起来至少一路）。简
-//!   化：一条轨里有几路音频（如 TS 里带多种语言）时只取第一路，其余的列进 [`MediaReport::unused`]；要按语言或声道从变体
-//!   自带的几路里挑时，改为按流选取。未指定种类的流不进输出、不检查编码；视频只能来自一条轨，音频可以来自几条轨、各成一
-//!   路；字幕轨见 [`Streams::Subtitles`] 与 [`remux`]；编码参数须探测得出；后续组的流布局、编码参数与解码配置必须与第一
-//!   组一致，参数随帧携带的（TS 与打包音频）在组内也不能变，分片格式与 PID 也不能换；每路流的解码时间戳必须严格递增（组
+//! - 每条轨按 [`Streams`] 选一路视频、一路或全部音频，未选中但同类的流列进 [`MediaReport::unused`]。
+//!   未指定种类的流不进输出、不检查编码。视频只能来自一条轨，音频按轨号、同一轨内按输入流顺序写出。
+//!   各轨合起来至少一路，字幕轨见 [`Streams::Subtitles`] 与 [`remux`]。编码参数须探测得出，后续组的流布局、编码参数与
+//!   解码配置必须与第一组一致，参数随帧携带的（TS 与打包音频）在组内也不能变，分片格式与 PID 也不能换；每路流的解码时间戳必须严格递增（组
 //!   内不能往回跳或重复），相邻分片之间也不能往前跳得比声明的时长多出一截。TS 里损坏的音频包、打包音频里的损坏处跳过并
 //!   计数（见 [`StreamReport::discarded_corrupt_bytes`]）；每组开头解不出的视频包不写出并计数（见
 //!   [`StreamReport::skipped_before_keyframe`]）。
@@ -66,7 +65,7 @@ pub use crate::codecs::{Codec, Container};
 pub use crate::error::{Error, FfmpegError, Origin, Unsupported};
 pub use crate::files::{FileInput, merge_files};
 pub use crate::hls::{check, remux};
-pub use crate::iso639::language_aliases;
+pub use crate::iso639::{language_aliases, same_language};
 pub use crate::text_samples::{TextSample, text_samples};
 pub use crate::timeline::Timeline;
 
@@ -114,23 +113,55 @@ impl fmt::Display for StreamKind {
 }
 
 /// 一条轨（或合并文件时一个输入）在输出中贡献哪些种类的流，各组相同。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Streams {
     /// 第一路视频与第一路音频
     All,
     Video,
+    /// 第一路音频
     Audio,
+    /// 按输入顺序取全部音频；`video` 为真时也取第一路视频
+    AllAudio {
+        video: bool,
+    },
+    /// 取按输入顺序从 0 起第 `index` 路音频；`video` 为真时也取第一路视频
+    AudioIndex {
+        video: bool,
+        index: usize,
+    },
+    /// 取输入内有声明的音频。语言能唯一确定输入流时按语言匹配，缺失或重复时按声明序号匹配。
+    /// `all` 时按输入顺序取全部音频，包括没有声明的；否则按给出的顺序取。`video` 为真时也取第一路视频
+    DeclaredAudio {
+        video: bool,
+        all: bool,
+        declarations: Vec<AudioDeclaration>,
+    },
     /// 整条轨是 WebVTT 字幕分片（HLS 的 SUBTITLES rendition），不经 FFmpeg 读；只用于 [`remux`]
     Subtitles,
 }
 
+/// 同一输入中选定的一路音频。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioDeclaration {
+    /// 在该输入的全部声明中从 0 起的序号
+    pub ordinal: usize,
+    /// 同一输入还有其他声明使用该语言，即使只选一路也须按序号区分
+    pub repeated_language: bool,
+    pub label: Label,
+}
+
 impl Streams {
     /// 要不要这条轨里 FFmpeg 读出的 `kind` 类流（字幕轨不经 FFmpeg，什么也不要）。
-    pub(crate) fn wants(self, kind: StreamKind) -> bool {
+    pub(crate) fn wants(&self, kind: StreamKind) -> bool {
         match self {
             Streams::All => kind != StreamKind::Subtitle,
             Streams::Video => kind == StreamKind::Video,
             Streams::Audio => kind == StreamKind::Audio,
+            Streams::AllAudio { video }
+            | Streams::AudioIndex { video, .. }
+            | Streams::DeclaredAudio { video, .. } => {
+                kind == StreamKind::Audio || (*video && kind == StreamKind::Video)
+            }
             Streams::Subtitles => false,
         }
     }
@@ -148,7 +179,7 @@ pub struct Track {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Label {
     /// BCP 47 语言标签（如 `en`、`zh-Hans`），写进输出时换成 ISO 639-2（MP4 用术语代码、Matroska 用书目代码），认不出的
-    /// 写 `und`；None 也写 `und`
+    /// 写 `und`；None 时音频沿用输入流的语言，没有时写 `und`
     pub language: Option<String>,
     /// 轨道名称；None 而有语言时写语言标签原文（ISO 639-2 分不开简繁等，名称里留着）
     pub name: Option<String>,
@@ -270,7 +301,7 @@ pub struct StreamReport {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MediaReport {
     pub streams: Vec<StreamReport>,
-    /// 输入里没有进输出的音视频流：一条轨（或一个输入）里要取的那类流有几路时，第一路之后的（见 [`Streams`]）。同一条轨
+    /// 输入里没有进输出的音视频流：一条轨（或一个输入）里要取的那类流有几路时，未选中的（见 [`Streams`]）。同一条轨
     /// 各组里同一路（流下标、参数与语言都相同）只列第一次出现的；调用方没要的那类流不列
     pub unused: Vec<UnusedStream>,
     /// 只要一段时（见 [`Control::clip`]）它实际的起止，`end` 有值，时刻同要的那一段；没要一段时为 None

@@ -77,7 +77,7 @@ struct Cut {
 
 impl Muxer {
     /// 以 `container` 的格式打开输出，按第 0 组（或各完整文件）`first`（各轨选中的流为 `layout`）建立音视频输出流，其后
-    /// 为 `subtitles` 里各轨（轨号）的字幕流，写上 `labels`（按轨号；合并完整文件时为 None，不写）并写头。
+    /// 为 `subtitles` 里各轨（轨号）的字幕流，写上 `labels`（按轨号；合并完整文件时为 None，使用各流自带的语言）并写头。
     pub(crate) fn open(
         path: &str,
         container: Container,
@@ -96,15 +96,33 @@ impl Muxer {
             set_subtitle_parameters(&mut file, out, codec);
             file.set_time_base(out, SUBTITLE_TIME_BASE);
         }
-        if let Some(labels) = labels {
-            let owners: Vec<usize> = layout
-                .iter()
-                .enumerate()
-                .flat_map(|(track, descs)| std::iter::repeat_n(track, descs.len()))
-                .chain(subtitles.iter().copied())
-                .collect();
-            label_streams(&mut file, container, &owners, labels);
-        }
+        let outputs: Vec<Label> = layout
+            .iter()
+            .enumerate()
+            .flat_map(|(track, descs)| {
+                let mut audio_seen = false;
+                descs.iter().map(move |desc| {
+                    let mut label = desc.label.clone();
+                    if let Some(labels) = labels
+                        && !audio_seen
+                    {
+                        let declared = labels[track];
+                        label.language = declared.language.clone().or(label.language);
+                        label.name = declared.name.clone().or(label.name);
+                        label.default |= declared.default;
+                        label.forced |= declared.forced;
+                    }
+                    audio_seen |= desc.shape.kind() == StreamKind::Audio;
+                    label
+                })
+            })
+            .chain(
+                subtitles
+                    .iter()
+                    .map(|&track| labels.expect("字幕轨必有标注")[track].clone()),
+            )
+            .collect();
+        label_streams(&mut file, container, &outputs);
         write_header(&mut file, container)?;
         let media_outputs: usize = layout.iter().map(Vec::len).sum();
         for n in 0..subtitles.len() {
@@ -512,21 +530,19 @@ fn set_subtitle_parameters(file: &mut OutputFile, out: usize, codec: subtitles::
 /// 字幕流的时间基，一个 tick 为 [`subtitles::TICK_US`]。
 const SUBTITLE_TIME_BASE: Rational = Rational(1, 1000);
 
-/// 给各输出流写上标注：第 i 路流属于第 `owners[i]` 条轨，标注为 `labels[owners[i]]`（见 [`Label`]）。每类流里都没有标默认
-/// 的时，第一路视频与第一路音频为默认。
-fn label_streams(file: &mut OutputFile, container: Container, owners: &[usize], labels: &[&Label]) {
+/// 标注按输出流顺序。每类流里都没有标默认时，第一路视频与第一路音频为默认。
+fn label_streams(file: &mut OutputFile, container: Container, labels: &[Label]) {
     let kinds: Vec<Option<StreamKind>> = (0..file.nb_streams())
         .map(|index| file.stream(index).expect("下标在流数以内").kind())
         .collect();
     let flagged = |kind: Option<StreamKind>| {
         kinds
             .iter()
-            .zip(owners)
-            .any(|(&k, &owner)| k == kind && labels[owner].default)
+            .zip(labels)
+            .any(|(&k, label)| k == kind && label.default)
     };
     let mut first_seen: Vec<Option<StreamKind>> = Vec::new();
-    for (index, (&kind, &owner)) in kinds.iter().zip(owners).enumerate() {
-        let label = labels[owner];
+    for (index, (&kind, label)) in kinds.iter().zip(labels).enumerate() {
         let first = !first_seen.contains(&kind);
         if first {
             first_seen.push(kind);

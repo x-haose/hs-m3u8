@@ -147,10 +147,10 @@ fn fill(
         .map(|g| g[0].segments.iter().map(|s| s.duration_us).sum())
         .collect();
     let mut tracks = Vec::with_capacity(streams.len());
-    for (track, &kind) in streams.iter().enumerate() {
+    for (track, kind) in streams.iter().enumerate() {
         let dir = stage.join(track.to_string());
         fs::create_dir(&dir).map_err(io_error("创建", &dir))?;
-        let blank = (kind == Streams::Subtitles).then_some(durations.as_slice());
+        let blank = (*kind == Streams::Subtitles).then_some(durations.as_slice());
         tracks.push(fill_track(
             &dir,
             work_dir,
@@ -595,6 +595,7 @@ mod tests {
                 codecs: codecs.iter().map(|c| (*c).to_owned()).collect(),
             },
             muxed_audio: false,
+            embedded_audio: Vec::new(),
             audio: vec![rendition("a", name, language, false)],
             subtitles: Vec::new(),
         }

@@ -370,33 +370,37 @@ def ffmpeg_release() -> tuple[str, str]:
     return version[1], sha256[1]
 
 
-def notice() -> str:
+def notice(*, cli: bool = False) -> str:
     """NOTICE.txt 的内容。"""
     version, sha256 = ffmpeg_release()
     tarball = f"ffmpeg-{version}.tar.xz"
+    subject = "独立命令行程序" if cli else "二进制分发包（Python wheel）里的扩展模块"
+    rebuild = "cargo build --release --locked -p hs-m3u8-cli" if cli else "maturin build --release"
+    product = "命令行程序" if cli else "扩展模块"
+    source = "位于发行包同一目录" if cli else "随本项目的源码分发包（sdist）一同发布"
     return f"""hs-m3u8 按 MIT 许可证发布，见 LICENSE。由 scripts/licenses.py 生成。
 
-二进制分发包（Python wheel）里的扩展模块静态链接了以下软件：
+{subject}静态链接了以下软件：
 
 1. FFmpeg {version}（https://ffmpeg.org），按 GNU Lesser General Public License（LGPL）2.1 或更高版本授权，全文见
    FFmpeg-LGPL-2.1.txt。FFmpeg 的源码未作修改，只编译了转封装用到的组件，configure 参数见本项目源码里的
-   third_party/ffmpeg/build.sh。对应的源码包 {tarball} 随本项目的源码分发包（sdist）一同发布，也可从
+   third_party/ffmpeg/build.sh。对应的源码包 {tarball} {source}，也可从
    https://ffmpeg.org/releases/{tarball} 取得，SHA-256 为
    {sha256}。
 
    换用修改过的 FFmpeg：按 build.sh 里的 configure 参数编译修改过的 FFmpeg 源码并安装到某个目录，再在本项目源码目录
-   里以 FFMPEG_DIR=<该目录> maturin build --release 重新构建扩展模块。
+   里以 FFMPEG_DIR=<该目录> {rebuild} 重新构建{product}。
 
 2. Rust crate，各自的许可证见 THIRD-PARTY-RUST.txt；Rust 标准库按 MIT 或 Apache-2.0 授权
    （https://github.com/rust-lang/rust）。
 """
 
 
-def found_crates() -> list[Crate]:
-    """扩展模块在各发布平台上依赖的 crate（合计）。"""
+def found_crates(root: str = ROOT_CRATE) -> list[Crate]:
+    """指定包在各发布平台上依赖的 crate（合计）。"""
     names: set[tuple[str, str]] = set()
     for target in release_targets():
-        names |= dependencies(ROOT_CRATE, target)
+        names |= dependencies(root, target)
     return crates(names)
 
 

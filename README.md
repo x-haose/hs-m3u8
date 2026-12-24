@@ -31,6 +31,8 @@ asyncio.run(download("https://example.com/master.m3u8", "downloads/video.mp4"))
 
 给一个地址和一个保存路径，就下载最高清的一档，原样合并成 MP4，不重新编码。中断了再运行一次，只补没下完的部分。`.mpd` 地址用法相同。
 
+独立命令行程序见 [CLI 使用说明](crates/cli/README.md)，支持本地清单、断点续传、录制和按行输出 JSON。
+
 ## 能做什么
 
 | 功能 | 说明 |
@@ -98,6 +100,39 @@ request = JobRequest(
 )
 ```
 
+### 按硬条件选轨
+
+```python
+import asyncio
+
+from hs_m3u8 import Engine, SelectError, SelectFailure, Source
+
+
+async def inspect() -> None:
+    source = Source(
+        "https://example.com/film.mpd",
+        video_rule="height<=1080,?codec=avc1",
+        audio_rule="lang=zh|en,role!=commentary,?role=main,each=best",
+        subtitle_rule="role=forced",
+        period="id!=ad",
+    )
+    try:
+        probe = await Engine().probe(source)
+    except SelectError as error:
+        if isinstance(error.reason, SelectFailure.Unmatched):
+            print(error.reason.kind, error.reason.candidates)
+        raise
+    if probe.master is not None:
+        print(probe.master.periods, probe.master.selected.audios)
+
+
+asyncio.run(inspect())
+```
+
+把同一个 `source` 传给 `JobRequest` 即可下载。上例要求高度不超过 1080、至少一条中文或英文非解说音轨和强制字幕。每种命中语言各选一条，优先主声。没有 AVC 时允许其他视频编码。只希望优先中文可用 `audio_rule="?lang=zh"`，只有英文时仍可选中英文。只在静态 MPD 使用 `period`。HLS 没有独立声明的内封音频可按序号选，不能按未声明的语言筛选。
+
+完整字段、单位、角色识别、续传和[自制样本对照](crates/cli/README.md#自制样本与复现)见 [CLI 选轨说明](crates/cli/README.md#硬条件与偏好)。[端到端测试](tests/python/test_advanced_selection.py)使用两条同语言音轨，验证成品主声 800 Hz、解说 400 Hz 及指定日语时的候选错误。
+
 ### 全部音轨与字幕，存成 MKV
 
 ```python
@@ -120,6 +155,10 @@ options = OutputOptions(
 )
 ```
 
+同一个 TS 中有多路音频且清单没有音频声明时，默认取第一路。清单中没有 URI 的音频声明按语言匹配内嵌音频，语言缺失或重复时按组内无 URI 声明的顺序区分。`AudioChoice.Muxed(1)` 单选第二路，按输入顺序只数音频，从 0 起。序号越界时合并报 `SelectError`，原因是 `SelectFailure.AudioIndexOutOfRange`。`AudioChoice.Index(1)` 仍指清单中第二条音频声明。`All()` 选择音频组里的全部条目，每条输入中的音频也全部保留。选中独立音频且组中没有内嵌音频时，变体只提供画面。
+
+合并结果的 `report.unused` 列出所取类型中未选中的输入流，`index` 是包含视频在内的输入流下标。目标容器不支持所选编码时，保留同一任务目录和选轨，换成支持该编码的容器重试即可复用分片。
+
 ### 录直播
 
 ```python
@@ -135,7 +174,7 @@ request = JobRequest(
 )
 ```
 
-`job.stop()` 停止录制并写出已录到的部分。
+`job.stop()` 停止录制并写出已录到的部分。续录和离线合并沿用任务目录中的轨内音频选择。续录时可用 `reselect=True` 改选同一输入里的音频，写出合并文件时会先用已录齐的分片组核对新选择。
 
 ### 站点要求请求头
 
@@ -172,7 +211,7 @@ source = Source(
 <details>
 <summary><b>编码与合并的限制</b></summary>
 
-- 每条轨只取第一路视频与第一路音频；TS 里有多路音频时其余的在合并结果里列出，本地 HLS 原样保留全部。
+- 合并时只取第一路视频。音频按所选下载轨的顺序写出，同一输入内按流顺序排列。未声明默认音轨时将第一路设为默认。本地 HLS 原样保留所下载分片内的全部流。
 - 放不进 MP4 的编码（如 Vorbis）可以存 MKV；两种都放不进的（如 TS 里的 Opus）可以只输出本地 HLS。
 - MP3 采样率不低于 16 kHz；TS 与打包音频里的 E-AC-3 每帧 6 块、只有一个独立子流。
 - MP4 里的 MP3、MP2 音轨，QuickTime Player、Safari 等基于 AVFoundation 的播放器认不出。
@@ -189,7 +228,7 @@ source = Source(
 
 此检查无法保证逐帧完整。缺少可比较的下一片（含片尾、声明的间断和缺口）、时间戳不足、短缺不超过 100 毫秒或 TS 片内间隔过大时，可能无法识别截断。单流 TS 还要求包的连续计数中断，fMP4 按第一条轨核对。
 
-在仓库运行 `make py_test` 可离线对照自制的 300 帧原片。`tests/python/test_streaming.py` 覆盖普通 HLS、DASH 双音轨、TS 双音轨、3–7 秒裁切、TS 包内及包边界截断、返回 HTML 七组场景。有 FFmpeg 命令时还会逐帧比对画面并核对音频频率。同一 TS 内的第二路音频仍列入 `unused`，未合入输出。
+在仓库运行 `make py_test` 可离线对照自制的 300 帧原片。`tests/python/test_streaming.py` 覆盖普通 HLS、DASH 双音轨、TS 双音轨、3–7 秒裁切、TS 包内及包边界截断、返回 HTML 七组场景。有 FFmpeg 和 ffprobe 命令时还会逐帧比对画面，分别解码 MP4、MKV 的 400 Hz 和 800 Hz 音轨，核对顺序、语言及默认轨。
 
 </details>
 

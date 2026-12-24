@@ -24,6 +24,8 @@ pub(crate) struct Mpd {
 
 #[derive(Debug, Clone)]
 pub(crate) struct Period {
+    pub index: usize,
+    pub id: Option<String>,
     /// 呈现时间线上的起点，微秒
     pub start_us: u64,
     /// 微秒；清单里推不出时为 None
@@ -142,7 +144,12 @@ pub(crate) fn join(node: Xml, base: &Url, uri: &str) -> Result<Url, Error> {
 /// 按时钟推算直播的分片时，结束不到这么久的还不取：各机器的时钟有出入，取早了得到 404。
 const LIVE_MARGIN_US: u64 = 2_000_000;
 
-pub(crate) fn parse(text: &str, url: &Url, now: SystemTime) -> Result<Mpd, Error> {
+pub(crate) fn parse(
+    text: &str,
+    url: &Url,
+    now: SystemTime,
+    mut keep: impl FnMut(&crate::PeriodInfo) -> bool,
+) -> Result<Mpd, Error> {
     let options = ParsingOptions::default();
     let document = Document::parse_with_options(text, options).map_err(|e| match e {
         roxmltree::Error::UnexpectedEndOfStream | roxmltree::Error::UnclosedRootNode => {
@@ -181,8 +188,8 @@ pub(crate) fn parse(text: &str, url: &Url, now: SystemTime) -> Result<Mpd, Error
     };
     let depth = duration(root, "timeShiftBufferDepth")?;
     let mut start = 0;
+    let mut separated = false;
     for (i, &node) in nodes.iter().enumerate() {
-        remote(node)?;
         start = duration(node, "start")?.unwrap_or(start);
         let next = match nodes.get(i + 1) {
             Some(next) => duration(*next, "start")?,
@@ -192,7 +199,23 @@ pub(crate) fn parse(text: &str, url: &Url, now: SystemTime) -> Result<Mpd, Error
             Some(length) => Some(length),
             None => next.map(|next| next.saturating_sub(start)),
         };
+        let info = crate::PeriodInfo {
+            index: i,
+            id: node.attribute("id").map(str::to_owned),
+            duration_us: length,
+        };
+        let end = start
+            .checked_add(length.unwrap_or(0))
+            .ok_or_else(|| malformed(node, "Period 结束时间超出范围"))?;
+        if !keep(&info) {
+            start = end;
+            separated = true;
+            continue;
+        }
+        remote(node)?;
         let mut period = Period {
+            index: i,
+            id: info.id,
             start_us: start,
             duration_us: length,
             discontinuity: start / 1000,
@@ -222,14 +245,16 @@ pub(crate) fn parse(text: &str, url: &Url, now: SystemTime) -> Result<Mpd, Error
         make_ids_unique(&mut period.representations);
         if !period.representations.is_empty() && length != Some(0) {
             if let Some(previous) = mpd.periods.last()
+                && !separated
                 && period.continues(previous)
             {
                 period.discontinuity = previous.discontinuity;
                 period.joined = true;
             }
             mpd.periods.push(period);
+            separated = false;
         }
-        start += length.unwrap_or(0);
+        start = end;
     }
     Ok(mpd)
 }

@@ -9,7 +9,9 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::ident::digest_hex;
-use crate::selection::{RenditionRecord, SelectionRecord, VariantRecord, track_streams};
+use crate::selection::{
+    AudioStreams, RenditionRecord, SelectionRecord, VariantRecord, track_streams,
+};
 use crate::{JobType, WorkDirProblem};
 
 /// job.json 的格式版本，也是任务目录里其余内容的格式版本：job.json 的字段，分片与 init 段的文件名、其中指纹与摘要的
@@ -22,13 +24,14 @@ use crate::{JobType, WorkDirProblem};
 /// （`selection` 加 `muxed_audio` 与 `subtitles`，`audio` 由单项改为列表，各项加 `default` 与 `forced`；15 及以前的读作
 /// 音频 0 或 1 条、没有字幕、没有音频时用变体里混着的、标志都为假），任务目录里轨道按变体、各音频、各字幕排；17 加了
 /// `audio_only`（16 及以前的读作假），其余与 16 相同；18 的字幕轨可以有 init 段，分片存成 WebVTT（17 及以前只有来源就是
-/// WebVTT 的，没有 init 段），其余与 17 相同。
+/// WebVTT 的，没有 init 段），其余与 17 相同；19 的音视频任务记录轨内音频选择（18 及以前合并时只取第一路）。
+/// 20 的选轨摘要包含高级规则，未设置时沿用原编码。
 ///
 /// 兼容约定（outputs.json 同）：此后各版本的库读得了 1.0 起各发布版本写的任务目录（[`OLDEST_JOB_FORMAT_VERSION`] 起），
 /// 按记录的格式版本解释其中的内容；下游已发布的程序按提交号依赖 core 时，那个提交写的格式也算已发布（14 即是）。格式
 /// 版本比本库写的新，或比它旧（1.0 之前开发中的版本写的）时报 [`WorkDirProblem::UnsupportedVersion`]。各已发布版本的
 /// 样本在 tests/fixtures/workdir 下，发布后不再改动。
-pub(super) const JOB_FORMAT_VERSION: u32 = 18;
+pub(super) const JOB_FORMAT_VERSION: u32 = 20;
 
 /// 读得了的最旧的 job.json 格式版本：1.0 写的。
 const OLDEST_JOB_FORMAT_VERSION: u32 = 13;
@@ -44,6 +47,9 @@ const TRACKS_JOB_FORMAT_VERSION: u32 = 16;
 
 /// 加了只要音频（`audio_only`）的 job.json 格式版本。
 const AUDIO_ONLY_JOB_FORMAT_VERSION: u32 = 17;
+
+/// 加了轨内音频选择的 job.json 格式版本。
+const AUDIO_STREAMS_JOB_FORMAT_VERSION: u32 = 19;
 
 /// job.json 里记录的任务。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,7 +90,7 @@ pub(crate) struct FileRecord {
 /// HLS 任务目录记录的任务；续传、续录时须与当前请求相符。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HlsRecord {
-    /// 见 [`preference_digest`]；来源是媒体播放列表（`selection` 为 None）时选轨偏好不起作用，不核对
+    /// 见 [`preference_digest`]；来源是媒体播放列表（`selection` 为 None）时不核对清单偏好，续录另核对轨内音频
     pub preference_digest: String,
     /// 见 [`url_digest`]。地址变了仍可沿用目录：核对过这次取到的与已下载的是同一份内容之后，用
     /// [`super::WorkDir::adopt_record`] 改记
@@ -93,6 +99,7 @@ pub(crate) struct HlsRecord {
     pub selection: Option<SelectionRecord>,
     /// 见 [`crate::JobRequest::audio_only`]
     pub audio_only: bool,
+    pub audio_streams: AudioStreams,
     pub kind: RecordKind,
 }
 
@@ -126,7 +133,8 @@ enum Chosen<'a> {
 impl HlsRecord {
     /// 各轨的取流方式，由选轨决定。
     pub(crate) fn streams(&self) -> Vec<Streams> {
-        track_streams(self.selection.as_ref(), self.audio_only)
+        self.audio_streams
+            .streams(self.selection.as_ref(), self.audio_only)
     }
 
     pub(crate) fn job_type(&self) -> JobType {
@@ -210,10 +218,16 @@ impl HlsRecord {
                 current: current_type,
             });
         }
-        let same_tracks = self.streams() == current.streams()
+        let layout = |record: &Self| track_streams(record.selection.as_ref(), record.audio_only);
+        let same_tracks = layout(self) == layout(current)
             && (check == SelectionCheck::SameLayout
                 || !self.changed_tracks(current).contains(&true));
-        if !same_tracks {
+        // 直播离线合并只能按记录选流，续录不能用未经核对的选流方式覆盖已有记录。
+        let changed_live_audio = matches!(self.kind, RecordKind::Live)
+            && check == SelectionCheck::SameTracks
+            && self.preference_digest != current.preference_digest
+            && self.streams() != current.streams();
+        if !same_tracks || changed_live_audio {
             return Some(WorkDirProblem::TracksMismatch);
         }
         match (&self.kind, &current.kind) {
@@ -228,10 +242,42 @@ impl HlsRecord {
 /// 选轨偏好的摘要（SHA-256 十六进制）。语言代码与选轨一样不区分 ASCII 大小写；按身份选的写成 job.json 里身份的写法
 /// （JSON，其中换行已转义）。每项一行；语言里不会有换行（由 [`crate::Source`] 的校验保证），编码没有歧义：
 /// - `variant <变体>`，再是音频：默认为 `audio default`，指定一条为 `audio <那一条>`（同 15 及以前只能选一条音频时的写法，
-///   旧任务目录的摘要不变），其余为 `audio none`、`audio all`，或 `audio these <条数>`（按语言的为 `audio languages <种数>`、
+///   旧任务目录的摘要不变），其余为 `audio none`、`audio all`、`audio muxed <序号>`，或 `audio these <条数>`（按语言的为 `audio languages <种数>`、
 ///   `audio first-language <种数>`）后各条一行 `audio <那一条>`；
 /// - 字幕不为不要时另起几行，写法同音频、前缀为 `subtitles`（只选一条也写 `subtitles these 1`）。
-pub(crate) fn preference_digest(preference: &Preference) -> String {
+pub(crate) fn preference_digest(source: &crate::Source) -> String {
+    let legacy = legacy_digest(&source.preference);
+    if source.rules == crate::TrackRules::default() {
+        legacy
+    } else {
+        let mut rules = source.rules.clone();
+        for rule in [&mut rules.video, &mut rules.audio, &mut rules.subtitles]
+            .into_iter()
+            .flatten()
+        {
+            for condition in rule
+                .require
+                .iter_mut()
+                .chain(&mut rule.exclude)
+                .chain(&mut rule.prefer)
+            {
+                match condition {
+                    crate::Condition::Language(values)
+                    | crate::Condition::Codec(values)
+                    | crate::Condition::Name(values) => {
+                        for value in values {
+                            value.make_ascii_lowercase();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        digest_hex(format!("{legacy}\nrules {}\n", json(&rules)))
+    }
+}
+
+fn legacy_digest(preference: &Preference) -> String {
     let variant = match &preference.variant {
         VariantChoice::Best => "best".to_owned(),
         VariantChoice::Index(index) => format!("index {index}"),
@@ -267,6 +313,7 @@ pub(crate) fn preference_digest(preference: &Preference) -> String {
     let renditions = |prefix: &str, renditions: &Renditions, single: bool| match renditions {
         Renditions::None => format!("{prefix} none\n"),
         Renditions::Default => format!("{prefix} default\n"),
+        Renditions::Muxed(index) => format!("{prefix} muxed {index}\n"),
         Renditions::All => format!("{prefix} all\n"),
         Renditions::Languages(wanted) => languages(prefix, "languages", wanted),
         Renditions::FirstLanguage(wanted) => languages(prefix, "first-language", wanted),
@@ -317,6 +364,7 @@ enum JobFile {
         /// 格式版本 17 起；为假时不写
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         audio_only: bool,
+        audio_streams: Option<AudioStreams>,
         plan_digest: String,
     },
     Live {
@@ -327,6 +375,7 @@ enum JobFile {
         /// 格式版本 17 起；为假时不写
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         audio_only: bool,
+        audio_streams: Option<AudioStreams>,
         /// 格式版本 16 起；没有时为空，空时不写
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         unrecorded_tails: Vec<TailFile>,
@@ -366,6 +415,8 @@ enum AnySelectionFile {
 struct SelectionFile {
     variant: VariantFile,
     muxed_audio: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    embedded_audio: Vec<(usize, bool, RenditionFile)>,
     audio: Vec<RenditionFile>,
     subtitles: Vec<RenditionFile>,
 }
@@ -484,6 +535,7 @@ pub(super) fn encode_hls(record: &HlsRecord, tails: &[(u32, usize)]) -> Vec<u8> 
             url_digest,
             selection,
             audio_only: record.audio_only,
+            audio_streams: Some(record.audio_streams),
             plan_digest: plan_digest.clone(),
         },
         RecordKind::Live => JobFile::Live {
@@ -492,6 +544,7 @@ pub(super) fn encode_hls(record: &HlsRecord, tails: &[(u32, usize)]) -> Vec<u8> 
             url_digest,
             selection,
             audio_only: record.audio_only,
+            audio_streams: Some(record.audio_streams),
             unrecorded_tails: tails
                 .iter()
                 .map(|&(session, track)| TailFile { session, track })
@@ -522,13 +575,14 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Recorded, WorkDirProblem> {
         OLDEST_JOB_FORMAT_VERSION,
         JOB_FORMAT_VERSION,
     )?;
-    let (preference_digest, url_digest, selection, audio_only, kind, tails) =
+    let (preference_digest, url_digest, selection, audio_only, audio_streams, kind, tails) =
         match serde_json::from_slice(bytes).map_err(unreadable)? {
             JobFile::Vod {
                 preference_digest,
                 url_digest,
                 selection,
                 audio_only,
+                audio_streams,
                 plan_digest,
                 ..
             } => (
@@ -536,6 +590,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Recorded, WorkDirProblem> {
                 url_digest,
                 selection,
                 audio_only,
+                audio_streams,
                 RecordKind::Vod { plan_digest },
                 Vec::new(),
             ),
@@ -551,6 +606,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Recorded, WorkDirProblem> {
                 url_digest,
                 selection,
                 audio_only,
+                audio_streams,
                 unrecorded_tails,
                 ..
             } => {
@@ -568,6 +624,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Recorded, WorkDirProblem> {
                     url_digest,
                     selection,
                     audio_only,
+                    audio_streams,
                     RecordKind::Live,
                     tails,
                 )
@@ -621,13 +678,49 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Recorded, WorkDirProblem> {
             "job.json 是格式版本 {version}，那时还没有只要音频"
         )));
     }
+    let audio_streams = match (version >= AUDIO_STREAMS_JOB_FORMAT_VERSION, audio_streams) {
+        (false, None) => AudioStreams::First,
+        (true, Some(choice)) => choice,
+        _ => {
+            return Err(WorkDirProblem::Corrupt(format!(
+                "job.json 的音频选择与格式版本 {version} 不符"
+            )));
+        }
+    };
     let record = HlsRecord {
         preference_digest,
         url_digest,
         selection,
         audio_only,
+        audio_streams,
         kind,
     };
+    let invalid_audio = match record.audio_streams {
+        AudioStreams::Off => {
+            record.audio_only
+                || record
+                    .selection
+                    .as_ref()
+                    .is_some_and(|s| s.muxed_audio || !s.audio.is_empty())
+        }
+        AudioStreams::Index(_) => record
+            .selection
+            .as_ref()
+            .is_some_and(|s| !s.muxed_audio || !s.audio.is_empty()),
+        AudioStreams::First | AudioStreams::All => false,
+    };
+    let invalid_selection = record.selection.as_ref().is_some_and(|s| {
+        (audio_only && !s.muxed_audio && s.audio.is_empty())
+            || (!s.embedded_audio.is_empty()
+                && (version < AUDIO_STREAMS_JOB_FORMAT_VERSION
+                    || !s.muxed_audio
+                    || matches!(audio_streams, AudioStreams::Index(_))))
+    });
+    if invalid_audio || invalid_selection {
+        return Err(WorkDirProblem::Corrupt(
+            "job.json 的音频选择与下载轨道不符".to_owned(),
+        ));
+    }
     let streams = record.streams();
     if let Some(&(session, track)) = tails
         .iter()
@@ -646,23 +739,23 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Recorded, WorkDirProblem> {
 impl From<&SelectionRecord> for SelectionFile {
     fn from(record: &SelectionRecord) -> Self {
         let variant = &record.variant;
-        let renditions = |records: &[RenditionRecord]| {
-            records
-                .iter()
-                .map(|r| RenditionFile {
-                    key: RenditionKeyFile::from(&r.key),
-                    name: r.name.clone(),
-                    language: r.language.clone(),
-                    default: r.default,
-                    forced: r.forced,
-                })
-                .collect()
+        let rendition = |r: &RenditionRecord| RenditionFile {
+            key: RenditionKeyFile::from(&r.key),
+            name: r.name.clone(),
+            language: r.language.clone(),
+            default: r.default,
+            forced: r.forced,
         };
         SelectionFile {
             variant: VariantFile::from(variant),
             muxed_audio: record.muxed_audio,
-            audio: renditions(&record.audio),
-            subtitles: renditions(&record.subtitles),
+            embedded_audio: record
+                .embedded_audio
+                .iter()
+                .map(|(i, repeated, r)| (*i, *repeated, rendition(r)))
+                .collect(),
+            audio: record.audio.iter().map(rendition).collect(),
+            subtitles: record.subtitles.iter().map(rendition).collect(),
         }
     }
 }
@@ -691,23 +784,23 @@ impl From<VariantFile> for VariantRecord {
 
 impl From<SelectionFile> for SelectionRecord {
     fn from(file: SelectionFile) -> Self {
-        let renditions = |files: Vec<RenditionFile>| {
-            files
-                .into_iter()
-                .map(|r| RenditionRecord {
-                    key: r.key.into(),
-                    name: r.name,
-                    language: r.language,
-                    default: r.default,
-                    forced: r.forced,
-                })
-                .collect()
+        let rendition = |r: RenditionFile| RenditionRecord {
+            key: r.key.into(),
+            name: r.name,
+            language: r.language,
+            default: r.default,
+            forced: r.forced,
         };
         SelectionRecord {
             variant: file.variant.into(),
             muxed_audio: file.muxed_audio,
-            audio: renditions(file.audio),
-            subtitles: renditions(file.subtitles),
+            embedded_audio: file
+                .embedded_audio
+                .into_iter()
+                .map(|(i, repeated, r)| (i, repeated, rendition(r)))
+                .collect(),
+            audio: file.audio.into_iter().map(rendition).collect(),
+            subtitles: file.subtitles.into_iter().map(rendition).collect(),
         }
     }
 }
@@ -717,6 +810,7 @@ impl From<SelectionFileV13> for SelectionRecord {
         SelectionRecord {
             variant: file.variant.into(),
             muxed_audio: file.audio.is_none(),
+            embedded_audio: Vec::new(),
             audio: file
                 .audio
                 .into_iter()
@@ -891,6 +985,7 @@ mod tests {
                 codecs: vec!["avc1.640020".into()],
             },
             muxed_audio: false,
+            embedded_audio: Vec::new(),
             audio: vec![RenditionRecord {
                 key: audio,
                 name: Some("Eng\n\"lish\"".into()),
@@ -918,16 +1013,26 @@ mod tests {
             url_digest: "cd".into(),
             selection: Some(selection(variant_key(), stable_audio_key())),
             audio_only: false,
+            audio_streams: AudioStreams::First,
             kind: RecordKind::Live,
         };
         let hls = |record: &HlsRecord, tails: &[(u32, usize)]| Recorded::Hls {
             record: Box::new(record.clone()),
             tails: tails.to_vec(),
         };
+        let mut invalid = live.clone();
+        invalid.audio_only = true;
+        let selected = invalid.selection.as_mut().unwrap();
+        selected.audio.clear();
+        selected.subtitles.clear();
+        assert!(matches!(
+            decode(&encode_hls(&invalid, &[])),
+            Err(WorkDirProblem::Corrupt(_))
+        ));
         let bytes = encode_hls(&live, &[]);
         assert_eq!(
             String::from_utf8(bytes.clone()).unwrap(),
-            r#"{"kind":"live","format_version":18,"preference_digest":"ab","url_digest":"cd","selection":{"variant":{"key":{"attributes":{"bandwidth":2000,"resolution":[1280,720],"codecs":["avc1.640020","mp4a.40.2"],"audio_group":"aud","occurrence":1}},"bandwidth":2000,"resolution":[1280,720],"codecs":["avc1.640020"]},"muxed_audio":false,"audio":[{"key":{"stable":{"id":"Audio-37262","occurrence":0}},"name":"Eng\n\"lish\"","language":"en","default":true,"forced":false}],"subtitles":[{"key":{"stable":{"id":"sub-zh","occurrence":0}},"name":null,"language":"zh-Hans","default":false,"forced":true}]}}"#
+            r#"{"kind":"live","format_version":20,"preference_digest":"ab","url_digest":"cd","selection":{"variant":{"key":{"attributes":{"bandwidth":2000,"resolution":[1280,720],"codecs":["avc1.640020","mp4a.40.2"],"audio_group":"aud","occurrence":1}},"bandwidth":2000,"resolution":[1280,720],"codecs":["avc1.640020"]},"muxed_audio":false,"audio":[{"key":{"stable":{"id":"Audio-37262","occurrence":0}},"name":"Eng\n\"lish\"","language":"en","default":true,"forced":false}],"subtitles":[{"key":{"stable":{"id":"sub-zh","occurrence":0}},"name":null,"language":"zh-Hans","default":false,"forced":true}]},"audio_streams":"first"}"#
         );
         assert_eq!(decode(&bytes), Ok(hls(&live, &[])));
         // 尾部没录到的字幕轨有才写
@@ -947,6 +1052,7 @@ mod tests {
             url_digest: "cd".into(),
             selection: None,
             audio_only: true,
+            audio_streams: AudioStreams::Index(1),
             kind: RecordKind::Vod {
                 plan_digest: "ef".into(),
             },
@@ -962,7 +1068,7 @@ mod tests {
         let bytes = encode_file(&file);
         assert_eq!(
             String::from_utf8(bytes.clone()).unwrap(),
-            r#"{"kind":"file","format_version":18,"url_digest":"cd","length":1099511627776,"etag":"\"x\"","last_modified":null,"identity_digest":"ef"}"#
+            r#"{"kind":"file","format_version":20,"url_digest":"cd","length":1099511627776,"etag":"\"x\"","last_modified":null,"identity_digest":"ef"}"#
         );
         assert_eq!(decode(&bytes), Ok(Recorded::File(file)));
         // 14 的文件任务记录没有内容身份
@@ -996,13 +1102,13 @@ mod tests {
         assert_eq!(separate.audio.len(), 1);
         assert_eq!(separate.audio[0].language.as_deref(), Some("en"));
 
-        for found in [12, 19] {
+        for found in [12, 21] {
             assert_eq!(
                 decode(format!(r#"{{"kind":"vod","format_version":{found}}}"#).as_bytes()),
                 Err(WorkDirProblem::UnsupportedVersion {
                     file: "job.json",
                     found,
-                    supported: 18
+                    supported: 20
                 })
             );
         }
@@ -1018,6 +1124,8 @@ mod tests {
             r#"{"kind":"vod","format_version":13,"preference_digest":"a","selection":null,"plan_digest":"p"}"#,
             r#"{"kind":"live","format_version":13,"preference_digest":"a","url_digest":"u","selection":{"variant":{"key":{"stable":{"id":"x","audio_group":null,"occurrence":0,"uri":"x"}},"bandwidth":null,"resolution":null,"codecs":[]},"audio":null}}"#,
             r#"{"kind":"live","format_version":13,"preference_digest":"a","url_digest":"u","selection":{"variant":{"key":{"uri":{"id":"x","occurrence":0}},"bandwidth":null,"resolution":null,"codecs":[]},"audio":null}}"#,
+            r#"{"kind":"live","format_version":19,"preference_digest":"a","url_digest":"u","selection":null}"#,
+            r#"{"kind":"live","format_version":19,"preference_digest":"a","url_digest":"u","selection":null,"audio_only":true,"audio_streams":"off"}"#,
             // 16 还没有只要音频
             r#"{"kind":"vod","format_version":16,"preference_digest":"a","url_digest":"u","selection":null,"audio_only":true,"plan_digest":"p"}"#,
             // 版本与选轨记录的写法不符
@@ -1043,6 +1151,7 @@ mod tests {
             url_digest: "u".into(),
             selection: Some(selection(variant_key(), audio_key())),
             audio_only: false,
+            audio_streams: AudioStreams::First,
             kind: RecordKind::Live,
         };
         let other = HlsRecord {
@@ -1116,7 +1225,7 @@ mod tests {
             subtitles: Renditions::None,
         };
         assert_eq!(
-            preference_digest(&best),
+            legacy_digest(&best),
             "aa17c2345a7d79ea2ddd8272b3b49122c3ec2f442df4591cac5b68ba9a56501c"
         );
         let index = Preference {
@@ -1125,7 +1234,7 @@ mod tests {
             subtitles: Renditions::None,
         };
         assert_eq!(
-            preference_digest(&index),
+            legacy_digest(&index),
             "9f08ffbf33ebf4575933b5c13a4429b0263dbb652e42f3396f8ffcd2d6a10c6e"
         );
         let matching = Preference {
@@ -1134,7 +1243,7 @@ mod tests {
             subtitles: Renditions::None,
         };
         assert_eq!(
-            preference_digest(&matching),
+            legacy_digest(&matching),
             "8afe2f1e8436a3017dc5bcfe0f341f700ec1dc74d3572588a4ac0f5752644798"
         );
         let stable = Preference {
@@ -1143,7 +1252,7 @@ mod tests {
             subtitles: Renditions::None,
         };
         assert_eq!(
-            preference_digest(&stable),
+            legacy_digest(&stable),
             "8a71248b99082cb5d404754aca25f314afbdc29d27c7902a1e4347e70ee38c82"
         );
 
@@ -1162,7 +1271,7 @@ mod tests {
     fn preference_digest_ignores_language_case_only() {
         let one = |c| Renditions::These(vec![c]);
         let digest = |variant, audio| {
-            preference_digest(&Preference {
+            legacy_digest(&Preference {
                 variant,
                 audio,
                 subtitles: Renditions::None,
@@ -1207,7 +1316,7 @@ mod tests {
         };
         // "variant best\naudio these 2\naudio language de\naudio index 1\nsubtitles these 1\nsubtitles language zh-hans\n"
         assert_eq!(
-            preference_digest(&preference),
+            legacy_digest(&preference),
             "d5530def81f9637b8eb00ec1b2bc7f5c115e0d481c1bfd9955329aa2e0bf91f1"
         );
         let preferred = Preference {
@@ -1220,7 +1329,7 @@ mod tests {
         };
         // "variant preferred compatibility 1080\naudio first-language 2\naudio language ja\naudio language en\nsubtitles languages 1\nsubtitles language zh\n"
         assert_eq!(
-            preference_digest(&preferred),
+            legacy_digest(&preferred),
             "7850e3bd142c54310233e76bf59e37d5f54c7b135ffb645a3af4cf2e508d6185"
         );
         let all = Preference {
@@ -1229,13 +1338,25 @@ mod tests {
         };
         // "variant best\naudio default\nsubtitles all\n"
         assert_eq!(
-            preference_digest(&all),
+            legacy_digest(&all),
             "d4a4b713d923808efce6617c0012c0b8fb5e73be0b8fbce5c36a81c64617b895"
         );
-        assert_ne!(
-            preference_digest(&all),
-            preference_digest(&Preference::default())
+        assert_ne!(legacy_digest(&all), legacy_digest(&Preference::default()));
+    }
+
+    /// 规则中按 ASCII 大小写不敏感匹配的属性（lang/codec/name）产生相同偏好摘要，区分大小写的 id 则不同。
+    #[test]
+    fn rule_preference_digest_normalizes_case_insensitive_conditions() {
+        let digest = |video: Option<&str>, audio: Option<&str>| {
+            let mut source = crate::Source::new(Url::parse("https://a.example/m.m3u8").unwrap());
+            source.rules = crate::TrackRules::parse(video, audio, None, None).unwrap();
+            preference_digest(&source)
+        };
+        assert_eq!(
+            digest(Some("codec=AVC1,name=Main"), Some("lang=ZH,codec=MP4A")),
+            digest(Some("codec=avc1,name=main"), Some("lang=zh,codec=mp4a")),
         );
+        assert_ne!(digest(Some("id=V1"), None), digest(Some("id=v1"), None));
     }
 }
 

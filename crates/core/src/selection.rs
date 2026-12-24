@@ -2,8 +2,8 @@
 //! 影响；本地 HLS 的主播放列表与合并文件里各轨的标注按其中的属性写（只合并时只有它可用）。
 
 use hs_m3u8_hls::{
-    CodecKind, MasterPlaylist, RenditionKey, RenditionKind, Resolution, SelectedRendition,
-    Selection, VariantKey, codec_family,
+    CodecKind, MasterPlaylist, RenditionKey, RenditionKind, Renditions, Resolution,
+    SelectedRendition, Selection, VariantKey, codec_family,
 };
 use hs_m3u8_remux::{Label, Streams};
 
@@ -15,6 +15,8 @@ pub(crate) struct SelectionRecord {
     pub variant: VariantRecord,
     /// 用变体流里混着的音频（见 [`Selection::muxed_audio`]）
     pub muxed_audio: bool,
+    /// 按选的顺序，每项为同组无 URI 声明中的序号、语言是否重复、所选声明
+    pub embedded_audio: Vec<(usize, bool, RenditionRecord)>,
     /// 有独立媒体播放列表的音频，按轨号
     pub audio: Vec<RenditionRecord>,
     /// 字幕，按轨号（在音频之后）
@@ -53,7 +55,7 @@ impl SelectionRecord {
         let renditions = |kind, selected: &[SelectedRendition]| {
             selected
                 .iter()
-                .map(|s| RenditionRecord::of(master, kind, s))
+                .map(|s| RenditionRecord::of(master, kind, s.index, &s.rendition))
                 .collect()
         };
         SelectionRecord {
@@ -65,6 +67,20 @@ impl SelectionRecord {
                 codecs: variant.codecs.clone(),
             },
             muxed_audio: selection.muxed_audio,
+            embedded_audio: selection
+                .embedded_audio
+                .iter()
+                .map(|index| {
+                    let kind = RenditionKind::Audio;
+                    let group = || hs_m3u8_hls::renditions(master, kind)
+                        .filter(|(_, r)| r.uri.is_none() && Some(&r.group) == variant.audio.as_ref());
+                    let (ordinal, (i, r)) = group().enumerate().find(|(_, (i, _))| i == index)
+                        .expect("选出的内嵌音频在变体引用的音频组里");
+                    let repeated = group().any(|(j, other)| i != j &&
+                        matches!((&r.language, &other.language), (Some(a),Some(b)) if hs_m3u8_remux::same_language(a, b)));
+                    (ordinal, repeated, RenditionRecord::of(master, kind, i, r))
+                })
+                .collect(),
             audio: renditions(RenditionKind::Audio, &selection.audio),
             subtitles: renditions(RenditionKind::Subtitles, &selection.subtitles),
         }
@@ -75,7 +91,7 @@ impl SelectionRecord {
         self.muxed_audio || !audio_only
     }
 
-    /// 在 `master` 中找回这次选轨：音频、字幕在找到的变体引用的组里找，且须有独立的媒体播放列表；找到的变体分辨率或
+    /// 在 `master` 中找回这次选轨：音频、字幕在找到的变体引用的组里找，且有无独立媒体播放列表须相同；找到的变体分辨率或
     /// 编码种类、音频与字幕的语言与记录的不同（见 [`VariantRecord::agrees`]、[`RenditionRecord::agrees`]）也算找不到。变体不占
     /// 轨（见 [`SelectionRecord::has_variant_track`]）而找不到时，用引用同一音频组、找得回音频与字幕的变体。
     pub(crate) fn find(&self, master: &MasterPlaylist, audio_only: bool) -> Option<Selection> {
@@ -105,6 +121,16 @@ impl SelectionRecord {
             variant_index,
             variant: variant.clone(),
             muxed_audio: self.muxed_audio,
+            embedded_audio: self
+                .embedded_audio
+                .iter()
+                .map(|(_, _, r)| {
+                    let (index, found) =
+                        r.key
+                            .find(master, RenditionKind::Audio, variant.audio.as_deref()?)?;
+                    (found.uri.is_none() && r.agrees(found.language.as_deref())).then_some(index)
+                })
+                .collect::<Option<Vec<_>>>()?,
             audio: find_all(&self.audio, RenditionKind::Audio, variant.audio.as_deref())?,
             subtitles: find_all(
                 &self.subtitles,
@@ -121,11 +147,15 @@ impl SelectionRecord {
 }
 
 impl RenditionRecord {
-    /// `master` 里选出的 `kind` 类 rendition `selected`。
-    fn of(master: &MasterPlaylist, kind: RenditionKind, selected: &SelectedRendition) -> Self {
-        let rendition = &selected.rendition;
+    /// `master` 里第 `index` 个 `kind` 类 rendition。
+    fn of(
+        master: &MasterPlaylist,
+        kind: RenditionKind,
+        index: usize,
+        rendition: &hs_m3u8_hls::Rendition,
+    ) -> Self {
         RenditionRecord {
-            key: RenditionKey::of(master, kind, selected.index).expect("选出的在主播放列表里"),
+            key: RenditionKey::of(master, kind, index).expect("选出的在主播放列表里"),
             name: rendition.name.clone(),
             language: rendition.language.clone(),
             default: rendition.default,
@@ -176,7 +206,73 @@ impl RenditionRecord {
     }
 }
 
-/// 各轨的取流方式：第 0 条轨为变体，用混着的音频时全取、否则只取视频（变体里混着的音频不用，与播放器一致）；其后各条
+/// 每条下载轨内的音频选择。独立音频已在清单里选好；只有全选时才取独立轨内的多路音频。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum AudioStreams {
+    First,
+    All,
+    Index(usize),
+    Off,
+}
+
+impl From<&Renditions> for AudioStreams {
+    fn from(choice: &Renditions) -> Self {
+        match choice {
+            Renditions::All => Self::All,
+            Renditions::Muxed(index) => Self::Index(*index),
+            Renditions::None => Self::Off,
+            Renditions::Default
+            | Renditions::These(_)
+            | Renditions::Languages(_)
+            | Renditions::FirstLanguage(_) => Self::First,
+        }
+    }
+}
+
+impl AudioStreams {
+    pub(crate) fn streams(
+        self,
+        selection: Option<&SelectionRecord>,
+        audio_only: bool,
+    ) -> Vec<Streams> {
+        let mut streams = track_streams(selection, audio_only);
+        for track in &mut streams {
+            let video = *track == Streams::All;
+            if !video && *track != Streams::Audio {
+                continue;
+            }
+            *track = match self {
+                Self::All => Streams::AllAudio { video },
+                Self::Index(index) => Streams::AudioIndex { video, index },
+                Self::Off => Streams::Video,
+                Self::First => continue,
+            };
+        }
+        if let Some(selection) = selection
+            && !selection.embedded_audio.is_empty()
+        {
+            streams[0] = Streams::DeclaredAudio {
+                video: !audio_only,
+                all: self == Self::All,
+                declarations: selection
+                    .embedded_audio
+                    .iter()
+                    .map(
+                        |(ordinal, repeated_language, r)| hs_m3u8_remux::AudioDeclaration {
+                            ordinal: *ordinal,
+                            repeated_language: *repeated_language,
+                            label: r.label(),
+                        },
+                    )
+                    .collect(),
+            };
+        }
+        streams
+    }
+}
+
+/// 下载轨的布局，独立于轨内的音频选择。第 0 条轨为变体，用混着的音频时取音视频、否则只取视频。其后各条
 /// 独立音频只取音频，各条字幕为字幕轨。来源本身是媒体播放列表时 `selection` 为 None，只有一条轨，全取。`audio_only`（见
 /// [`crate::JobRequest::audio_only`]）时变体只取混着的音频，不用它时没有变体这条轨。
 pub(crate) fn track_streams(selection: Option<&SelectionRecord>, audio_only: bool) -> Vec<Streams> {
@@ -202,8 +298,15 @@ pub(crate) fn track_kinds(streams: &[Streams]) -> Vec<TrackKind> {
     streams
         .iter()
         .map(|s| match s {
-            Streams::All | Streams::Video => TrackKind::Video,
-            Streams::Audio => TrackKind::Audio,
+            Streams::All
+            | Streams::Video
+            | Streams::AllAudio { video: true }
+            | Streams::DeclaredAudio { video: true, .. }
+            | Streams::AudioIndex { video: true, .. } => TrackKind::Video,
+            Streams::Audio
+            | Streams::AllAudio { video: false }
+            | Streams::DeclaredAudio { video: false, .. }
+            | Streams::AudioIndex { video: false, .. } => TrackKind::Audio,
             Streams::Subtitles => TrackKind::Subtitles,
         })
         .collect()

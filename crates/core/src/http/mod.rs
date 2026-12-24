@@ -23,7 +23,8 @@ use url::Url;
 
 use self::classify::classify;
 use self::client::{Clients, Cookies};
-use self::speed::{Pace, Transfer};
+use self::speed::Pace;
+pub(crate) use self::speed::Transfer;
 pub(crate) use self::speed::{SpeedLimit, SpeedLimits};
 use crate::cookies::Provider;
 use crate::hooks::{HookKind, Hooks, Purpose, RequestParts, run_hook};
@@ -81,6 +82,7 @@ impl Permits {
 }
 
 pub(crate) struct Http {
+    pub(crate) local: Option<crate::local::Manifest>,
     clients: Clients,
     /// 附加到所有请求的请求头（调用方给的，Cookie 与 Authorization 除外）
     headers: Vec<(String, String)>,
@@ -158,6 +160,75 @@ pub(crate) struct Response {
     pub body: Vec<u8>,
 }
 
+pub(crate) enum MediaReader<'a> {
+    Remote(&'a mut Streaming),
+    Local(&'a mut crate::local::Reader<'a>),
+}
+
+impl MediaReader<'_> {
+    pub(crate) async fn read_into(
+        &mut self,
+        body: &mut Vec<u8>,
+        cancel: &CancellationToken,
+    ) -> Result<usize, Error> {
+        match self {
+            Self::Remote(stream) => stream.read_into(body, cancel).await,
+            Self::Local(file) => file.read_into(body, cancel).await,
+        }
+    }
+}
+
+impl Response {
+    async fn read(
+        self,
+        limit: Option<u64>,
+        purpose: Purpose,
+        range: Option<ByteRange>,
+        mut reader: MediaReader<'_>,
+        cancel: &CancellationToken,
+    ) -> Result<Response, Error> {
+        let Self {
+            url: final_url,
+            server_time,
+            mut body,
+        } = self;
+        let wrong_range = |expected: u64, found: usize| Error::Integrity {
+            url: Box::new(final_url.clone()),
+            kind: IntegrityFailure::RangeLength { expected, found },
+        };
+        loop {
+            let len = body.len() as u64;
+            if let Some(r) = range
+                && len > r.length
+            {
+                return Err(wrong_range(r.length, body.len()));
+            }
+            if let Some(limit) = limit
+                && len > limit
+            {
+                return Err(Error::ResponseTooLarge {
+                    url: Box::new(final_url),
+                    purpose,
+                    limit,
+                });
+            }
+            if reader.read_into(&mut body, cancel).await? == 0 {
+                break;
+            }
+        }
+        if let Some(r) = range
+            && body.len() as u64 != r.length
+        {
+            return Err(wrong_range(r.length, body.len()));
+        }
+        Ok(Response {
+            url: final_url,
+            server_time,
+            body,
+        })
+    }
+}
+
 impl Http {
     /// 访问 `source` 的客户端（`source.http` 已校验过，见 [`crate::HttpOptions::validate`]），请求的时限见 `deadline`，
     /// 重定向见 `redirects`。
@@ -196,6 +267,7 @@ impl Http {
             .cloned()
             .partition(|(name, _)| is(name, "authorization"));
         Ok(Http {
+            local: None,
             clients,
             headers,
             credentials,
@@ -294,9 +366,10 @@ impl Http {
             return Err(error);
         }
         let delay = self.backoff(url, *tried).max(asked);
-        let failure = error
-            .missable()
-            .expect("可重试的失败都是取不到或没写完（见 Error::retryable）");
+        // 本地文件被占用可由调用方重试，不参与网络退避。
+        let Some(failure) = error.missable() else {
+            return Err(error);
+        };
         let wait = RetryWaiting {
             id: self.next_wait.fetch_add(1, Ordering::Relaxed),
             purpose,
@@ -327,6 +400,25 @@ impl Http {
         cancel: &CancellationToken,
     ) -> Result<Response, Error> {
         let held = self.acquire(purpose, permit, cancel).await?;
+        if let Some(local) = &self.local
+            && let Some(mut reader) = local
+                .open(purpose, url, range, Some(&held.transfer))
+                .await?
+        {
+            return Response {
+                url: url.clone(),
+                server_time: SystemTime::now(),
+                body: Vec::new(),
+            }
+            .read(
+                body_limit(purpose),
+                purpose,
+                range,
+                MediaReader::Local(&mut reader),
+                cancel,
+            )
+            .await;
+        }
         let request = RangeRequest {
             // hls 保证 offset + length 不溢出且 length ≥ 1
             span: range.map(|r| Span {
@@ -773,7 +865,7 @@ impl Streaming {
     /// 即停，且须恰好是请求的长度。
     pub(crate) async fn read_to_end(
         mut self,
-        mut body: Vec<u8>,
+        body: Vec<u8>,
         limit: Option<u64>,
         purpose: Purpose,
         range: Option<ByteRange>,
@@ -781,40 +873,19 @@ impl Streaming {
     ) -> Result<Response, Error> {
         let final_url = self.final_url().clone();
         let server_time = self.server_time();
-        let wrong_range = |expected: u64, found: usize| Error::Integrity {
-            url: Box::new(final_url.clone()),
-            kind: IntegrityFailure::RangeLength { expected, found },
-        };
-        loop {
-            let len = body.len() as u64;
-            if let Some(r) = range
-                && len > r.length
-            {
-                return Err(wrong_range(r.length, body.len()));
-            }
-            if let Some(limit) = limit
-                && len > limit
-            {
-                return Err(Error::ResponseTooLarge {
-                    url: Box::new(final_url),
-                    purpose,
-                    limit,
-                });
-            }
-            if self.read_into(&mut body, cancel).await? == 0 {
-                break;
-            }
-        }
-        if let Some(r) = range
-            && body.len() as u64 != r.length
-        {
-            return Err(wrong_range(r.length, body.len()));
-        }
-        Ok(Response {
+        Response {
             url: final_url,
             server_time,
             body,
-        })
+        }
+        .read(
+            limit,
+            purpose,
+            range,
+            MediaReader::Remote(&mut self),
+            cancel,
+        )
+        .await
     }
 
     /// 读下一块响应体追加到 `buf`，返回读到的字节数，读完时为 0；先按限速等，读到的计入限速与进度（见

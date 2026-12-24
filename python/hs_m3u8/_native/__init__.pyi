@@ -63,6 +63,7 @@ __all__ = [
     "OutputExistsError",
     "OutputOccupiedError",
     "OutputOptions",
+    "PeriodInfo",
     "PlaylistError",
     "Preference",
     "Probe",
@@ -127,9 +128,8 @@ __all__ = [
 
 class AudioChoice:
     r"""
-    取哪些音频。`Default`、`Language`、`All`、`PreferLanguages`、`PreferFirstLanguage` 在变体没有引用音频组时不起作
-    用（用变体里混着的音频）；变体引用的组在主播放列表里一条也没有时，`Default`、`All`、`PreferLanguages`、
-    `PreferFirstLanguage` 同样用混着的，点名的（`Language`、`Index`、`Matching`、`These`）报找不到。`Language(x)`、
+    没有音频组时使用变体内的音频，默认取第一路，`All` 取全部，`Muxed` 按音频流序号选一路。
+    引用的组在主播放列表里一条也没有时，点名的（`Language`、`Index`、`Matching`、`These`）报找不到。`Language(x)`、
     `Index(i)`、`Matching(k)` 与只有同一项的 `These((RenditionChoice 的同一项,))` 选出的音频相同，任务目录记的选轨偏
     好也相同（同一个任务目录可以换着用），只是两者 `==` 不相等。
     """
@@ -141,7 +141,7 @@ class AudioChoice:
         """
         __match_args__ = ()
         def __new__(cls) -> AudioChoice.Default: ...
-    
+
     @typing.final
     class Language(AudioChoice):
         r"""
@@ -155,7 +155,7 @@ class AudioChoice:
             语言，如 `en`、`zh-Hans`
             """
         def __new__(cls, language: builtins.str) -> AudioChoice.Language: ...
-    
+
     @typing.final
     class Index(AudioChoice):
         r"""
@@ -169,7 +169,7 @@ class AudioChoice:
             下标
             """
         def __new__(cls, index: builtins.int) -> AudioChoice.Index: ...
-    
+
     @typing.final
     class Matching(AudioChoice):
         r"""
@@ -182,7 +182,7 @@ class AudioChoice:
             身份
             """
         def __new__(cls, key: AudioKey) -> AudioChoice.Matching: ...
-    
+
     @typing.final
     class Off(AudioChoice):
         r"""
@@ -190,15 +190,28 @@ class AudioChoice:
         """
         __match_args__ = ()
         def __new__(cls) -> AudioChoice.Off: ...
-    
+
+    @typing.final
+    class Muxed(AudioChoice):
+        r"""
+        只取变体内指定的一路音频，不选独立音频。合并时序号越界抛 `SelectError`
+        """
+        __match_args__ = ("index",)
+        @property
+        def index(self) -> builtins.int:
+            r"""
+            按输入顺序只数音频，从 0 起
+            """
+        def __new__(cls, index: builtins.int) -> AudioChoice.Muxed: ...
+
     @typing.final
     class All(AudioChoice):
         r"""
-        组里全部，按出现顺序各成一条音轨
+        组里全部，各输入内的音频也全部保留，按出现顺序各成一条音轨
         """
         __match_args__ = ()
         def __new__(cls) -> AudioChoice.All: ...
-    
+
     @typing.final
     class PreferLanguages(AudioChoice):
         r"""
@@ -212,7 +225,7 @@ class AudioChoice:
             语言，如 `en`、`zh`
             """
         def __new__(cls, languages: collections.abc.Sequence[builtins.str]) -> AudioChoice.PreferLanguages: ...
-    
+
     @typing.final
     class PreferFirstLanguage(AudioChoice):
         r"""
@@ -226,7 +239,7 @@ class AudioChoice:
             语言，最想要的在前
             """
         def __new__(cls, languages: collections.abc.Sequence[builtins.str]) -> AudioChoice.PreferFirstLanguage: ...
-    
+
     @typing.final
     class These(AudioChoice):
         r"""
@@ -239,7 +252,7 @@ class AudioChoice:
             各项
             """
         def __new__(cls, choices: collections.abc.Sequence[RenditionChoice]) -> AudioChoice.These: ...
-    
+
 
 @typing.final
 class AudioInfo:
@@ -298,13 +311,23 @@ class AudioInfo:
         同一条音频另有更高码率的（只有 DASH）：自动选择时不考虑，要它就逐个指定
         """
     @property
+    def roles(self) -> typing.Optional[builtins.tuple[builtins.str, ...]]:
+        r"""
+        清单声明的角色或特征值，未声明时为 None。名称推断出的角色不在其中
+        """
+    @property
+    def codecs(self) -> typing.Optional[builtins.tuple[builtins.str, ...]]:
+        r"""
+        编码标识。清单未声明或无法确定所属轨道时为 None
+        """
+    @property
     def rendition_key(self) -> RenditionKey.Stable | RenditionKey.Attributes:
         r"""
         身份，同 `key`，写成音频与字幕共用的 `RenditionKey`（用在 `RenditionChoice.Matching` 里）。
         """
     def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
     def __hash__(self) -> builtins.int: ...
-    def __new__(cls, *, index: builtins.int, group: builtins.str, name: typing.Optional[builtins.str], language: typing.Optional[builtins.str], default: builtins.bool, separate: builtins.bool, key: AudioKey, channels: typing.Optional[builtins.str] = None, bandwidth: typing.Optional[builtins.int] = None, alternate: builtins.bool = False) -> AudioInfo:
+    def __new__(cls, *, index: builtins.int, group: builtins.str, name: typing.Optional[builtins.str], language: typing.Optional[builtins.str], default: builtins.bool, separate: builtins.bool, key: AudioKey, channels: typing.Optional[builtins.str] = None, bandwidth: typing.Optional[builtins.int] = None, alternate: builtins.bool = False, roles: typing.Optional[collections.abc.Sequence[builtins.str]] = None, codecs: typing.Optional[collections.abc.Sequence[builtins.str]] = None) -> AudioInfo:
         r"""
         各参数即同名属性。
         """
@@ -341,7 +364,7 @@ class AudioKey:
             同一组里稳定 ID 相同的音频里排第几（从 0 起）
             """
         def __new__(cls, *, id: builtins.str, occurrence: builtins.int) -> AudioKey.Stable: ...
-    
+
     @typing.final
     class Attributes(AudioKey):
         r"""
@@ -369,7 +392,7 @@ class AudioKey:
             上面几项完全相同的音频里排第几（从 0 起）
             """
         def __new__(cls, *, group: builtins.str, name: typing.Optional[builtins.str], language: typing.Optional[builtins.str], occurrence: builtins.int) -> AudioKey.Attributes: ...
-    
+
 
 @typing.final
 class Clip:
@@ -407,7 +430,7 @@ class Container:
         """
         __match_args__ = ()
         def __new__(cls) -> Container.Mp4: ...
-    
+
     @typing.final
     class Matroska(Container):
         r"""
@@ -415,7 +438,7 @@ class Container:
         """
         __match_args__ = ()
         def __new__(cls) -> Container.Matroska: ...
-    
+
 
 class Encryption:
     r"""
@@ -429,7 +452,7 @@ class Encryption:
         """
         __match_args__ = ()
         def __new__(cls) -> Encryption.SampleAes: ...
-    
+
     @typing.final
     class Drm(Encryption):
         r"""
@@ -442,7 +465,7 @@ class Encryption:
             HLS 的 KEYFORMAT 属性，DASH 的 DRM 系统标识（schemeIdUri）
             """
         def __new__(cls, keyformat: builtins.str) -> Encryption.Drm: ...
-    
+
     @typing.final
     class Method(Encryption):
         r"""
@@ -455,7 +478,7 @@ class Encryption:
             METHOD 属性
             """
         def __new__(cls, name: builtins.str) -> Encryption.Method: ...
-    
+
 
 @typing.final
 class Engine:
@@ -465,7 +488,7 @@ class Engine:
     程里使用：fork 出的子进程要另建，不占着 fork 时正在运行的任务所用的任务目录；macOS 上导入本库之后 fork 出的子进程不
     能使用本库（系统框架在 fork 之后不可用），开始操作时抛 `RuntimeError`，要用 multiprocessing 的 spawn 方式。在 atexit
     处理里第一次导入本库时，退出前不会关闭运行时，那样开始的任务要在处理返回前等它结束。
-    
+
     `max_requests`：所有点播任务合计同时在途的 key、分片与 init 段请求数，至少 1，默认为每个任务默认并发的四倍；所有直播
     任务的 key 与分片另有同样大小的一份，不与点播共用（直播排在大批下载之后时分片会滑出窗口）。播放列表与刷新时拉的 init
     段（连同它的 key）不占名额（每条轨同时最多一个；同一个 key 正被分片的请求拉取时，等那次请求，它占着名额）。
@@ -481,12 +504,12 @@ class Engine:
         要用户处理：原处是别的东西而没放回的旧输出各一项；收拾不了的（盘读不到或收拾出错），`unsettled` 为默认的
         `Unsettled.Fail()` 时报错，为 `Unsettled.Report()` 时记下；任务目录没删干净（里面有不是本库写的文件，或
         删除出错）时一项 `LeftoverKind.WorkDir`。目录不存在时什么也不做。
-        
+
         分几步做：收拾输出、删各轨的分片、删记录与目录本身。协程被取消时做完进行中的一步就停下、放开任务目录的锁，再抛出
         `CancelledError`：随后用这个目录不会遇到它还被占着，记录还在，再放弃即可接着做、照样返回留下的东西；取消落在最后
         一步进行中时放弃照常做完，这次不返回留下的东西（写了一半的临时输出与没能放回的旧输出以 `hsdl-` 开头，留在输出
         旁），取消送到时放弃已做完的照常返回。开始之前就被取消的直接抛出，什么也不做。
-        
+
         路径为空或不合要求时抛 `InvalidInputError`。任务目录正被任务使用时抛 `WorkDirError`
         （`WorkDirProblem.Locked`），不是本库的任务目录时为 `WorkDirProblem.NotEmpty`。记录是本库读不了的格式版本写的
         （`UnsupportedVersion`）或无法解析（`Corrupt`）时什么也不动：不知道它记着什么就不收拾，可用写下它的版本
@@ -496,10 +519,10 @@ class Engine:
     def set_speed_limit(self, limit: typing.Optional[builtins.int]) -> None:
         r"""
         所有任务合计的下载速度上限，字节每秒，至少 1；None（默认）不限。随时可改，对在途的请求立即生效。
-        
+
         限的是点播的分片；任务另有自己的上限时（`JobRequest.speed_limit`）两个都满足。播放列表、key 与 init 段计入速度但
         不等。直播的分片也不等，由其他任务让出速度：等久了会滑出窗口、永久缺失。直播的码率超过上限时其他任务几乎停下。
-        
+
         限得低时新发的请求会少于任务的并发数（每个任务至少一个），让每个连接的速度不低到被服务器断开。已在传的连接不减，
         每个至少半分钟读一次，所以突然调低后的一段时间里速度会超过上限。
         """
@@ -541,7 +564,7 @@ class FetchErrorKind:
             请求失败的原因
             """
         def __new__(cls, kind: HttpErrorKind) -> FetchErrorKind.Http: ...
-    
+
     @typing.final
     class Incomplete(FetchErrorKind):
         r"""
@@ -549,7 +572,7 @@ class FetchErrorKind:
         """
         __match_args__ = ()
         def __new__(cls) -> FetchErrorKind.Incomplete: ...
-    
+
     @typing.final
     class Rejected(FetchErrorKind):
         r"""
@@ -562,7 +585,7 @@ class FetchErrorKind:
             校验不过的原因
             """
         def __new__(cls, reason: IntegrityFailure) -> FetchErrorKind.Rejected: ...
-    
+
 
 class FetchFailure:
     r"""
@@ -581,7 +604,7 @@ class FetchFailure:
             失败的请求
             """
         def __new__(cls, failure: HttpFailure) -> FetchFailure.Http: ...
-    
+
     @typing.final
     class Incomplete(FetchFailure):
         r"""
@@ -589,7 +612,7 @@ class FetchFailure:
         """
         __match_args__ = ()
         def __new__(cls) -> FetchFailure.Incomplete: ...
-    
+
     @typing.final
     class Rejected(FetchFailure):
         r"""
@@ -602,7 +625,7 @@ class FetchFailure:
             校验不过的原因
             """
         def __new__(cls, reason: IntegrityFailure) -> FetchFailure.Rejected: ...
-    
+
 
 @typing.final
 class FileCount:
@@ -677,7 +700,7 @@ class HlsUnsupported:
             第几条轨
             """
         def __new__(cls, track: builtins.int) -> HlsUnsupported.MixedInit: ...
-    
+
     @typing.final
     class BandwidthUnknown(HlsUnsupported):
         r"""
@@ -686,7 +709,7 @@ class HlsUnsupported:
         """
         __match_args__ = ()
         def __new__(cls) -> HlsUnsupported.BandwidthUnknown: ...
-    
+
     @typing.final
     class FormatChangedInGroup(HlsUnsupported):
         r"""
@@ -705,7 +728,7 @@ class HlsUnsupported:
             第几条轨
             """
         def __new__(cls, *, group: builtins.int, track: builtins.int) -> HlsUnsupported.FormatChangedInGroup: ...
-    
+
 
 @typing.final
 class HlsUnsupportedError(RequestError):
@@ -760,7 +783,7 @@ class HookKind:
         """
         __match_args__ = ()
         def __new__(cls) -> HookKind.Playlist: ...
-    
+
     @typing.final
     class Request(HookKind):
         r"""
@@ -768,7 +791,7 @@ class HookKind:
         """
         __match_args__ = ()
         def __new__(cls) -> HookKind.Request: ...
-    
+
     @typing.final
     class Key(HookKind):
         r"""
@@ -776,7 +799,7 @@ class HookKind:
         """
         __match_args__ = ()
         def __new__(cls) -> HookKind.Key: ...
-    
+
     @typing.final
     class Init(HookKind):
         r"""
@@ -784,7 +807,7 @@ class HookKind:
         """
         __match_args__ = ()
         def __new__(cls) -> HookKind.Init: ...
-    
+
     @typing.final
     class Segment(HookKind):
         r"""
@@ -792,7 +815,7 @@ class HookKind:
         """
         __match_args__ = ()
         def __new__(cls) -> HookKind.Segment: ...
-    
+
 
 class Hooks:
     r"""
@@ -800,7 +823,7 @@ class Hooks:
     （不在事件循环里），同一个对象的回调会在多个线程上同时被调用（同时下载的分片各占一个线程），有状态的回调要自己
     加锁。回调出错使任务失败、不重试（见 `HookError`）。取消不会打断正在执行的回调，任务等它返回后才结束；解释器
     退出时也等它返回，所以回调里的网络请求要设超时。
-    
+
     每次调用都在新的 Python 线程状态里：`threading.local` 与 `contextvars` 里存的东西不留到下一次调用，要跨调用复用
     （如每线程一个 HTTP 会话）就存在对象上并自己加锁。回调持着 GIL 时事件循环与其他回调都要等，耗时的计算放进放开
     GIL 的调用里。`Job` 持有任务所用的回调对象，回调对象可以引用它的 `Job`（如在回调里调用 `Job.stop`）：两者不再被
@@ -845,7 +868,7 @@ class Hooks:
 class HsM3u8Error(builtins.Exception):
     r"""
     本库所有异常的基类。`str(异常)` 是完整说明（地址只显示到路径，不含查询串与凭据）。
-    
+
     各异常类都能构造（如在测试里模拟失败）：说明按位置给出，其余按关键字，本类的属性可省略；Python 里继承它们时，
     子类须保持这个构造签名，构造与 pickle 都按它调用。可以 pickle 与 copy，只保证同一版本之间。
     """
@@ -942,7 +965,7 @@ class HttpErrorKind:
             HTTP 状态码
             """
         def __new__(cls, code: builtins.int) -> HttpErrorKind.Status: ...
-    
+
     @typing.final
     class RangeIgnored(HttpErrorKind):
         r"""
@@ -955,7 +978,7 @@ class HttpErrorKind:
             HTTP 状态码
             """
         def __new__(cls, code: builtins.int) -> HttpErrorKind.RangeIgnored: ...
-    
+
     @typing.final
     class RangeMismatch(HttpErrorKind):
         r"""
@@ -968,7 +991,7 @@ class HttpErrorKind:
             收到的 Content-Range；没有时为 None
             """
         def __new__(cls, content_range: typing.Optional[builtins.str]) -> HttpErrorKind.RangeMismatch: ...
-    
+
     @typing.final
     class Timeout(HttpErrorKind):
         r"""
@@ -976,7 +999,7 @@ class HttpErrorKind:
         """
         __match_args__ = ()
         def __new__(cls) -> HttpErrorKind.Timeout: ...
-    
+
     @typing.final
     class Certificate(HttpErrorKind):
         r"""
@@ -989,7 +1012,7 @@ class HttpErrorKind:
             说明
             """
         def __new__(cls, detail: builtins.str) -> HttpErrorKind.Certificate: ...
-    
+
     @typing.final
     class Redirect(HttpErrorKind):
         r"""
@@ -1002,7 +1025,7 @@ class HttpErrorKind:
             说明
             """
         def __new__(cls, detail: builtins.str) -> HttpErrorKind.Redirect: ...
-    
+
     @typing.final
     class Connect(HttpErrorKind):
         r"""
@@ -1015,7 +1038,7 @@ class HttpErrorKind:
             说明
             """
         def __new__(cls, detail: builtins.str) -> HttpErrorKind.Connect: ...
-    
+
     @typing.final
     class Proxy(HttpErrorKind):
         r"""
@@ -1029,7 +1052,7 @@ class HttpErrorKind:
             说明
             """
         def __new__(cls, detail: builtins.str) -> HttpErrorKind.Proxy: ...
-    
+
     @typing.final
     class InvalidRequest(HttpErrorKind):
         r"""
@@ -1042,7 +1065,7 @@ class HttpErrorKind:
             说明
             """
         def __new__(cls, detail: builtins.str) -> HttpErrorKind.InvalidRequest: ...
-    
+
     @typing.final
     class Transport(HttpErrorKind):
         r"""
@@ -1055,7 +1078,7 @@ class HttpErrorKind:
             说明
             """
         def __new__(cls, detail: builtins.str) -> HttpErrorKind.Transport: ...
-    
+
 
 @typing.final
 class HttpFailure:
@@ -1099,7 +1122,7 @@ class HttpOptions:
         机）即被替换，路径或域不同的与它并存、一同发出（不带 Path 的路径为请求地址所在的目录）。Authorization 只附加到与
         来源地址协议、主机、端口都相同的请求，按 `Hooks.on_request` 改写之前的地址判断：回调把地址改到别的源时由它去掉。
         其余的发往所有地址。跟随重定向时照样带上，跳到别的主机（或端口、协议）时去掉 Authorization。
-        
+
         经 `Hooks.on_request` 回调改后仍没有 User-Agent 的请求，按本机平台的桌面版 Chrome 补没给的：User-Agent、
         Accept-Language（系统的首选语言，读不出时为 `en-US,en;q=0.9`），https 地址另补 Sec-CH-UA、Sec-CH-UA-Mobile、
         Sec-CH-UA-Platform；Accept 为 `*/*`。有 User-Agent 时一个都不补
@@ -1195,7 +1218,7 @@ class IntegrityFailure:
         """
         __match_args__ = ()
         def __new__(cls) -> IntegrityFailure.Padding: ...
-    
+
     @typing.final
     class CipherLength(IntegrityFailure):
         r"""
@@ -1209,7 +1232,7 @@ class IntegrityFailure:
             密文字节数
             """
         def __new__(cls, length: builtins.int) -> IntegrityFailure.CipherLength: ...
-    
+
     @typing.final
     class RangeLength(IntegrityFailure):
         r"""
@@ -1227,7 +1250,7 @@ class IntegrityFailure:
             读到的字节数：超出 `expected` 时读到即停，响应体可能更长
             """
         def __new__(cls, *, expected: builtins.int, found: builtins.int) -> IntegrityFailure.RangeLength: ...
-    
+
     @typing.final
     class UnrecognizedSegment(IntegrityFailure):
         r"""
@@ -1240,7 +1263,7 @@ class IntegrityFailure:
             开头几个字节的十六进制
             """
         def __new__(cls, head: builtins.str) -> IntegrityFailure.UnrecognizedSegment: ...
-    
+
     @typing.final
     class NotFmp4(IntegrityFailure):
         r"""
@@ -1253,7 +1276,7 @@ class IntegrityFailure:
             开头几个字节的十六进制
             """
         def __new__(cls, head: builtins.str) -> IntegrityFailure.NotFmp4: ...
-    
+
     @typing.final
     class Fmp4BoxTooSmall(IntegrityFailure):
         r"""
@@ -1271,7 +1294,7 @@ class IntegrityFailure:
             长度字段的值，字节
             """
         def __new__(cls, *, at: builtins.int, size: builtins.int) -> IntegrityFailure.Fmp4BoxTooSmall: ...
-    
+
     @typing.final
     class Fmp4TrailingBytes(IntegrityFailure):
         r"""
@@ -1291,7 +1314,7 @@ class IntegrityFailure:
             多出的字节数
             """
         def __new__(cls, *, at: builtins.int, len: builtins.int) -> IntegrityFailure.Fmp4TrailingBytes: ...
-    
+
     @typing.final
     class Fmp4Malformed(IntegrityFailure):
         r"""
@@ -1304,7 +1327,7 @@ class IntegrityFailure:
             这个 box 的起点，字节
             """
         def __new__(cls, at: builtins.int) -> IntegrityFailure.Fmp4Malformed: ...
-    
+
     @typing.final
     class Fmp4OpenBoxTooLarge(IntegrityFailure):
         r"""
@@ -1322,7 +1345,7 @@ class IntegrityFailure:
             这个 box 的实际字节数
             """
         def __new__(cls, *, at: builtins.int, size: builtins.int) -> IntegrityFailure.Fmp4OpenBoxTooLarge: ...
-    
+
     @typing.final
     class NotWebVtt(IntegrityFailure):
         r"""
@@ -1335,7 +1358,7 @@ class IntegrityFailure:
             不是的原因
             """
         def __new__(cls, detail: builtins.str) -> IntegrityFailure.NotWebVtt: ...
-    
+
 
 @typing.final
 class InvalidInputError(RequestError):
@@ -1489,7 +1512,7 @@ class JobType:
         """
         __match_args__ = ()
         def __new__(cls) -> JobType.Vod: ...
-    
+
     @typing.final
     class Live(JobType):
         r"""
@@ -1497,7 +1520,7 @@ class JobType:
         """
         __match_args__ = ()
         def __new__(cls) -> JobType.Live: ...
-    
+
     @typing.final
     class File(JobType):
         r"""
@@ -1505,7 +1528,7 @@ class JobType:
         """
         __match_args__ = ()
         def __new__(cls) -> JobType.File: ...
-    
+
 
 @typing.final
 class KeyLengthError(SourceError):
@@ -1599,7 +1622,7 @@ class LeftoverKind:
         """
         __match_args__ = ()
         def __new__(cls) -> LeftoverKind.Removable: ...
-    
+
     @typing.final
     class Displaced(LeftoverKind):
         r"""
@@ -1614,7 +1637,7 @@ class LeftoverKind:
             原来的路径
             """
         def __new__(cls, target: builtins.str | os.PathLike[str]) -> LeftoverKind.Displaced: ...
-    
+
     @typing.final
     class Installed(LeftoverKind):
         r"""
@@ -1622,7 +1645,7 @@ class LeftoverKind:
         """
         __match_args__ = ()
         def __new__(cls) -> LeftoverKind.Installed: ...
-    
+
     @typing.final
     class WorkDir(LeftoverKind):
         r"""
@@ -1631,7 +1654,7 @@ class LeftoverKind:
         """
         __match_args__ = ()
         def __new__(cls) -> LeftoverKind.WorkDir: ...
-    
+
 
 class LiveEnd:
     r"""
@@ -1645,7 +1668,7 @@ class LiveEnd:
         """
         __match_args__ = ()
         def __new__(cls) -> LiveEnd.EndList: ...
-    
+
     @typing.final
     class Stopped(LiveEnd):
         r"""
@@ -1653,7 +1676,7 @@ class LiveEnd:
         """
         __match_args__ = ()
         def __new__(cls) -> LiveEnd.Stopped: ...
-    
+
     @typing.final
     class DurationReached(LiveEnd):
         r"""
@@ -1661,7 +1684,7 @@ class LiveEnd:
         """
         __match_args__ = ()
         def __new__(cls) -> LiveEnd.DurationReached: ...
-    
+
     @typing.final
     class Stalled(LiveEnd):
         r"""
@@ -1679,7 +1702,7 @@ class LiveEnd:
             看起来已结束的原因
             """
         def __new__(cls, *, track: builtins.int, cause: StallCause) -> LiveEnd.Stalled: ...
-    
+
     @typing.final
     class Broken(LiveEnd):
         r"""
@@ -1699,7 +1722,7 @@ class LiveEnd:
             接不上的方式
             """
         def __new__(cls, *, track: builtins.int, cause: SourceBreak) -> LiveEnd.Broken: ...
-    
+
 
 @typing.final
 class LiveNotEnabledError(RequestError):
@@ -1720,22 +1743,22 @@ class LiveNotEnabledError(RequestError):
 class LiveOptions:
     r"""
     直播的录制方式。
-    
+
     录制从当前播放列表里的分片开始（从哪个起见 `from_end`），按 RFC 8216 6.3.4 的节奏刷新，直到所有轨出现
     EXT-X-ENDLIST、调用 `Job.stop`、各轨都录满 `max_duration`、任一轨停滞，或录的不止一条轨时某条轨的播放列表前后接
     不上（序号回退、同一序号换了分片；只录一条轨时另起会话接着录，见 `NewSession`）。结束后把已拉到的播放列表处理
     完、已列出的分片下完再合并，结束原因见 `LiveEnd`。
-    
+
     停滞：任一轨持续 `stall_timeout` 没有录到新分片（有分片还在排队或下载时不算；一份播放列表列出的新分片全是来源标
     了 EXT-X-GAP 的也不算：直播还在，只是这段没有内容）。结论依据那之后各轨的刷新结果（请求在途的，察觉停滞后再等一
     个目标时长；服务器要求等待的照它的意思等，要等过察觉停滞后一个目标时长的以那次失败为据），进程被挂起醒来时不凭挂
     起前的情况下结论：这条轨的播放列表不再出新分片或已被删除（404/410），且其他轨也不再出，视为直播已结束，照常合
     并；有轨刷新失败或一直不返回，这条轨仍在出新分片却一个都下载不成功，或只有这条轨不再出新分片，任务失败
     （`LiveStalledError`），任务目录保留，可稍后续录。
-    
+
     窗口已滑过、来源标了 EXT-X-GAP 或取不到（404/410、重试后仍失败的临时故障）的分片记为缺失（见 `Output.missed`），
     录制继续。其他失败（如 403、key 失败、校验失败）使任务失败。
-    
+
     续录：任务中断后用同样的请求再次运行。至少一条轨当前的窗口与之前录到的接得上（重叠的分片重新下载后内容相同；已录
     满、这次不录的轨同样核对），且没有一条轨内容不同时，接着录：补上窗口内之前没录完的分片，时间线连续，之前没录到的
     轨从窗口起点并入；否则另起一段，与之前的首尾相接（中断期间的内容不在输出中），之前录过的分片不重录，另起的一段里
@@ -1841,7 +1864,7 @@ class Malformed:
         """
         __match_args__ = ()
         def __new__(cls) -> Malformed.Empty: ...
-    
+
     @typing.final
     class NotAPlaylist(Malformed):
         r"""
@@ -1849,7 +1872,7 @@ class Malformed:
         """
         __match_args__ = ()
         def __new__(cls) -> Malformed.NotAPlaylist: ...
-    
+
     @typing.final
     class NotUtf8(Malformed):
         r"""
@@ -1857,7 +1880,7 @@ class Malformed:
         """
         __match_args__ = ()
         def __new__(cls) -> Malformed.NotUtf8: ...
-    
+
     @typing.final
     class Mixed(Malformed):
         r"""
@@ -1865,7 +1888,7 @@ class Malformed:
         """
         __match_args__ = ()
         def __new__(cls) -> Malformed.Mixed: ...
-    
+
     @typing.final
     class Syntax(Malformed):
         r"""
@@ -1883,13 +1906,23 @@ class Malformed:
             错在哪里
             """
         def __new__(cls, *, line: builtins.int, detail: builtins.str) -> Malformed.Syntax: ...
-    
+
 
 @typing.final
 class MasterInfo:
     r"""
     主播放列表里可选的轨与选中的轨。
     """
+    @property
+    def periods(self) -> builtins.tuple[PeriodInfo, ...]:
+        r"""
+        按播放顺序保留的 DASH Period，HLS 为空
+        """
+    @property
+    def embedded_audio(self) -> builtins.tuple[builtins.int, ...]:
+        r"""
+        选中的无独立地址的音频声明序号
+        """
     @property
     def variants(self) -> builtins.tuple[VariantInfo, ...]:
         r"""
@@ -1913,7 +1946,7 @@ class MasterInfo:
     def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
     def __hash__(self) -> builtins.int: ...
     def __repr__(self) -> builtins.str: ...
-    def __new__(cls, *, variants: collections.abc.Sequence[VariantInfo], audio: collections.abc.Sequence[AudioInfo], selected: Selected, subtitles: typing.Optional[collections.abc.Sequence[SubtitleInfo]] = None) -> MasterInfo:
+    def __new__(cls, *, variants: collections.abc.Sequence[VariantInfo], audio: collections.abc.Sequence[AudioInfo], selected: Selected, subtitles: typing.Optional[collections.abc.Sequence[SubtitleInfo]] = None, periods: typing.Optional[collections.abc.Sequence[PeriodInfo]] = None, embedded_audio: typing.Optional[collections.abc.Sequence[builtins.int]] = None) -> MasterInfo:
         r"""
         各参数即同名属性；`subtitles` 为 None 时为空。
         """
@@ -1931,7 +1964,7 @@ class MediaReport:
     @property
     def unused(self) -> builtins.tuple[UnusedStream, ...]:
         r"""
-        输入里没进输出的音视频流：一条轨里要取的那类流有几路时（如 TS 里带几种语言的音频），第一路之后的。同一条轨
+        输入里没进输出的音视频流：一条轨里要取的那类流有几路时（如 TS 里带几种语言的音频），未选中的。同一条轨
         各组里同一路只列第一次出现的；没要的那类流（如只要视频时变体里混着的音频）不列
         """
     @property
@@ -1987,7 +2020,7 @@ class MissReason:
         """
         __match_args__ = ()
         def __new__(cls) -> MissReason.Expired: ...
-    
+
     @typing.final
     class Failed(MissReason):
         r"""
@@ -2000,7 +2033,7 @@ class MissReason:
             取不到的原因
             """
         def __new__(cls, cause: FetchErrorKind) -> MissReason.Failed: ...
-    
+
     @typing.final
     class InitFailed(MissReason):
         r"""
@@ -2013,7 +2046,7 @@ class MissReason:
             取不到的原因
             """
         def __new__(cls, cause: FetchErrorKind) -> MissReason.InitFailed: ...
-    
+
     @typing.final
     class Unmergeable(MissReason):
         r"""
@@ -2022,7 +2055,7 @@ class MissReason:
         """
         __match_args__ = ()
         def __new__(cls) -> MissReason.Unmergeable: ...
-    
+
     @typing.final
     class Gap(MissReason):
         r"""
@@ -2030,7 +2063,7 @@ class MissReason:
         """
         __match_args__ = ()
         def __new__(cls) -> MissReason.Gap: ...
-    
+
     @typing.final
     class Unknown(MissReason):
         r"""
@@ -2038,7 +2071,7 @@ class MissReason:
         """
         __match_args__ = ()
         def __new__(cls) -> MissReason.Unknown: ...
-    
+
     @typing.final
     class NoMatchingDiscontinuity(MissReason):
         r"""
@@ -2047,7 +2080,7 @@ class MissReason:
         """
         __match_args__ = ()
         def __new__(cls) -> MissReason.NoMatchingDiscontinuity: ...
-    
+
 
 @typing.final
 class Missed:
@@ -2149,7 +2182,7 @@ class Mp4Unsupported:
             FFmpeg 的编码名
             """
         def __new__(cls, *, group: builtins.int, track: builtins.int, kind: StreamKind, codec: builtins.str) -> Mp4Unsupported.Codec: ...
-    
+
     @typing.final
     class Mp3SampleRate(Mp4Unsupported):
         r"""
@@ -2172,7 +2205,7 @@ class Mp4Unsupported:
             Hz
             """
         def __new__(cls, *, group: builtins.int, track: builtins.int, sample_rate: builtins.int) -> Mp4Unsupported.Mp3SampleRate: ...
-    
+
     @typing.final
     class ParamsUnknown(Mp4Unsupported):
         r"""
@@ -2197,11 +2230,11 @@ class Mp4Unsupported:
             流的种类
             """
         def __new__(cls, *, group: builtins.int, track: builtins.int, kind: StreamKind) -> Mp4Unsupported.ParamsUnknown: ...
-    
+
     @typing.final
     class LayoutChanged(Mp4Unsupported):
         r"""
-        流的种类与第 0 组不同
+        流的种类、数量或音频语言与第 0 组不同
         """
         __match_args__ = ("group", "track",)
         @property
@@ -2215,7 +2248,7 @@ class Mp4Unsupported:
             第几条轨
             """
         def __new__(cls, *, group: builtins.int, track: builtins.int) -> Mp4Unsupported.LayoutChanged: ...
-    
+
     @typing.final
     class ParamsChanged(Mp4Unsupported):
         r"""
@@ -2248,7 +2281,7 @@ class Mp4Unsupported:
             这一组的参数
             """
         def __new__(cls, *, group: builtins.int, track: builtins.int, kind: StreamKind, first: Shape, found: Shape) -> Mp4Unsupported.ParamsChanged: ...
-    
+
     @typing.final
     class ConfigChanged(Mp4Unsupported):
         r"""
@@ -2272,11 +2305,11 @@ class Mp4Unsupported:
             流的种类
             """
         def __new__(cls, *, group: builtins.int, track: builtins.int, kind: StreamKind) -> Mp4Unsupported.ConfigChanged: ...
-    
+
     @typing.final
     class StreamChangedInGroup(Mp4Unsupported):
         r"""
-        TS 的一条轨在这一组里换了要取的那一路的 PID（PMT 更新后原来那路不再列出）
+        TS 的节目表在组内撤掉了所选的 PID，或全选时中途出现了新音频流
         """
         __match_args__ = ("group", "track", "kind",)
         @property
@@ -2295,7 +2328,7 @@ class Mp4Unsupported:
             流的种类
             """
         def __new__(cls, *, group: builtins.int, track: builtins.int, kind: StreamKind) -> Mp4Unsupported.StreamChangedInGroup: ...
-    
+
     @typing.final
     class ParamsChangedInGroup(Mp4Unsupported):
         r"""
@@ -2318,7 +2351,7 @@ class Mp4Unsupported:
             流的种类
             """
         def __new__(cls, *, group: builtins.int, track: builtins.int, kind: StreamKind) -> Mp4Unsupported.ParamsChangedInGroup: ...
-    
+
     @typing.final
     class FormatChangedInGroup(Mp4Unsupported):
         r"""
@@ -2336,7 +2369,7 @@ class Mp4Unsupported:
             第几条轨
             """
         def __new__(cls, *, group: builtins.int, track: builtins.int) -> Mp4Unsupported.FormatChangedInGroup: ...
-    
+
     @typing.final
     class Eac3ShortFrames(Mp4Unsupported):
         r"""
@@ -2354,7 +2387,7 @@ class Mp4Unsupported:
             第几条轨
             """
         def __new__(cls, *, group: builtins.int, track: builtins.int) -> Mp4Unsupported.Eac3ShortFrames: ...
-    
+
     @typing.final
     class Eac3Substreams(Mp4Unsupported):
         r"""
@@ -2372,7 +2405,7 @@ class Mp4Unsupported:
             第几条轨
             """
         def __new__(cls, *, group: builtins.int, track: builtins.int) -> Mp4Unsupported.Eac3Substreams: ...
-    
+
     @typing.final
     class DtsNotIncreasing(Mp4Unsupported):
         r"""
@@ -2396,7 +2429,7 @@ class Mp4Unsupported:
             流的种类
             """
         def __new__(cls, *, group: builtins.int, track: builtins.int, kind: StreamKind) -> Mp4Unsupported.DtsNotIncreasing: ...
-    
+
     @typing.final
     class TimestampJump(Mp4Unsupported):
         r"""
@@ -2431,7 +2464,7 @@ class Mp4Unsupported:
             空档至少多长：与全组已写出的最大时间戳之差，减去这条轨上一个包所在的片与其间各片声明的时长
             """
         def __new__(cls, *, group: builtins.int, track: builtins.int, kind: StreamKind, segment: builtins.int, jump: datetime.timedelta) -> Mp4Unsupported.TimestampJump: ...
-    
+
     @typing.final
     class NoKeyframe(Mp4Unsupported):
         r"""
@@ -2450,7 +2483,7 @@ class Mp4Unsupported:
             第几条轨
             """
         def __new__(cls, *, group: builtins.int, track: builtins.int) -> Mp4Unsupported.NoKeyframe: ...
-    
+
     @typing.final
     class UntimedPackedAudio(Mp4Unsupported):
         r"""
@@ -2468,7 +2501,7 @@ class Mp4Unsupported:
             第几条轨
             """
         def __new__(cls, *, group: builtins.int, track: builtins.int) -> Mp4Unsupported.UntimedPackedAudio: ...
-    
+
     @typing.final
     class NoStreams(Mp4Unsupported):
         r"""
@@ -2476,7 +2509,7 @@ class Mp4Unsupported:
         """
         __match_args__ = ()
         def __new__(cls) -> Mp4Unsupported.NoStreams: ...
-    
+
     @typing.final
     class SubtitleTooLong(Mp4Unsupported):
         r"""
@@ -2499,7 +2532,7 @@ class Mp4Unsupported:
             超出上限的样本的字节数
             """
         def __new__(cls, *, group: builtins.int, track: builtins.int, bytes: builtins.int) -> Mp4Unsupported.SubtitleTooLong: ...
-    
+
 
 @typing.final
 class Mp4UnsupportedError(RequestError):
@@ -2741,6 +2774,34 @@ class OutputOptions:
         """
 
 @typing.final
+class PeriodInfo:
+    r"""
+    筛选后保留的 DASH Period，序号取自原 MPD，从 0 起。
+    """
+    @property
+    def index(self) -> builtins.int:
+        r"""
+        原 MPD 的 Period 序号，从 0 起
+        """
+    @property
+    def id(self) -> typing.Optional[builtins.str]:
+        r"""
+        Period 的 id 属性，未声明时为 None
+        """
+    @property
+    def duration(self) -> typing.Optional[datetime.timedelta]:
+        r"""
+        从 MPD 得到的时长，无法确定时为 None
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __hash__(self) -> builtins.int: ...
+    def __new__(cls, *, index: builtins.int, id: typing.Optional[builtins.str], duration: typing.Optional[datetime.timedelta]) -> PeriodInfo:
+        r"""
+        各参数即同名属性。
+        """
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
 class PlaylistError(SourceError):
     r"""
     内容不是合法的播放列表；用了不支持的加密是 `SourceUnsupportedError`，结尾截断的是 `IncompleteError`。
@@ -2780,7 +2841,7 @@ class Preference:
         选哪个变体
         """
     @property
-    def audio(self) -> AudioChoice.Default | AudioChoice.Language | AudioChoice.Index | AudioChoice.Matching | AudioChoice.Off | AudioChoice.All | AudioChoice.PreferLanguages | AudioChoice.PreferFirstLanguage | AudioChoice.These:
+    def audio(self) -> AudioChoice.Default | AudioChoice.Language | AudioChoice.Index | AudioChoice.Matching | AudioChoice.Off | AudioChoice.Muxed | AudioChoice.All | AudioChoice.PreferLanguages | AudioChoice.PreferFirstLanguage | AudioChoice.These:
         r"""
         取哪些音频
         """
@@ -2922,7 +2983,7 @@ class Proxy:
         """
         __match_args__ = ()
         def __new__(cls) -> Proxy.System: ...
-    
+
     @typing.final
     class Direct(Proxy):
         r"""
@@ -2930,7 +2991,7 @@ class Proxy:
         """
         __match_args__ = ()
         def __new__(cls) -> Proxy.Direct: ...
-    
+
     @typing.final
     class Url(Proxy):
         r"""
@@ -2944,7 +3005,7 @@ class Proxy:
             `InvalidInputError`）；读到的是解析后的规范写法，可能与传入的不同；`repr` 只显示到路径，不含用户名与口令
             """
         def __new__(cls, url: builtins.str) -> Proxy.Url: ...
-    
+
 
 class Purpose:
     r"""
@@ -2958,7 +3019,7 @@ class Purpose:
         """
         __match_args__ = ()
         def __new__(cls) -> Purpose.Playlist: ...
-    
+
     @typing.final
     class Key(Purpose):
         r"""
@@ -2966,7 +3027,7 @@ class Purpose:
         """
         __match_args__ = ()
         def __new__(cls) -> Purpose.Key: ...
-    
+
     @typing.final
     class Init(Purpose):
         r"""
@@ -2974,7 +3035,7 @@ class Purpose:
         """
         __match_args__ = ()
         def __new__(cls) -> Purpose.Init: ...
-    
+
     @typing.final
     class Segment(Purpose):
         r"""
@@ -2982,7 +3043,7 @@ class Purpose:
         """
         __match_args__ = ()
         def __new__(cls) -> Purpose.Segment: ...
-    
+
 
 @typing.final
 class RefreshCause:
@@ -3029,7 +3090,7 @@ class RefreshReason:
             失败的请求
             """
         def __new__(cls, failure: HttpFailure) -> RefreshReason.Http: ...
-    
+
     @typing.final
     class Empty(RefreshReason):
         r"""
@@ -3037,7 +3098,7 @@ class RefreshReason:
         """
         __match_args__ = ()
         def __new__(cls) -> RefreshReason.Empty: ...
-    
+
     @typing.final
     class Truncated(RefreshReason):
         r"""
@@ -3045,7 +3106,7 @@ class RefreshReason:
         """
         __match_args__ = ()
         def __new__(cls) -> RefreshReason.Truncated: ...
-    
+
     @typing.final
     class Syntax(RefreshReason):
         r"""
@@ -3063,7 +3124,7 @@ class RefreshReason:
             错在哪里
             """
         def __new__(cls, *, line: builtins.int, detail: builtins.str) -> RefreshReason.Syntax: ...
-    
+
     @typing.final
     class NotAPlaylist(RefreshReason):
         r"""
@@ -3072,7 +3133,7 @@ class RefreshReason:
         """
         __match_args__ = ()
         def __new__(cls) -> RefreshReason.NotAPlaylist: ...
-    
+
 
 @typing.final
 class RemuxError(HsM3u8Error):
@@ -3107,7 +3168,7 @@ class RenditionChoice:
             语言，如 `en`、`zh-Hans`
             """
         def __new__(cls, language: builtins.str) -> RenditionChoice.Language: ...
-    
+
     @typing.final
     class Index(RenditionChoice):
         r"""
@@ -3122,7 +3183,7 @@ class RenditionChoice:
             下标
             """
         def __new__(cls, index: builtins.int) -> RenditionChoice.Index: ...
-    
+
     @typing.final
     class Matching(RenditionChoice):
         r"""
@@ -3135,7 +3196,7 @@ class RenditionChoice:
             身份
             """
         def __new__(cls, key: RenditionKey) -> RenditionChoice.Matching: ...
-    
+
 
 class RenditionKey:
     r"""
@@ -3160,7 +3221,7 @@ class RenditionKey:
             同一组里稳定 ID 相同的里排第几（从 0 起）
             """
         def __new__(cls, *, id: builtins.str, occurrence: builtins.int) -> RenditionKey.Stable: ...
-    
+
     @typing.final
     class Attributes(RenditionKey):
         r"""
@@ -3188,7 +3249,7 @@ class RenditionKey:
             上面几项完全相同的里排第几（从 0 起）
             """
         def __new__(cls, *, group: builtins.str, name: typing.Optional[builtins.str], language: typing.Optional[builtins.str], occurrence: builtins.int) -> RenditionKey.Attributes: ...
-    
+
 
 class RenditionKind:
     r"""
@@ -3202,7 +3263,7 @@ class RenditionKind:
         """
         __match_args__ = ()
         def __new__(cls) -> RenditionKind.Audio: ...
-    
+
     @typing.final
     class Subtitle(RenditionKind):
         r"""
@@ -3210,7 +3271,7 @@ class RenditionKind:
         """
         __match_args__ = ()
         def __new__(cls) -> RenditionKind.Subtitle: ...
-    
+
 
 class RequestError(HsM3u8Error):
     r"""
@@ -3441,7 +3502,7 @@ class SelectError(RequestError):
     选轨偏好与来源不符。
     """
     @property
-    def reason(self) -> SelectFailure.NoVariants | SelectFailure.VariantIndexOutOfRange | SelectFailure.VariantNotFound | SelectFailure.AudioLanguageNotFound | SelectFailure.AudioIndexOutOfRange | SelectFailure.AudioNotFound | SelectFailure.NotVariantAudio | SelectFailure.SubtitleLanguageNotFound | SelectFailure.SubtitleIndexOutOfRange | SelectFailure.SubtitleNotFound | SelectFailure.NotVariantSubtitle | SelectFailure.NoSubtitleGroup | SelectFailure.Duplicate | SelectFailure.SubtitleWithoutUri:
+    def reason(self) -> SelectFailure.Unmatched | SelectFailure.NoVariants | SelectFailure.VariantIndexOutOfRange | SelectFailure.VariantNotFound | SelectFailure.AudioLanguageNotFound | SelectFailure.AudioIndexOutOfRange | SelectFailure.AudioNotFound | SelectFailure.NotVariantAudio | SelectFailure.SubtitleLanguageNotFound | SelectFailure.SubtitleIndexOutOfRange | SelectFailure.SubtitleNotFound | SelectFailure.NotVariantSubtitle | SelectFailure.NoSubtitleGroup | SelectFailure.Duplicate | SelectFailure.SubtitleWithoutUri:
         r"""
         选不出的原因
         """
@@ -3462,13 +3523,31 @@ class SelectFailure:
     """
     def __repr__(self) -> builtins.str: ...
     @typing.final
+    class Unmatched(SelectFailure):
+        r"""
+        硬条件未命中。候选含清单序号和拒绝原因。
+        """
+        __match_args__ = ("kind", "candidates",)
+        @property
+        def kind(self) -> builtins.str:
+            r"""
+            未匹配的轨道类型、轨道组合或 Period
+            """
+        @property
+        def candidates(self) -> builtins.tuple[builtins.str, ...]:
+            r"""
+            候选属性和被排除的原因。没有候选时说明缺少的声明
+            """
+        def __new__(cls, *, kind: builtins.str, candidates: collections.abc.Sequence[builtins.str]) -> SelectFailure.Unmatched: ...
+
+    @typing.final
     class NoVariants(SelectFailure):
         r"""
         主播放列表里没有变体
         """
         __match_args__ = ()
         def __new__(cls) -> SelectFailure.NoVariants: ...
-    
+
     @typing.final
     class VariantIndexOutOfRange(SelectFailure):
         r"""
@@ -3486,7 +3565,7 @@ class SelectFailure:
             变体个数
             """
         def __new__(cls, *, index: builtins.int, count: builtins.int) -> SelectFailure.VariantIndexOutOfRange: ...
-    
+
     @typing.final
     class VariantNotFound(SelectFailure):
         r"""
@@ -3494,7 +3573,7 @@ class SelectFailure:
         """
         __match_args__ = ()
         def __new__(cls) -> SelectFailure.VariantNotFound: ...
-    
+
     @typing.final
     class AudioLanguageNotFound(SelectFailure):
         r"""
@@ -3517,11 +3596,11 @@ class SelectFailure:
             组里有的语言
             """
         def __new__(cls, *, group: builtins.str, language: builtins.str, available: collections.abc.Sequence[builtins.str]) -> SelectFailure.AudioLanguageNotFound: ...
-    
+
     @typing.final
     class AudioIndexOutOfRange(SelectFailure):
         r"""
-        `AudioChoice.Index` 的下标超出范围
+        `AudioChoice.Index` 或 `AudioChoice.Muxed` 的下标超出范围
         """
         __match_args__ = ("index", "count",)
         @property
@@ -3532,10 +3611,10 @@ class SelectFailure:
         @property
         def count(self) -> builtins.int:
             r"""
-            音频 rendition 的个数
+            按选法数清单里的音频条目或输入里的音频流
             """
         def __new__(cls, *, index: builtins.int, count: builtins.int) -> SelectFailure.AudioIndexOutOfRange: ...
-    
+
     @typing.final
     class AudioNotFound(SelectFailure):
         r"""
@@ -3543,7 +3622,7 @@ class SelectFailure:
         """
         __match_args__ = ()
         def __new__(cls) -> SelectFailure.AudioNotFound: ...
-    
+
     @typing.final
     class NotVariantAudio(SelectFailure):
         r"""
@@ -3561,7 +3640,7 @@ class SelectFailure:
             所选变体引用的音频组；变体没有引用音频组时为 None
             """
         def __new__(cls, *, index: builtins.int, group: typing.Optional[builtins.str]) -> SelectFailure.NotVariantAudio: ...
-    
+
     @typing.final
     class SubtitleLanguageNotFound(SelectFailure):
         r"""
@@ -3584,7 +3663,7 @@ class SelectFailure:
             组里有的语言
             """
         def __new__(cls, *, group: builtins.str, language: builtins.str, available: collections.abc.Sequence[builtins.str]) -> SelectFailure.SubtitleLanguageNotFound: ...
-    
+
     @typing.final
     class SubtitleIndexOutOfRange(SelectFailure):
         r"""
@@ -3602,7 +3681,7 @@ class SelectFailure:
             字幕 rendition 的个数
             """
         def __new__(cls, *, index: builtins.int, count: builtins.int) -> SelectFailure.SubtitleIndexOutOfRange: ...
-    
+
     @typing.final
     class SubtitleNotFound(SelectFailure):
         r"""
@@ -3610,7 +3689,7 @@ class SelectFailure:
         """
         __match_args__ = ()
         def __new__(cls) -> SelectFailure.SubtitleNotFound: ...
-    
+
     @typing.final
     class NotVariantSubtitle(SelectFailure):
         r"""
@@ -3628,7 +3707,7 @@ class SelectFailure:
             所选变体引用的字幕组；变体没有引用字幕组时为 None
             """
         def __new__(cls, *, index: builtins.int, group: typing.Optional[builtins.str]) -> SelectFailure.NotVariantSubtitle: ...
-    
+
     @typing.final
     class NoSubtitleGroup(SelectFailure):
         r"""
@@ -3636,7 +3715,7 @@ class SelectFailure:
         """
         __match_args__ = ()
         def __new__(cls) -> SelectFailure.NoSubtitleGroup: ...
-    
+
     @typing.final
     class Duplicate(SelectFailure):
         r"""
@@ -3654,7 +3733,7 @@ class SelectFailure:
             选到的那一条在这类里的下标（见 `AudioInfo.index`、`SubtitleInfo.index`）
             """
         def __new__(cls, *, kind: RenditionKind, index: builtins.int) -> SelectFailure.Duplicate: ...
-    
+
     @typing.final
     class SubtitleWithoutUri(SelectFailure):
         r"""
@@ -3667,7 +3746,7 @@ class SelectFailure:
             字幕的下标
             """
         def __new__(cls, index: builtins.int) -> SelectFailure.SubtitleWithoutUri: ...
-    
+
 
 @typing.final
 class Selected:
@@ -3748,7 +3827,7 @@ class Shape:
             FFmpeg 的像素格式名（色度采样与位深），如 `yuv420p`、`yuv420p10le`；探测不出时为 None
             """
         def __new__(cls, *, codec: builtins.str, width: builtins.int, height: builtins.int, pixel_format: typing.Optional[builtins.str]) -> Shape.Video: ...
-    
+
     @typing.final
     class Audio(Shape):
         r"""
@@ -3771,7 +3850,7 @@ class Shape:
             声道数
             """
         def __new__(cls, *, codec: builtins.str, sample_rate: builtins.int, channels: builtins.int) -> Shape.Audio: ...
-    
+
     @typing.final
     class Subtitle(Shape):
         r"""
@@ -3784,7 +3863,7 @@ class Shape:
             FFmpeg 的编码名：Matroska 里为 `subrip`，MP4 里为 `mov_text`
             """
         def __new__(cls, codec: builtins.str) -> Shape.Subtitle: ...
-    
+
 
 @typing.final
 class Source:
@@ -3806,6 +3885,26 @@ class Source:
         选轨偏好
         """
     @property
+    def video_rule(self) -> typing.Optional[builtins.str]:
+        r"""
+        视频条件，如 height<=720,?codec=avc1。问号表示偏好。
+        """
+    @property
+    def audio_rule(self) -> typing.Optional[builtins.str]:
+        r"""
+        音频条件，如 lang=zh|en,role!=commentary,each=best。
+        """
+    @property
+    def subtitle_rule(self) -> typing.Optional[builtins.str]:
+        r"""
+        字幕条件，如 role=forced。
+        """
+    @property
+    def period(self) -> typing.Optional[builtins.str]:
+        r"""
+        静态 DASH 的 Period 条件，如 id!=ad。
+        """
+    @property
     def http(self) -> HttpOptions:
         r"""
         发请求的方式
@@ -3817,7 +3916,7 @@ class Source:
         """
     def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
     def __hash__(self) -> builtins.int: ...
-    def __new__(cls, url: builtins.str, *, preference: Preference = ..., http: HttpOptions = ..., hooks: typing.Optional[Hooks] = None) -> Source:
+    def __new__(cls, url: builtins.str, *, preference: Preference = ..., http: HttpOptions = ..., hooks: typing.Optional[Hooks] = None, video_rule: typing.Optional[builtins.str] = None, audio_rule: typing.Optional[builtins.str] = None, subtitle_rule: typing.Optional[builtins.str] = None, period: typing.Optional[builtins.str] = None) -> Source:
         r"""
         `preference`、`http` 默认取 `Preference()`、`HttpOptions()`；`url` 解析不了或不是 http/https 时抛
         `InvalidInputError`。
@@ -3836,7 +3935,7 @@ class SourceBreak:
         """
         __match_args__ = ()
         def __new__(cls) -> SourceBreak.Restarted: ...
-    
+
     @typing.final
     class Inconsistent(SourceBreak):
         r"""
@@ -3849,7 +3948,7 @@ class SourceBreak:
             矛盾处的媒体序号
             """
         def __new__(cls, sequence: builtins.int) -> SourceBreak.Inconsistent: ...
-    
+
 
 class SourceError(HsM3u8Error):
     r"""
@@ -3882,7 +3981,7 @@ class SourceUnsupported:
             播放列表的地址
             """
         def __new__(cls, url: builtins.str) -> SourceUnsupported.EmptyPlaylist: ...
-    
+
     @typing.final
     class NoTargetDuration(SourceUnsupported):
         r"""
@@ -3895,7 +3994,7 @@ class SourceUnsupported:
             播放列表的地址
             """
         def __new__(cls, url: builtins.str) -> SourceUnsupported.NoTargetDuration: ...
-    
+
     @typing.final
     class Encrypted(SourceUnsupported):
         r"""
@@ -3918,7 +4017,7 @@ class SourceUnsupported:
             加密方式
             """
         def __new__(cls, *, url: builtins.str, line: builtins.int, encryption: Encryption) -> SourceUnsupported.Encrypted: ...
-    
+
     @typing.final
     class IFramesOnly(SourceUnsupported):
         r"""
@@ -3937,7 +4036,7 @@ class SourceUnsupported:
             EXT-X-I-FRAMES-ONLY 所在的行，从 1 起
             """
         def __new__(cls, *, url: builtins.str, line: builtins.int) -> SourceUnsupported.IFramesOnly: ...
-    
+
     @typing.final
     class DeltaUpdate(SourceUnsupported):
         r"""
@@ -3955,7 +4054,7 @@ class SourceUnsupported:
             EXT-X-SKIP 所在的行，从 1 起
             """
         def __new__(cls, *, url: builtins.str, line: builtins.int) -> SourceUnsupported.DeltaUpdate: ...
-    
+
     @typing.final
     class InitChangesWithinGroup(SourceUnsupported):
         r"""
@@ -3973,7 +4072,7 @@ class SourceUnsupported:
             不连续段编号
             """
         def __new__(cls, *, track: builtins.int, discontinuity: builtins.int) -> SourceUnsupported.InitChangesWithinGroup: ...
-    
+
     @typing.final
     class DiscontinuityMismatch(SourceUnsupported):
         r"""
@@ -3996,7 +4095,7 @@ class SourceUnsupported:
             这条轨的各不连续段编号
             """
         def __new__(cls, *, track: builtins.int, first: collections.abc.Sequence[builtins.int], found: collections.abc.Sequence[builtins.int]) -> SourceUnsupported.DiscontinuityMismatch: ...
-    
+
     @typing.final
     class NoMergeableGroup(SourceUnsupported):
         r"""
@@ -4010,7 +4109,7 @@ class SourceUnsupported:
             第一段里只有 GAP 分片的一条轨的播放列表的地址
             """
         def __new__(cls, url: builtins.str) -> SourceUnsupported.NoMergeableGroup: ...
-    
+
     @typing.final
     class Fmp4BaseDataOffset(SourceUnsupported):
         r"""
@@ -4029,7 +4128,7 @@ class SourceUnsupported:
             这个 moof 的起点，字节
             """
         def __new__(cls, *, url: builtins.str, at: builtins.int) -> SourceUnsupported.Fmp4BaseDataOffset: ...
-    
+
     @typing.final
     class KeyWithoutUri(SourceUnsupported):
         r"""
@@ -4043,7 +4142,7 @@ class SourceUnsupported:
             播放列表的地址
             """
         def __new__(cls, url: builtins.str) -> SourceUnsupported.KeyWithoutUri: ...
-    
+
     @typing.final
     class TsInit(SourceUnsupported):
         r"""
@@ -4056,7 +4155,7 @@ class SourceUnsupported:
             init 段的地址
             """
         def __new__(cls, url: builtins.str) -> SourceUnsupported.TsInit: ...
-    
+
     @typing.final
     class SubtitleFormat(SourceUnsupported):
         r"""
@@ -4075,7 +4174,7 @@ class SourceUnsupported:
             什么格式
             """
         def __new__(cls, *, url: builtins.str, format: SubtitleFormat) -> SourceUnsupported.SubtitleFormat: ...
-    
+
     @typing.final
     class Dash(SourceUnsupported):
         r"""
@@ -4098,7 +4197,7 @@ class SourceUnsupported:
             什么特性
             """
         def __new__(cls, *, url: builtins.str, line: builtins.int, detail: builtins.str) -> SourceUnsupported.Dash: ...
-    
+
     @typing.final
     class NoSegmentIndex(SourceUnsupported):
         r"""
@@ -4111,7 +4210,7 @@ class SourceUnsupported:
             媒体文件的地址
             """
         def __new__(cls, url: builtins.str) -> SourceUnsupported.NoSegmentIndex: ...
-    
+
 
 @typing.final
 class SourceUnsupportedError(SourceError):
@@ -4145,7 +4244,7 @@ class Stage:
         """
         __match_args__ = ()
         def __new__(cls) -> Stage.Preparing: ...
-    
+
     @typing.final
     class Downloading(Stage):
         r"""
@@ -4153,7 +4252,7 @@ class Stage:
         """
         __match_args__ = ()
         def __new__(cls) -> Stage.Downloading: ...
-    
+
     @typing.final
     class Recording(Stage):
         r"""
@@ -4161,7 +4260,7 @@ class Stage:
         """
         __match_args__ = ()
         def __new__(cls) -> Stage.Recording: ...
-    
+
     @typing.final
     class Writing(Stage):
         r"""
@@ -4169,7 +4268,7 @@ class Stage:
         """
         __match_args__ = ()
         def __new__(cls) -> Stage.Writing: ...
-    
+
     @typing.final
     class Done(Stage):
         r"""
@@ -4177,7 +4276,7 @@ class Stage:
         """
         __match_args__ = ()
         def __new__(cls) -> Stage.Done: ...
-    
+
 
 class StallCause:
     r"""
@@ -4191,7 +4290,7 @@ class StallCause:
         """
         __match_args__ = ()
         def __new__(cls) -> StallCause.NoNewSegments: ...
-    
+
     @typing.final
     class PlaylistGone(StallCause):
         r"""
@@ -4204,7 +4303,7 @@ class StallCause:
             最近一次刷新返回的 HTTP 状态（404 或 410）
             """
         def __new__(cls, status: builtins.int) -> StallCause.PlaylistGone: ...
-    
+
 
 class StallReason:
     r"""
@@ -4223,7 +4322,7 @@ class StallReason:
             最近一次刷新失败
             """
         def __new__(cls, cause: RefreshCause) -> StallReason.RefreshFailed: ...
-    
+
     @typing.final
     class RefreshPending(StallReason):
         r"""
@@ -4231,7 +4330,7 @@ class StallReason:
         """
         __match_args__ = ()
         def __new__(cls) -> StallReason.RefreshPending: ...
-    
+
     @typing.final
     class Unrecordable(StallReason):
         r"""
@@ -4244,7 +4343,7 @@ class StallReason:
             最近一次取不到的分片或 init 段
             """
         def __new__(cls, cause: FetchFailure) -> StallReason.Unrecordable: ...
-    
+
     @typing.final
     class TrackStopped(StallReason):
         r"""
@@ -4257,7 +4356,7 @@ class StallReason:
             看起来已结束的原因
             """
         def __new__(cls, cause: StallCause) -> StallReason.TrackStopped: ...
-    
+
 
 class StreamKind:
     r"""
@@ -4271,7 +4370,7 @@ class StreamKind:
         """
         __match_args__ = ()
         def __new__(cls) -> StreamKind.Video: ...
-    
+
     @typing.final
     class Audio(StreamKind):
         r"""
@@ -4279,7 +4378,7 @@ class StreamKind:
         """
         __match_args__ = ()
         def __new__(cls) -> StreamKind.Audio: ...
-    
+
     @typing.final
     class Subtitle(StreamKind):
         r"""
@@ -4287,7 +4386,7 @@ class StreamKind:
         """
         __match_args__ = ()
         def __new__(cls) -> StreamKind.Subtitle: ...
-    
+
 
 @typing.final
 class StreamReport:
@@ -4356,7 +4455,7 @@ class SubtitleChoice:
         """
         __match_args__ = ()
         def __new__(cls) -> SubtitleChoice.Off: ...
-    
+
     @typing.final
     class Default(SubtitleChoice):
         r"""
@@ -4364,7 +4463,7 @@ class SubtitleChoice:
         """
         __match_args__ = ()
         def __new__(cls) -> SubtitleChoice.Default: ...
-    
+
     @typing.final
     class All(SubtitleChoice):
         r"""
@@ -4372,7 +4471,7 @@ class SubtitleChoice:
         """
         __match_args__ = ()
         def __new__(cls) -> SubtitleChoice.All: ...
-    
+
     @typing.final
     class PreferLanguages(SubtitleChoice):
         r"""
@@ -4386,7 +4485,7 @@ class SubtitleChoice:
             语言，如 `en`、`zh`
             """
         def __new__(cls, languages: collections.abc.Sequence[builtins.str]) -> SubtitleChoice.PreferLanguages: ...
-    
+
     @typing.final
     class PreferFirstLanguage(SubtitleChoice):
         r"""
@@ -4400,7 +4499,7 @@ class SubtitleChoice:
             语言，最想要的在前
             """
         def __new__(cls, languages: collections.abc.Sequence[builtins.str]) -> SubtitleChoice.PreferFirstLanguage: ...
-    
+
     @typing.final
     class These(SubtitleChoice):
         r"""
@@ -4414,7 +4513,7 @@ class SubtitleChoice:
             各项
             """
         def __new__(cls, choices: collections.abc.Sequence[RenditionChoice]) -> SubtitleChoice.These: ...
-    
+
 
 @typing.final
 class SubtitleFile:
@@ -4456,7 +4555,7 @@ class SubtitleFileFormat:
         """
         __match_args__ = ()
         def __new__(cls) -> SubtitleFileFormat.Srt: ...
-    
+
     @typing.final
     class WebVtt(SubtitleFileFormat):
         r"""
@@ -4464,7 +4563,7 @@ class SubtitleFileFormat:
         """
         __match_args__ = ()
         def __new__(cls) -> SubtitleFileFormat.WebVtt: ...
-    
+
 
 class SubtitleFormat:
     r"""
@@ -4483,7 +4582,7 @@ class SubtitleFormat:
             所选变体 CODECS 里的字幕编码
             """
         def __new__(cls, codecs: collections.abc.Sequence[builtins.str]) -> SubtitleFormat.Fmp4: ...
-    
+
     @typing.final
     class Extension(SubtitleFormat):
         r"""
@@ -4496,7 +4595,7 @@ class SubtitleFormat:
             扩展名
             """
         def __new__(cls, extension: builtins.str) -> SubtitleFormat.Extension: ...
-    
+
 
 @typing.final
 class SubtitleInfo:
@@ -4549,9 +4648,24 @@ class SubtitleInfo:
         r"""
         身份，开始任务按它选（`choice()`）
         """
+    @property
+    def roles(self) -> typing.Optional[builtins.tuple[builtins.str, ...]]:
+        r"""
+        清单声明的角色或特征值，未声明时为 None。名称推断出的角色不在其中
+        """
+    @property
+    def codecs(self) -> typing.Optional[builtins.tuple[builtins.str, ...]]:
+        r"""
+        编码标识。清单未声明或无法确定所属轨道时为 None
+        """
+    @property
+    def bandwidth(self) -> typing.Optional[builtins.int]:
+        r"""
+        码率，bit/s，清单未声明时为 None
+        """
     def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
     def __hash__(self) -> builtins.int: ...
-    def __new__(cls, *, index: builtins.int, group: builtins.str, name: typing.Optional[builtins.str], language: typing.Optional[builtins.str], default: builtins.bool, autoselect: builtins.bool, forced: builtins.bool, support: SubtitleSupport, key: RenditionKey) -> SubtitleInfo:
+    def __new__(cls, *, index: builtins.int, group: builtins.str, name: typing.Optional[builtins.str], language: typing.Optional[builtins.str], default: builtins.bool, autoselect: builtins.bool, forced: builtins.bool, support: SubtitleSupport, key: RenditionKey, roles: typing.Optional[collections.abc.Sequence[builtins.str]] = None, codecs: typing.Optional[collections.abc.Sequence[builtins.str]] = None, bandwidth: typing.Optional[builtins.int] = None) -> SubtitleInfo:
         r"""
         各参数即同名属性。
         """
@@ -4606,7 +4720,7 @@ class SubtitleProblem:
             取不到的原因
             """
         def __new__(cls, failure: FetchFailure) -> SubtitleProblem.Fetch: ...
-    
+
     @typing.final
     class Unusable(SubtitleProblem):
         r"""
@@ -4619,7 +4733,7 @@ class SubtitleProblem:
             错误说明
             """
         def __new__(cls, detail: builtins.str) -> SubtitleProblem.Unusable: ...
-    
+
 
 class SubtitleSupport:
     r"""
@@ -4634,7 +4748,7 @@ class SubtitleSupport:
         """
         __match_args__ = ()
         def __new__(cls) -> SubtitleSupport.NotRead: ...
-    
+
     @typing.final
     class Supported(SubtitleSupport):
         r"""
@@ -4642,7 +4756,7 @@ class SubtitleSupport:
         """
         __match_args__ = ()
         def __new__(cls) -> SubtitleSupport.Supported: ...
-    
+
     @typing.final
     class Unsupported(SubtitleSupport):
         r"""
@@ -4655,7 +4769,7 @@ class SubtitleSupport:
             什么格式
             """
         def __new__(cls, format: SubtitleFormat) -> SubtitleSupport.Unsupported: ...
-    
+
     @typing.final
     class Unreadable(SubtitleSupport):
         r"""
@@ -4668,7 +4782,7 @@ class SubtitleSupport:
             原因
             """
         def __new__(cls, problem: SubtitleProblem) -> SubtitleSupport.Unreadable: ...
-    
+
 
 @typing.final
 class SystemProxyError(HsM3u8Error):
@@ -4703,7 +4817,7 @@ class TailCause:
             看起来已结束的原因
             """
         def __new__(cls, cause: StallCause) -> TailCause.Ended: ...
-    
+
     @typing.final
     class Failed(TailCause):
         r"""
@@ -4716,7 +4830,7 @@ class TailCause:
             故障的原因
             """
         def __new__(cls, reason: StallReason) -> TailCause.Failed: ...
-    
+
     @typing.final
     class Broken(TailCause):
         r"""
@@ -4729,7 +4843,7 @@ class TailCause:
             接不上的方式
             """
         def __new__(cls, cause: SourceBreak) -> TailCause.Broken: ...
-    
+
 
 class Target:
     r"""
@@ -4750,7 +4864,7 @@ class Target:
             MP4 的路径
             """
         def __new__(cls, path: builtins.str | os.PathLike[str]) -> Target.Mp4: ...
-    
+
     @typing.final
     class Hls(Target):
         r"""
@@ -4764,7 +4878,7 @@ class Target:
             目录的路径
             """
         def __new__(cls, path: builtins.str | os.PathLike[str]) -> Target.Hls: ...
-    
+
     @typing.final
     class Both(Target):
         r"""
@@ -4782,7 +4896,7 @@ class Target:
             本地 HLS 目录的路径
             """
         def __new__(cls, *, mp4: builtins.str | os.PathLike[str], hls: builtins.str | os.PathLike[str]) -> Target.Both: ...
-    
+
     @typing.final
     class File(Target):
         r"""
@@ -4800,7 +4914,7 @@ class Target:
             格式
             """
         def __new__(cls, *, path: builtins.str | os.PathLike[str], container: Container) -> Target.File: ...
-    
+
     @typing.final
     class FileAndHls(Target):
         r"""
@@ -4823,7 +4937,7 @@ class Target:
             本地 HLS 目录的路径
             """
         def __new__(cls, *, path: builtins.str | os.PathLike[str], container: Container, hls: builtins.str | os.PathLike[str]) -> Target.FileAndHls: ...
-    
+
 
 @typing.final
 class Timeouts:
@@ -4910,7 +5024,7 @@ class TrackKind:
         """
         __match_args__ = ()
         def __new__(cls) -> TrackKind.Video: ...
-    
+
     @typing.final
     class Audio(TrackKind):
         r"""
@@ -4918,7 +5032,7 @@ class TrackKind:
         """
         __match_args__ = ()
         def __new__(cls) -> TrackKind.Audio: ...
-    
+
     @typing.final
     class Subtitle(TrackKind):
         r"""
@@ -4926,7 +5040,7 @@ class TrackKind:
         """
         __match_args__ = ()
         def __new__(cls) -> TrackKind.Subtitle: ...
-    
+
 
 @typing.final
 class TrackProgress:
@@ -5015,7 +5129,7 @@ class Unsettled:
         """
         __match_args__ = ()
         def __new__(cls) -> Unsettled.Fail: ...
-    
+
     @typing.final
     class Report(Unsettled):
         r"""
@@ -5025,7 +5139,7 @@ class Unsettled:
         """
         __match_args__ = ()
         def __new__(cls) -> Unsettled.Report: ...
-    
+
 
 @typing.final
 class UnusedStream:
@@ -5078,7 +5192,7 @@ class VariantChoice:
         """
         __match_args__ = ()
         def __new__(cls) -> VariantChoice.Best: ...
-    
+
     @typing.final
     class Index(VariantChoice):
         r"""
@@ -5092,7 +5206,7 @@ class VariantChoice:
             下标
             """
         def __new__(cls, index: builtins.int) -> VariantChoice.Index: ...
-    
+
     @typing.final
     class Matching(VariantChoice):
         r"""
@@ -5105,7 +5219,7 @@ class VariantChoice:
             身份
             """
         def __new__(cls, key: VariantKey) -> VariantChoice.Matching: ...
-    
+
     @typing.final
     class Preferred(VariantChoice):
         r"""
@@ -5125,7 +5239,7 @@ class VariantChoice:
             同一分辨率的变体怎样取舍，默认 `VariantOrder.Quality()`
             """
         def __new__(cls, *, max_height: typing.Optional[builtins.int] = None, order: VariantOrder = ...) -> VariantChoice.Preferred: ...
-    
+
 
 @typing.final
 class VariantInfo:
@@ -5178,9 +5292,19 @@ class VariantInfo:
         r"""
         VIDEO-RANGE 原样，如 `SDR`、`HLG`、`PQ`；来源没写时为 None，即 SDR
         """
+    @property
+    def name(self) -> typing.Optional[builtins.str]:
+        r"""
+        变体的名称，清单未声明时为 None
+        """
+    @property
+    def roles(self) -> typing.Optional[builtins.tuple[builtins.str, ...]]:
+        r"""
+        清单声明的角色或特征值，未声明时为 None。名称推断出的角色不在其中
+        """
     def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
     def __hash__(self) -> builtins.int: ...
-    def __new__(cls, *, index: builtins.int, bandwidth: typing.Optional[builtins.int], resolution: typing.Optional[Resolution], codecs: collections.abc.Sequence[builtins.str], audio_group: typing.Optional[builtins.str], key: VariantKey, subtitle_group: typing.Optional[builtins.str] = None, frame_rate: typing.Optional[builtins.float] = None, video_range: typing.Optional[builtins.str] = None) -> VariantInfo:
+    def __new__(cls, *, index: builtins.int, bandwidth: typing.Optional[builtins.int], resolution: typing.Optional[Resolution], codecs: collections.abc.Sequence[builtins.str], audio_group: typing.Optional[builtins.str], key: VariantKey, subtitle_group: typing.Optional[builtins.str] = None, frame_rate: typing.Optional[builtins.float] = None, video_range: typing.Optional[builtins.str] = None, name: typing.Optional[builtins.str] = None, roles: typing.Optional[collections.abc.Sequence[builtins.str]] = None) -> VariantInfo:
         r"""
         各参数即同名属性。
         """
@@ -5219,7 +5343,7 @@ class VariantKey:
             上面两项都相同的变体里排第几（从 0 起）；同一条流经几条路径分发而组名相同时有几个
             """
         def __new__(cls, *, id: builtins.str, audio_group: typing.Optional[builtins.str], occurrence: builtins.int) -> VariantKey.Stable: ...
-    
+
     @typing.final
     class Attributes(VariantKey):
         r"""
@@ -5252,7 +5376,7 @@ class VariantKey:
             上面几项完全相同的变体里排第几（从 0 起）
             """
         def __new__(cls, *, bandwidth: typing.Optional[builtins.int], resolution: typing.Optional[Resolution], codecs: collections.abc.Sequence[builtins.str], audio_group: typing.Optional[builtins.str], occurrence: builtins.int) -> VariantKey.Attributes: ...
-    
+
 
 class VariantOrder:
     r"""
@@ -5266,7 +5390,7 @@ class VariantOrder:
         """
         __match_args__ = ()
         def __new__(cls) -> VariantOrder.Quality: ...
-    
+
     @typing.final
     class Compatibility(VariantOrder):
         r"""
@@ -5274,7 +5398,7 @@ class VariantOrder:
         """
         __match_args__ = ()
         def __new__(cls) -> VariantOrder.Compatibility: ...
-    
+
 
 @typing.final
 class VolumeUnavailableError(HsM3u8Error):
@@ -5339,7 +5463,7 @@ class WorkDirProblem:
         """
         __match_args__ = ()
         def __new__(cls) -> WorkDirProblem.NotEmpty: ...
-    
+
     @typing.final
     class Locked(WorkDirProblem):
         r"""
@@ -5347,7 +5471,7 @@ class WorkDirProblem:
         """
         __match_args__ = ()
         def __new__(cls) -> WorkDirProblem.Locked: ...
-    
+
     @typing.final
     class Corrupt(WorkDirProblem):
         r"""
@@ -5360,7 +5484,7 @@ class WorkDirProblem:
             哪里无法识别
             """
         def __new__(cls, detail: builtins.str) -> WorkDirProblem.Corrupt: ...
-    
+
     @typing.final
     class UnsupportedVersion(WorkDirProblem):
         r"""
@@ -5384,7 +5508,7 @@ class WorkDirProblem:
             本库写的版本
             """
         def __new__(cls, *, file: builtins.str, found: builtins.int, supported: builtins.int) -> WorkDirProblem.UnsupportedVersion: ...
-    
+
     @typing.final
     class KindMismatch(WorkDirProblem):
         r"""
@@ -5404,7 +5528,7 @@ class WorkDirProblem:
             本次的
             """
         def __new__(cls, *, recorded: JobType, current: JobType) -> WorkDirProblem.KindMismatch: ...
-    
+
     @typing.final
     class NotLiveRecording(WorkDirProblem):
         r"""
@@ -5412,7 +5536,7 @@ class WorkDirProblem:
         """
         __match_args__ = ()
         def __new__(cls) -> WorkDirProblem.NotLiveRecording: ...
-    
+
     @typing.final
     class PreferenceChanged(WorkDirProblem):
         r"""
@@ -5421,7 +5545,7 @@ class WorkDirProblem:
         """
         __match_args__ = ()
         def __new__(cls) -> WorkDirProblem.PreferenceChanged: ...
-    
+
     @typing.final
     class TracksMismatch(WorkDirProblem):
         r"""
@@ -5431,7 +5555,7 @@ class WorkDirProblem:
         """
         __match_args__ = ()
         def __new__(cls) -> WorkDirProblem.TracksMismatch: ...
-    
+
     @typing.final
     class PlanChanged(WorkDirProblem):
         r"""
@@ -5440,7 +5564,7 @@ class WorkDirProblem:
         """
         __match_args__ = ()
         def __new__(cls) -> WorkDirProblem.PlanChanged: ...
-    
+
     @typing.final
     class SelectionGone(WorkDirProblem):
         r"""
@@ -5450,7 +5574,7 @@ class WorkDirProblem:
         """
         __match_args__ = ()
         def __new__(cls) -> WorkDirProblem.SelectionGone: ...
-    
+
     @typing.final
     class SourceUnverified(WorkDirProblem):
         r"""
@@ -5462,7 +5586,7 @@ class WorkDirProblem:
         """
         __match_args__ = ()
         def __new__(cls) -> WorkDirProblem.SourceUnverified: ...
-    
+
     @typing.final
     class Unaligned(WorkDirProblem):
         r"""
@@ -5477,7 +5601,7 @@ class WorkDirProblem:
             第几条轨
             """
         def __new__(cls, track: builtins.int) -> WorkDirProblem.Unaligned: ...
-    
+
 
 @typing.final
 class Writing:

@@ -13,7 +13,7 @@
 //!
 //! 本次的记录与目录里的有须核对的差别（见 [`SourceChange`]）时：所选的轨身份变了的轨，目录里已有它的分片的，须它自己
 //! 核对一致，别的轨接得上不能替它作证；地址变了的，须接着最近的会话录。做不到即无法确认是同一内容，判定时报错；这次没
-//! 有要录的轨而地址变了时不改记，照常合并。
+//! 有要录的轨而地址变了时，核对一致才改记，否则仅可按原选轨合并。
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -264,7 +264,7 @@ impl Verdicts {
                 if unproven || (change.url && recording && !continued) {
                     return Err(Undecided::Unverified);
                 }
-                !change.url || recording
+                !change.url || continued
             }
         };
         let session = if continued || !recording {
@@ -451,7 +451,7 @@ mod tests {
         ));
     }
 
-    /// 地址变了：接着最近的会话录才改记，要另起会话时报错；这次没有要录的轨时不改记，照常合并。
+    /// 地址变了：接着最近的会话录才改记，要另起会话时报错；已经录满时仍须有重叠一致的证据才改记。
     #[test]
     fn a_new_address_is_adopted_only_when_the_session_continues() {
         let url = || change(true, [false, false]);
@@ -468,6 +468,13 @@ mod tests {
             [Verdict::Unverifiable, Verdict::Unverifiable],
         );
         assert!(!full.unwrap().adopt);
+        let verified = decide_with(
+            true,
+            [true, true],
+            url(),
+            [Verdict::Matches, Verdict::Unverifiable],
+        );
+        assert!(verified.unwrap().adopt);
     }
 
     /// 重新选轨换了身份的轨：目录里有它的分片时，须它自己核对一致，已录满、这次没有内容而核对不了的都不行，别的轨接得上

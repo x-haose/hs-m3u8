@@ -33,7 +33,9 @@ pub(crate) async fn identify(http: &Http, source: &Source) -> Result<Resource, E
         .await?;
     match sniffed {
         Sniffed::Playlist(response) => {
-            let first = resolve::parse_playlist(&source.hooks, response).await?;
+            let first =
+                resolve::parse_playlist(&source.hooks, response, source.rules.period.as_ref())
+                    .await?;
             let resolved = resolve::resolve_playlist(
                 http,
                 source,

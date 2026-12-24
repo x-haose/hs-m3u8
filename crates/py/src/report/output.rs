@@ -87,7 +87,7 @@ record! {
     pub struct MediaReport {
         /// 各路输出流，按流的下标排列
         pub streams: Seq<StreamReport>,
-        /// 输入里没进输出的音视频流：一条轨里要取的那类流有几路时（如 TS 里带几种语言的音频），第一路之后的。同一条轨
+        /// 输入里没进输出的音视频流：一条轨里要取的那类流有几路时（如 TS 里带几种语言的音频），未选中的。同一条轨
         /// 各组里同一路只列第一次出现的；没要的那类流（如只要视频时变体里混着的音频）不列
         pub unused: Seq<UnusedStream>,
         /// 只要一段时（`JobRequest.clip`）它实际的起止，`end` 有值；没要一段时为 None
