@@ -679,11 +679,14 @@ impl TrackRules {
         pref: &Preference,
         context: &SelectionContext,
     ) -> Result<Vec<Url>, SelectError> {
-        let fixed = match previous {
-            Some(s) => Some(s.variant_index),
-            None => fixed_variant(m, pref)?,
+        let (fixed, audio_fixed) = match previous {
+            Some(s) => (Some(s.variant_index), None),
+            None => {
+                let explicit = fixed_variant(m, pref)?;
+                (explicit, explicit)
+            }
         };
-        let audio = context.audio_rule(self, fixed);
+        let audio = context.audio_rule(self, audio_fixed);
         let mut urls = vec![];
         let mut seen = HashSet::new();
         for (i, v) in m.variants.iter().enumerate() {

@@ -347,5 +347,39 @@ async fn audio_only_dash_matching_variant_combines_with_audio_rule() {
     assert_eq!(selected.variant.index, 0);
     assert_eq!(selected.audio.len(), 1);
     assert_eq!(selected.audio[0].language.as_deref(), Some("en"));
+
+    // 同一纯音频 DASH 选出多条音轨且含 duration 规则时，中断后按记录续传仍须核对所有已选音轨的时长
+    use hs_m3u8_core::{JobRequest, MergedFile, OutputOptions, Target, remux::Container};
+    use std::num::NonZeroUsize;
+    use std::time::Duration;
+
+    let dir = test_dir("audio_only_dash_multi_duration_resume");
+    let out = dir.join("multi.mkv");
+    let mut resume_source = Source::new(server.url("audio.mpd"));
+    resume_source.rules =
+        TrackRules::parse(None, Some("lang=en|ja,each=best,duration>=1"), None, None).unwrap();
+    let gate = server.gate("seg2.m4s");
+    let mk_req = || {
+        let mut req = JobRequest::new(
+            resume_source.clone(),
+            OutputOptions::new(Target::File(MergedFile {
+                path: out.clone(),
+                container: Container::Matroska,
+            })),
+        );
+        req.concurrency = NonZeroUsize::new(1).unwrap();
+        req
+    };
+    let job = engine().start(mk_req()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), gate.arrived.notified())
+        .await
+        .expect("等待 seg2.m4s 门控超时");
+    job.control().cancel();
+    server.ungate("seg2.m4s");
+    assert!(matches!(job.wait().await, Err(Error::Cancelled)));
+
+    let output = engine().start(mk_req()).unwrap().wait().await.unwrap();
+    let merged = output.merged.expect("续传后应合并双音轨 MKV");
+    assert_eq!(merged.report.streams.len(), 2);
     server.stop().await;
 }
