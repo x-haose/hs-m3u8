@@ -782,3 +782,61 @@ fn remux_with_external_imports_audio_and_text_subtitles_with_clip() {
         }
     }
 }
+
+/// 经 `remux_with_external` 完整路径验证：跳片裁切恰好落在分片边界（`clip.start = 0` 但 `timeline_offset_us = 10s`，
+/// 视频首片 PTS >= 10s）时，前置无 `X-TIMESTAMP-MAP` 的已裁字幕不得因高 PTS 回退被复活，且 `discarded_cues` 为 0。
+#[test]
+fn clipped_vod_with_timeline_offset_does_not_revive_cues_or_count_discarded() {
+    let dir = work_dir("sub_clip_timeline_offset");
+    let seg5 = fixtures().join("benchmark/seg5.ts");
+    let video = TrackSegments {
+        init: None,
+        segments: vec![Segment {
+            path: seg5,
+            duration_us: 2_000_000,
+        }],
+        gaps: Vec::new(),
+    };
+    let sub_path = dir.join("pre_clip.vtt");
+    std::fs::write(&sub_path, "WEBVTT\n\n00:08.000 --> 00:09.500\n已裁掉\n").unwrap();
+    let subtitles = TrackSegments {
+        init: None,
+        segments: vec![Segment {
+            path: sub_path,
+            duration_us: 2_000_000,
+        }],
+        gaps: Vec::new(),
+    };
+    let output = dir.join("out.mkv");
+    let external = ExternalInputs {
+        timeline_offset_us: 10_000_000,
+        ..ExternalInputs::default()
+    };
+    let control = Control {
+        clip: Some(Clip {
+            start: Duration::ZERO,
+            end: Some(Duration::from_secs(2)),
+        }),
+        ..Control::default()
+    };
+    let merged = remux_with_external(
+        &tracks(),
+        &[group([video, subtitles])],
+        external,
+        &output,
+        Container::Matroska,
+        SubtitleMode::Embed,
+        &control,
+    )
+    .unwrap();
+    assert_eq!(merged.subtitles.len(), 1);
+    assert!(
+        merged.subtitles[0].cues.is_empty(),
+        "跳片裁切不得复活前置字幕：{:?}",
+        merged.subtitles[0].cues
+    );
+    assert_eq!(
+        merged.subtitles[0].discarded_cues, 0,
+        "分片边界裁切被裁掉的前置字幕不得计入 discarded_cues"
+    );
+}

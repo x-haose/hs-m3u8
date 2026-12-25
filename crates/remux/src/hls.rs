@@ -9,7 +9,7 @@ use crate::ffi::Rescale;
 use crate::files::{ExternalInputs, open_external_audio, start_external};
 use crate::group::{add_unused, layout_of, open_group, primed, references_of};
 use crate::source::{Source, presented_us};
-use crate::subtitles::{self, Lane};
+use crate::subtitles::{self, GroupClip, Lane};
 use crate::timing::{MICROS, group_offset, wrap_shifts_us};
 use crate::write::Muxer;
 use crate::{
@@ -289,6 +289,7 @@ fn write_groups(
         lanes: &mut lanes,
         hls_media_outputs,
         hls_lane_count,
+        timeline_offset_us: external.timeline_offset_us,
         clip_start_us,
         progress: &control.progress,
     };
@@ -327,6 +328,7 @@ struct GroupWriteCtx<'a> {
     lanes: &'a mut [Lane],
     hls_media_outputs: usize,
     hls_lane_count: usize,
+    timeline_offset_us: i64,
     clip_start_us: i64,
     progress: &'a WriteProgress,
 }
@@ -348,10 +350,14 @@ impl GroupWriteCtx<'_> {
         for (source, wrap_us) in sources.iter_mut().zip(wraps) {
             source.offset_us = wrap_us + offset_us;
         }
-        let group_clip_start_us = if self.muxer.clips_start(group) {
-            self.clip_start_us
+        let group_clip = if self.muxer.clips_start(group) {
+            GroupClip {
+                active: true,
+                timeline_offset_us: self.timeline_offset_us,
+                in_group_start_us: self.clip_start_us,
+            }
         } else {
-            0
+            GroupClip::default()
         };
         for lane in self.lanes[..self.hls_lane_count].iter_mut() {
             lane.load_group(
@@ -359,7 +365,7 @@ impl GroupWriteCtx<'_> {
                 &tracks[lane.track],
                 reference_us,
                 offset_us,
-                group_clip_start_us,
+                group_clip,
             )?;
         }
         let hls_count = sources.len();

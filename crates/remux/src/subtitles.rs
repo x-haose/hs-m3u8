@@ -62,6 +62,17 @@ pub(crate) struct Packet {
     pub(crate) data: Vec<u8>,
 }
 
+/// 写入单组 HLS 字幕时的裁切上下文：区分已跳过的前置分片时长与本组首片内的裁切偏移。
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct GroupClip {
+    /// 本组是否处于裁切起点（为 true 时落在起点前被裁掉的 cue 不计入 `aligned_discarded`）
+    pub(crate) active: bool,
+    /// 跳过的本组前置分片在原播放列表中的总时长（微秒）
+    pub(crate) timeline_offset_us: i64,
+    /// 本组首片内从首包到实际裁切起点的偏移（微秒）
+    pub(crate) in_group_start_us: i64,
+}
+
 /// 一条字幕轨在各组间的状态。
 pub(crate) struct Lane {
     pub(crate) track: usize,
@@ -114,22 +125,26 @@ impl Lane {
 
     /// 读第 `group` 组这条轨的分片 `segments`（可以没有），换到输出时间线并排进队列。`reference_us` 为本组各输入里最早的
     /// 呈现时刻（输入时间线，已按回绕对齐），`offset_us` 为本组的偏移：输出时间线上本组从 `reference_us + offset_us`
-    /// 开始。`clip_start_us` 为本组从只要的一段的开头起被裁掉的前段长度（微秒，未裁切时为 0）：大于 0 时起点前的 cue
-    /// 不计入丢掉的，且高 PTS 判定先扣除 `clip_start_us`，避免普通点播裁切误触发相对时间回退。
+    /// 开始。`clip` 为本组的裁切上下文：[`GroupClip::active`] 控制起点前被裁掉的 cue 不计入丢掉的，高 PTS 判定先扣除
+    /// `timeline_offset_us + in_group_start_us`，避免普通点播跳片裁切误触发相对时间回退。
     pub(crate) fn load_group(
         &mut self,
         group: usize,
         segments: &TrackSegments,
         reference_us: i64,
         offset_us: i64,
-        clip_start_us: i64,
+        clip: GroupClip,
     ) -> Result<(), Error> {
         self.group = group;
         let at = self.at();
-        let clipped = clip_start_us > 0;
+        let clipped = clip.active;
         let start_us = reference_us + offset_us;
-        let unclipped_reference_us = reference_us.saturating_sub(clip_start_us);
-        let relative_base_us = start_us.saturating_sub(clip_start_us);
+        let total_clip_start_us = clip
+            .timeline_offset_us
+            .saturating_add(clip.in_group_start_us);
+        let unclipped_reference_us = reference_us.saturating_sub(total_clip_start_us);
+        let continuous_base_us = start_us.saturating_sub(total_clip_start_us);
+        let per_seg_base_us = start_us.saturating_sub(clip.in_group_start_us);
         let mut parsed_segments = Vec::with_capacity(segments.segments.len());
         let mut any_map = false;
         let mut total_cues = 0usize;
@@ -165,7 +180,7 @@ impl Lane {
         }
 
         // 高 PTS 直播源的 WebVTT 常漏写 X-TIMESTAMP-MAP：若全组均无 map 且按原规则全员落在起点前，
-        // 按相对时间（分片独立从 0 计时或组内连续相对时间）对齐到未裁切前的组起点。
+        // 按相对时间（分片独立从 0 计时或组内连续相对时间）对齐到未裁切前的基准起点。
         if !any_map
             && total_cues > 0
             && cues.is_empty()
@@ -176,9 +191,9 @@ impl Lane {
             discarded_here = 0;
             for (duration_us, parsed) in &parsed_segments {
                 let shift = if per_segment {
-                    relative_base_us.saturating_add(seg_offset_us)
+                    per_seg_base_us.saturating_add(seg_offset_us)
                 } else {
-                    relative_base_us
+                    continuous_base_us
                 };
                 for cue in &parsed.cues {
                     match shift_cue(cue.clone(), shift, start_us) {
@@ -196,7 +211,7 @@ impl Lane {
             discarded_here = 0;
             let mut seg_offset_us: i64 = 0;
             for (duration_us, parsed) in &parsed_segments {
-                let shift = relative_base_us.saturating_add(seg_offset_us);
+                let shift = per_seg_base_us.saturating_add(seg_offset_us);
                 for cue in &parsed.cues {
                     match shift_cue(cue.clone(), shift, start_us) {
                         Some(cue) => cues.push(cue),
@@ -422,7 +437,13 @@ pub fn align_subtitles_from(
             let (reference_us, base_us) =
                 first_group_reference(segments, at, group_index == 0, cursor_us)?;
             let offset_us = base_us.saturating_sub(reference_us);
-            lanes[track_index].load_group(group_index, segments, reference_us, offset_us, 0)?;
+            lanes[track_index].load_group(
+                group_index,
+                segments,
+                reference_us,
+                offset_us,
+                GroupClip::default(),
+            )?;
             let track_dur_us = segments
                 .segments
                 .iter()
@@ -672,7 +693,8 @@ mod tests {
         };
         let high_pts = 36_000_000_000i64;
         let mut lane = Lane::new(1, None);
-        lane.load_group(0, &segs, high_pts, -high_pts, 0).unwrap();
+        lane.load_group(0, &segs, high_pts, -high_pts, GroupClip::default())
+            .unwrap();
         let got: Vec<(i64, i64, String)> = lane
             .into_cues(i64::MAX)
             .into_iter()
@@ -707,7 +729,7 @@ mod tests {
         };
         let mut lane_reset = Lane::new(1, None);
         lane_reset
-            .load_group(0, &reset_segs, high_pts, -high_pts, 0)
+            .load_group(0, &reset_segs, high_pts, -high_pts, GroupClip::default())
             .unwrap();
         let got_reset: Vec<(i64, i64, String)> = lane_reset
             .into_cues(i64::MAX)
@@ -743,7 +765,9 @@ mod tests {
             gaps: Vec::new(),
         };
         let mut lane_dup = Lane::new(1, None);
-        lane_dup.load_group(0, &dup_segs, 0, 0, 0).unwrap();
+        lane_dup
+            .load_group(0, &dup_segs, 0, 0, GroupClip::default())
+            .unwrap();
         assert_eq!(lane_dup.into_cues(i64::MAX).len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -772,11 +796,100 @@ mod tests {
         let clip_start = 15_000_000i64;
         let mut clipped_lane = Lane::new(1, None);
         clipped_lane
-            .load_group(0, &pre_segs, clip_start, -clip_start, clip_start)
+            .load_group(
+                0,
+                &pre_segs,
+                clip_start,
+                -clip_start,
+                GroupClip {
+                    active: true,
+                    timeline_offset_us: clip_start,
+                    in_group_start_us: 0,
+                },
+            )
             .unwrap();
+        assert_eq!(clipped_lane.aligned_discarded, 0);
         assert!(
             clipped_lane.into_cues(i64::MAX).is_empty(),
-            "普通点播裁切后不得复活起点前的台词"
+            "普通点播跳片边界裁切后不得复活起点前的台词"
+        );
+
+        // 1b. 真实高 PTS (36_000s) 跳片 15s + 组内裁 2s：连续相对时间扣 17s，每片归零仅扣 2s
+        let hi_cont = dir.join("hi_cont.vtt");
+        std::fs::write(
+            &hi_cont,
+            "WEBVTT\n\n00:16.000 --> 00:16.800\n前\n\n00:18.000 --> 00:19.000\n中\n",
+        )
+        .unwrap();
+        let hi_clip = GroupClip {
+            active: true,
+            timeline_offset_us: 15_000_000,
+            in_group_start_us: 2_000_000,
+        };
+        let hi_ref = 36_000_000_000i64 + 17_000_000;
+        let mut hi_cont_lane = Lane::new(1, None);
+        hi_cont_lane
+            .load_group(
+                0,
+                &TrackSegments {
+                    init: None,
+                    segments: vec![crate::Segment {
+                        path: hi_cont,
+                        duration_us: 5_000_000,
+                    }],
+                    gaps: Vec::new(),
+                },
+                hi_ref,
+                -hi_ref,
+                hi_clip,
+            )
+            .unwrap();
+        assert_eq!(hi_cont_lane.aligned_discarded, 0);
+        let got_hi_cont: Vec<(i64, i64, String)> = hi_cont_lane
+            .into_cues(i64::MAX)
+            .into_iter()
+            .map(|c| (c.start_us / 1000, c.end_us / 1000, c.text))
+            .collect();
+        assert_eq!(got_hi_cont, [(1000, 2000, "中".to_owned())]);
+
+        let hi_p0 = dir.join("hi_p0.vtt");
+        let hi_p1 = dir.join("hi_p1.vtt");
+        std::fs::write(&hi_p0, "WEBVTT\n\n00:02.500 --> 00:03.500\n片零有效\n").unwrap();
+        std::fs::write(&hi_p1, "WEBVTT\n\n00:00.500 --> 00:01.500\n片一有效\n").unwrap();
+        let mut hi_per_lane = Lane::new(1, None);
+        hi_per_lane
+            .load_group(
+                0,
+                &TrackSegments {
+                    init: None,
+                    segments: vec![
+                        crate::Segment {
+                            path: hi_p0,
+                            duration_us: 5_000_000,
+                        },
+                        crate::Segment {
+                            path: hi_p1,
+                            duration_us: 5_000_000,
+                        },
+                    ],
+                    gaps: Vec::new(),
+                },
+                hi_ref,
+                -hi_ref,
+                hi_clip,
+            )
+            .unwrap();
+        let got_hi_per: Vec<(i64, i64, String)> = hi_per_lane
+            .into_cues(i64::MAX)
+            .into_iter()
+            .map(|c| (c.start_us / 1000, c.end_us / 1000, c.text))
+            .collect();
+        assert_eq!(
+            got_hi_per,
+            [
+                (500, 1500, "片零有效".to_owned()),
+                (3500, 4500, "片一有效".to_owned()),
+            ]
         );
 
         // 2. 固定非零 X-TIMESTAMP-MAP（MPEGTS:126000 = 1.4s）全局时间线，在 clip 4..8s 下不重复加 4s
