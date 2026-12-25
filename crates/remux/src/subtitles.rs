@@ -160,14 +160,9 @@ impl Lane {
             }
         }
 
-        // 高 PTS 直播源的 WebVTT 常漏写 X-TIMESTAMP-MAP：若全组均无 map、非裁切首组且按原规则全员落在起点前，
+        // 高 PTS 直播源的 WebVTT 常漏写 X-TIMESTAMP-MAP：若全组均无 map 且按原规则全员落在起点前，
         // 按相对时间（分片独立从 0 计时或组内连续相对时间）对齐到 start_us。
-        if !any_map
-            && !clipped
-            && total_cues > 0
-            && cues.is_empty()
-            && reference_us >= HIGH_PTS_THRESHOLD_US
-        {
+        if !any_map && total_cues > 0 && cues.is_empty() && reference_us >= HIGH_PTS_THRESHOLD_US {
             let per_segment = is_per_segment_relative(&parsed_segments);
             let mut seg_offset_us: i64 = 0;
             discarded_here = 0;
@@ -180,17 +175,14 @@ impl Lane {
                 for cue in &parsed.cues {
                     match shift_cue(cue.clone(), shift, start_us) {
                         Some(cue) => cues.push(cue),
+                        None if clipped => {}
                         None => discarded_here += 1,
                     }
                 }
                 seg_offset_us =
                     seg_offset_us.saturating_add(i64::try_from(*duration_us).unwrap_or(i64::MAX));
             }
-        } else if !any_map
-            && !clipped
-            && total_cues > 0
-            && is_per_segment_relative(&parsed_segments)
-        {
+        } else if !any_map && total_cues > 0 && is_per_segment_relative(&parsed_segments) {
             // 即使 reference_us 接近 0，每片各自从 0 重新计时的无 map 字幕也须累计分片偏移，否则会全部重叠在 0 处。
             cues.clear();
             discarded_here = 0;
@@ -200,6 +192,7 @@ impl Lane {
                 for cue in &parsed.cues {
                     match shift_cue(cue.clone(), shift, start_us) {
                         Some(cue) => cues.push(cue),
+                        None if clipped => {}
                         None => discarded_here += 1,
                     }
                 }
@@ -381,15 +374,15 @@ pub fn align_subtitles(
     groups: &[Vec<TrackSegments>],
     clip: Option<Clip>,
 ) -> Result<Vec<SubtitleCues>, Error> {
-    align_subtitles_from(groups, 0, clip)
+    let track_count = groups.first().map_or(0, Vec::len);
+    align_subtitles_from(groups, &vec![0; track_count], clip)
 }
 
-/// 同 [`align_subtitles`]，另接受首组在原播放列表时间线上的起始偏移 `timeline_start_us`（微秒）：
-/// 当下载阶段已按 `clip` 跳过前置分片时，避免对本身已带全局时间戳的分片重复叠加偏移，同时保证每片归零型字幕仍按
-/// `timeline_start_us` 正确对齐到原时间线后再裁切 `[clip.start, clip.end)`。
+/// 同 [`align_subtitles`]，另接受每条字幕轨在原播放列表时间线上的首片起点 `track_starts_us`（微秒）：
+/// 当下载阶段已按 `clip` 跳过前置分片时，各轨按自身实际首片起点还原原时间线，再统一按 `[clip.start, clip.end)` 裁切。
 pub fn align_subtitles_from(
     groups: &[Vec<TrackSegments>],
-    timeline_start_us: i64,
+    track_starts_us: &[i64],
     clip: Option<Clip>,
 ) -> Result<Vec<SubtitleCues>, Error> {
     crate::clip::check_clip(clip)?;
@@ -407,7 +400,9 @@ pub fn align_subtitles_from(
     let clip_start_us = clip.map_or(0, |c| micros(c.start));
     let clip_end_us = clip.and_then(|c| c.end).map_or(i64::MAX, micros);
     let mut lanes: Vec<Lane> = (0..track_count).map(|t| Lane::new(t, None)).collect();
-    let mut group_start_us: i64 = timeline_start_us;
+    let mut track_cursors: Vec<i64> = (0..track_count)
+        .map(|t| track_starts_us.get(t).copied().unwrap_or(0))
+        .collect();
     for (group_index, tracks) in groups.iter().enumerate() {
         let group_duration_us: i64 = tracks
             .iter()
@@ -424,17 +419,13 @@ pub fn align_subtitles_from(
                 group: group_index,
                 track: track_index,
             };
-            let (reference_us, absolute_first_group) =
-                first_group_reference(segments, at, group_index == 0, timeline_start_us)?;
-            let base = if absolute_first_group {
-                0
-            } else {
-                group_start_us
-            };
-            let offset_us = base.saturating_sub(reference_us);
+            let cursor_us = track_cursors[track_index];
+            let (reference_us, base_us) =
+                first_group_reference(segments, at, group_index == 0, cursor_us)?;
+            let offset_us = base_us.saturating_sub(reference_us);
             lanes[track_index].load_group(group_index, segments, reference_us, offset_us, false)?;
+            track_cursors[track_index] = cursor_us.saturating_add(group_duration_us);
         }
-        group_start_us = group_start_us.saturating_add(group_duration_us);
     }
     let mut out = Vec::with_capacity(track_count);
     for lane in lanes {
@@ -459,34 +450,62 @@ pub fn align_subtitles_from(
     Ok(out)
 }
 
-/// 纯字幕模式下估算单组媒体参考起点及首组是否已处于源全局时间线（无需叠加 `timeline_start_us`）。
+/// 纯字幕模式下估算单组媒体参考起点 `reference_us` 与输出时间线基准 `base_us`。
 fn first_group_reference(
     segments: &TrackSegments,
     at: Origin,
     is_first_group: bool,
     timeline_start_us: i64,
-) -> Result<(i64, bool), Error> {
-    let mut reference_us = None;
-    let mut has_map = false;
-    let mut max_end_us: i64 = 0;
+) -> Result<(i64, i64), Error> {
+    let mut parsed_segments = Vec::with_capacity(segments.segments.len());
+    let mut origins = Vec::new();
+    let mut min_start_us = i64::MAX;
+    let mut max_end_us = 0i64;
     for segment in &segments.segments {
         let parsed = read(&segment.path, at)?;
-        if let Some(map) = parsed.map {
-            has_map = true;
-            if reference_us.is_none()
-                && let Some(origin) = TimestampMap::media_us(Some(&map), 0)
-            {
-                reference_us = Some(origin.max(0));
-            }
+        if let Some(map) = parsed.map
+            && let Some(origin) = TimestampMap::media_us(Some(&map), 0)
+        {
+            origins.push(origin.max(0));
         }
         for cue in &parsed.cues {
+            min_start_us = min_start_us.min(cue.start_us);
             max_end_us = max_end_us.max(cue.end_us);
         }
+        parsed_segments.push((segment.duration_us, parsed));
     }
-    let reference = reference_us.unwrap_or(0);
-    let already_global =
-        is_first_group && timeline_start_us > 0 && (has_map || max_end_us > timeline_start_us);
-    Ok((reference, already_global))
+    let reference = origins.first().copied().unwrap_or(0);
+    if !is_first_group || timeline_start_us <= 0 {
+        return Ok((reference, timeline_start_us));
+    }
+    if !origins.is_empty() {
+        let all_zero_origin = origins.iter().all(|&o| o == 0);
+        let first_dur = segments
+            .segments
+            .first()
+            .map_or(0, |s| i64::try_from(s.duration_us).unwrap_or(i64::MAX));
+        let looks_global = all_zero_origin
+            && (min_start_us >= timeline_start_us
+                || max_end_us > first_dur.saturating_add(2_000_000));
+        return Ok((reference, if looks_global { 0 } else { timeline_start_us }));
+    }
+    if is_per_segment_relative(&parsed_segments) {
+        return Ok((0, timeline_start_us));
+    }
+    let single_segment_zero_based = parsed_segments.len() == 1
+        && min_start_us < timeline_start_us
+        && max_end_us
+            <= i64::try_from(parsed_segments[0].0)
+                .unwrap_or(i64::MAX)
+                .saturating_add(1_000_000);
+    Ok((
+        0,
+        if single_segment_zero_based {
+            timeline_start_us
+        } else {
+            0
+        },
+    ))
 }
 
 /// 判断无 X-TIMESTAMP-MAP 的多片字幕是否为每片各自从 0 重新计时：至少两片含 cue，不存在与前一片完全相同的跨片重复 cue

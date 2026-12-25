@@ -57,7 +57,7 @@ pub fn parse_srt(bytes: &[u8]) -> Result<WebVtt, Error> {
                 end_us,
                 id,
                 settings: String::new(),
-                text: payload.join("\n"),
+                text: crate::escape_srt_markup(&payload.join("\n")),
             }),
             _ => parsed.skipped += 1,
         }
@@ -151,5 +151,16 @@ mod tests {
         assert_eq!(parsed.cues.len(), 1);
         assert_eq!(parsed.cues[0].text, "ok");
         assert_eq!(parsed.skipped, 2);
+    }
+
+    #[test]
+    fn escapes_literal_angle_brackets_and_ampersands_in_srt_text() {
+        let srt = "1\n00:00:01,000 --> 00:00:03,000\n<b>Price < $10 & <3></b>\n";
+        let parsed = parse_srt(srt.as_bytes()).unwrap();
+        assert_eq!(
+            crate::srt_text(&parsed.cues[0].text),
+            "<b>Price < $10 & <3></b>"
+        );
+        assert_eq!(crate::plain_text(&parsed.cues[0].text), "Price < $10 & <3>");
     }
 }

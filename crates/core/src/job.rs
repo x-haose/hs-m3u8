@@ -154,21 +154,21 @@ pub(crate) async fn prepare(output: &ResolvedOutput) -> Result<Option<Lock>, Err
     Ok(lock)
 }
 
-/// 按任务目录记录的选轨（及可选导入的外部字幕）加上另存的字幕文件（见
+/// 按本次目标选轨（`target_record`，换源补轨时反映即将落盘的新轨）及可选导入的外部字幕加上另存的字幕文件（见
 /// [`ResolvedOutput::with_subtitle_files`]），并在下载之前核对它们（见 [`output::check_more`]）。
 async fn with_subtitle_files(
     output: &ResolvedOutput,
     dir: &WorkDir,
     external_subtitles: &[crate::remux::ExternalSubtitle],
 ) -> Result<ResolvedOutput, Error> {
-    let mut subtitles: Vec<(Option<&str>, bool)> = dir
-        .record()
+    let target = dir.target_record();
+    let mut subtitles: Vec<(Option<&str>, bool)> = target
         .selection
         .iter()
         .flat_map(|s| &s.subtitles)
         .map(|s| (s.language.as_deref(), s.forced))
         .collect();
-    if subtitles.is_empty() && dir.record().subtitle_only {
+    if subtitles.is_empty() && target.subtitle_only {
         // 单层媒体清单仅下字幕时无 selection，固定产出一个字幕文件
         subtitles.push((None, false));
     }
@@ -393,6 +393,16 @@ pub(crate) async fn merge_recorded(
     }
     if record.audio_only {
         output.require_no_hls()?;
+    }
+    if output.subtitles_only.is_some() && !record.subtitle_only {
+        return Err(Error::InvalidInput(
+            "仅输出字幕文件只支持纯字幕任务目录；从音视频录制另存字幕请使用 SubtitleOutput".into(),
+        ));
+    }
+    if !record.audio_only && record.subtitle_only && output.subtitles_only.is_none() {
+        return Err(Error::InvalidInput(
+            "纯字幕任务目录只能输出字幕文件（Target::Subtitles）".into(),
+        ));
     }
     let dir = WorkDir::open(root, record, lock, SelectionCheck::SameTracks).await?;
     let streams = dir.record().streams();

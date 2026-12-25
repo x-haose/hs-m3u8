@@ -23,9 +23,9 @@ use crate::{
 ///
 /// 字幕轨（[`Streams::Subtitles`]）不经 FFmpeg 读，不参与组间的偏移；一组里可以没有字幕分片。各组的字幕按
 /// X-TIMESTAMP-MAP 对齐到这一组的画面（RFC 8216 3.5：cue 的媒体时刻为 MPEGTS + (cue − LOCAL)，没有映射时本地 0 即媒体
-/// 0，33 位回绕按本组起点展开），开始早于本组起点的从起点开始，起止换到 1 毫秒；跨分片重复的 cue 只留一条。每组写完后
-/// 按本组实际音视频结束时刻截短跨界 cue，避免推后下一组字幕或拉长输出总时长。丢掉的计入
-/// [`crate::StreamReport::discarded_cues`] 与 [`SubtitleCues::discarded_cues`]。`subtitles` 定字幕怎样进输出。
+/// 0，33 位回绕按本组起点展开），开始早于本组起点的从起点开始，起止换到 1 毫秒；跨分片重复的 cue 只留一条。未裁切时结束
+/// 晚于本组画面的 cue 保持原长，丢掉的计入 [`crate::StreamReport::discarded_cues`] 与 [`SubtitleCues::discarded_cues`]。
+/// `subtitles` 定字幕怎样进输出。
 pub fn remux(
     tracks: &[Track],
     groups: &[DiscontinuityGroup],
@@ -287,6 +287,7 @@ fn write_groups(
         muxer: &mut muxer,
         ext_sources: &mut ext_sources,
         lanes: &mut lanes,
+        hls_media_outputs,
         hls_lane_count,
         progress: &control.progress,
     };
@@ -323,6 +324,7 @@ struct GroupWriteCtx<'a> {
     muxer: &'a mut Muxer,
     ext_sources: &'a mut Vec<Source>,
     lanes: &'a mut [Lane],
+    hls_media_outputs: usize,
     hls_lane_count: usize,
     progress: &'a WriteProgress,
 }
@@ -330,7 +332,7 @@ struct GroupWriteCtx<'a> {
 impl GroupWriteCtx<'_> {
     /// 写出一组（各输入已读到每路流的第一个包）：各输入按回绕对齐（见 [`wrap_shifts_us`]），再按全组共用的偏移平移时间戳，
     /// 字幕轨按同一偏移对齐（见 [`Lane::load_group`]），按 DTS 交错写出，写出前核对时间戳没有往前跳（见
-    /// [`Source::check_jump`]）。写完本组后按本组实际音视频结束时刻截短本组 HLS 字幕轨的跨界 cue。
+    /// [`Source::check_jump`]）。跨组外部音频与外部字幕同步按时钟交错写出，且不干扰后续 HLS 组的偏移。
     fn write(
         &mut self,
         group: usize,
@@ -339,7 +341,8 @@ impl GroupWriteCtx<'_> {
         tracks: &[TrackSegments],
     ) -> Result<(), Error> {
         let wraps = wrap_shifts_us(&sources);
-        let (offset_us, reference_us) = offset_of(self.muxer, group, &sources, &wraps)?;
+        let (offset_us, reference_us) =
+            offset_of(self.muxer, group, &sources, &wraps, self.hls_media_outputs)?;
         for (source, wrap_us) in sources.iter_mut().zip(wraps) {
             source.offset_us = wrap_us + offset_us;
         }
@@ -354,16 +357,12 @@ impl GroupWriteCtx<'_> {
         let mut clock_us: Option<i64> = None;
         // 各轨已报为写完的文件数（见 [`WriteProgress`]）
         let mut written = vec![0u64; tracks.len()];
-        let active_lanes = if is_last_group {
-            self.lanes.len()
-        } else {
-            self.hls_lane_count
-        };
         let progress = self.progress;
         self.muxer.interleave_bounded(
             &mut all_sources,
             if is_last_group { None } else { Some(hls_count) },
-            &mut self.lanes[..active_lanes],
+            self.lanes,
+            self.hls_lane_count,
             |source, packet, mapping, dts_us| {
                 if matches!(source.at, Origin::Track { .. }) {
                     source.check_jump(packet, mapping, dts_us, clock_us)?;
@@ -397,6 +396,7 @@ fn offset_of(
     group: usize,
     sources: &[Source],
     wraps_us: &[i64],
+    hls_media_outputs: usize,
 ) -> Result<(i64, i64), Error> {
     let mut first_dts_us: Vec<Option<i64>> = vec![None; muxer.outputs()];
     for (source, &wrap_us) in sources.iter().zip(wraps_us) {
@@ -407,7 +407,10 @@ fn offset_of(
         }
     }
     let min_pts_us = earliest_us(sources, wraps_us).ok_or(Error::EmptyGroup { group })?;
-    let (ends_us, last_dts_us): (Vec<_>, Vec<_>) = muxer.written_until().into_iter().unzip();
+    let (ends_us, last_dts_us): (Vec<_>, Vec<_>) = muxer
+        .written_until(Some(hls_media_outputs))
+        .into_iter()
+        .unzip();
     let offset_us = group_offset(
         &ends_us,
         &last_dts_us,

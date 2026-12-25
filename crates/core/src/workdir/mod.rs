@@ -63,6 +63,7 @@ use crate::{
 const JOB_FILE: &str = "job.json";
 const LOCK_FILE: &str = "lock";
 const TRACKS_DIR: &str = "tracks";
+pub(crate) const SUPPLEMENT_DIR: &str = "supplement";
 const DATA_FILE: &str = "data";
 
 /// 任务目录中各文件的路径。
@@ -187,14 +188,19 @@ pub(crate) struct SourceChange {
 }
 
 impl WorkDir {
-    /// 任务目录已存在时加锁，不存在时为 None、什么也不建；检查同 [`WorkDir::open`]（没有 `job.json` 时须为空）。
-    /// 任务开头用它挡住同时使用这个目录的任务，再收拾上次写输出留下的东西；锁随后交给 [`WorkDir::open`]。
+    /// 任务目录已存在时加锁，不存在时为 None、什么也不建；检查同 [`WorkDir::open`]（没有 `job.json` 且没有本库输出
+    /// 提交记录 `outputs.json` 时须为空）。
+    /// 任务开头用它挡住同时使用这个目录的任务，再收拾上次写输出留下的东西；锁随后交给 [`WorkDir::open`] 或
+    /// [`LocalWorkDir::open`]。
     pub(crate) async fn lock_existing(root: PathBuf) -> Result<Option<Lock>, Error> {
         blocking(move || {
             if !exists(&root)? {
                 return Ok(None);
             }
-            if !exists(&root.join(JOB_FILE))? {
+            let has_job = exists(&root.join(JOB_FILE))?;
+            let has_outputs =
+                entries::kind_of(&root.join(outputs::OUTPUTS_FILE))?.is_some_and(|k| k.is_file());
+            if !has_job && !has_outputs {
                 ensure_empty(&root)?;
             }
             acquire(&root).map(Some)
@@ -233,6 +239,15 @@ impl WorkDir {
         match &self.pending {
             Some(pending) if self.adopted.load(Ordering::Relaxed) => &pending.record,
             _ => &self.record,
+        }
+    }
+
+    /// 本次运行最终目标记录：有待核对的 `pending` 时返回目标新记录，否则同 [`WorkDir::record`]。
+    /// 用于在下载前按本次目标选轨注册另存字幕输出路径，避免换源补轨追加字幕时输出路径数与实际字幕轨数不匹配。
+    pub(crate) fn target_record(&self) -> &HlsRecord {
+        match &self.pending {
+            Some(pending) => &pending.record,
+            None => &self.record,
         }
     }
 
@@ -311,6 +326,69 @@ impl WorkDir {
         let WorkDir { layout, lock, .. } = self;
         remove_all(layout.root, lock).await
     }
+}
+
+/// 纯本地补轨使用的受锁临时工作目录：拒绝借用已有 `job.json` 的任务目录或非空用户目录，
+/// 仅在白名单 `supplement/` 子目录与 `outputs.json` 中落盘，退出时沿用 [`WorkDir::remove`] 的安全清理顺序。
+pub(crate) struct LocalWorkDir {
+    root: PathBuf,
+    lock: Lock,
+}
+
+impl LocalWorkDir {
+    pub(crate) async fn open(root: PathBuf, lock: Option<Lock>) -> Result<LocalWorkDir, Error> {
+        blocking(move || {
+            let lock = match lock {
+                Some(lock) => {
+                    if exists(&root.join(JOB_FILE))? {
+                        return Err(Error::WorkDir {
+                            path: root,
+                            problem: WorkDirProblem::NotEmpty,
+                        });
+                    }
+                    ensure_empty_local_supplement(&root)?;
+                    lock
+                }
+                None => {
+                    fs::create_dir_all(&root).map_err(io_error("创建", &root))?;
+                    if exists(&root.join(JOB_FILE))? {
+                        return Err(Error::WorkDir {
+                            path: root,
+                            problem: WorkDirProblem::NotEmpty,
+                        });
+                    }
+                    ensure_empty_local_supplement(&root)?;
+                    acquire(&root)?
+                }
+            };
+            Ok(LocalWorkDir { root, lock })
+        })
+        .await?
+    }
+
+    pub(crate) async fn remove(self) -> Option<Leftover> {
+        remove_all(self.root, self.lock).await
+    }
+}
+
+/// 校验纯本地补轨工作目录不含非本库文件（允许锁文件、`.part`、残留 `outputs.json` 与本库 `supplement/`）。
+fn ensure_empty_local_supplement(root: &Path) -> Result<(), Error> {
+    for entry in entries::list(root)? {
+        if entry.is_system_file() {
+            continue;
+        }
+        let name = entry.name.to_string_lossy();
+        let partial = name.ends_with(".part") && entry.kind.is_file();
+        let outputs = name == outputs::OUTPUTS_FILE && entry.kind.is_file();
+        let sup_dir = name == SUPPLEMENT_DIR && entry.kind.is_dir();
+        if name != LOCK_FILE && !partial && !outputs && !sup_dir {
+            return Err(Error::WorkDir {
+                path: root.to_path_buf(),
+                problem: WorkDirProblem::NotEmpty,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// 持着 `lock` 删除整个任务目录 `root`，不中途停下（见 [`WorkDir::remove`]）。
@@ -447,7 +525,7 @@ fn open(
     let job_path = root.join(JOB_FILE);
     let lock = lock_or_create(&root, lock)?;
     // 记录与当前请求对不上、或还没有已完成的内容时要清空目录：清空前先确认 tracks 不是别人的东西
-    track_dirs(&root)?;
+    let existing_disk_slots: Vec<usize> = track_dirs(&root)?.into_iter().map(|(s, _)| s).collect();
     let conflict = |problem| Error::WorkDir {
         path: root.clone(),
         problem,
@@ -460,7 +538,9 @@ fn open(
             record: recorded,
             tails,
         }) if check == SelectionCheck::Append => {
-            let (slots, reused) = recorded.append_plan(&record).map_err(conflict)?;
+            let (slots, reused) = recorded
+                .append_plan(&record, &existing_disk_slots)
+                .map_err(conflict)?;
             Some((*recorded.clone(), tails.clone(), Some((slots, reused))))
         }
         Some(Recorded::Hls {

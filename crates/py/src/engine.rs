@@ -225,7 +225,9 @@ fn start_job(
 #[gen_stub_pyfunction]
 #[pyfunction]
 fn file_sha256<'py>(py: Python<'py>, path: PyPath) -> PyResult<Bound<'py, PyBytes>> {
-    let digest = core::file_sha256(&path.0).map_err(|error| to_pyerr(py, error))?;
+    let digest = py
+        .detach(|| core::file_sha256(&path.0))
+        .map_err(|error| to_pyerr(py, error))?;
     Ok(PyBytes::new(py, &digest))
 }
 

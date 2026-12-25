@@ -27,7 +27,8 @@ use crate::resolve::{self, ResolveMode, SubtitleScope};
 use crate::selection::{AudioStreams, track_kinds};
 use crate::vod::{self, Plan};
 use crate::workdir::{
-    HlsRecord, RecordKind, SelectionCheck, WorkDir, preference_digest, url_digest,
+    HlsRecord, LocalWorkDir, RecordKind, SUPPLEMENT_DIR, SelectionCheck, WorkDir,
+    preference_digest, url_digest,
 };
 use crate::{Error, MergedOutput, Output, Progress, Stage, SubtitleFile, blocking};
 
@@ -54,17 +55,17 @@ pub(crate) async fn run(
     cancel: CancellationToken,
     progress: watch::Sender<Progress>,
 ) -> Result<Output, Error> {
-    // 1. 联网前强核验已有成品文件身份与流结构
+    // 1. 先加锁并恢复上次原地覆盖中断挪开的旧成品（commit::recover），再强核验已有成品身份与流结构
+    let mut lock = job::prepare(&output).await?;
     let base_path = output::absolute_path(&request.base.path)?;
     let expected_sha256 = request.base.expected_sha256;
     let base_check_path = base_path.clone();
     let (base_streams, existing_sub_labels) =
         blocking(move || verify_base_file(&base_check_path, expected_sha256)).await??;
-
-    let mut lock = job::prepare(&output).await?;
     let mut remote_audio: Vec<ExternalAudio> = Vec::new();
     let mut remote_subtitles: Vec<ExternalSubtitle> = Vec::new();
     let mut work_dir_handle: Option<WorkDir> = None;
+    let mut local_dir_handle: Option<LocalWorkDir> = None;
     let mut downloaded_segments = 0usize;
     let mut downloaded_bytes = 0u64;
     let mut missed = Vec::new();
@@ -90,7 +91,7 @@ pub(crate) async fn run(
         .await?
         .expect("补轨模式不按旧记录找回");
 
-        if resolved.is_live() {
+        if resolved.tracks.iter().any(|t| !t.playlist.ended) {
             return Err(Error::InvalidInput("对已有成品补轨不支持直播清单".into()));
         }
         let streams = resolved.streams();
@@ -165,15 +166,21 @@ pub(crate) async fn run(
                 .sum();
             downloaded_bytes = progress.borrow().bytes;
 
-            let stage_dir = dir.layout().root().join("supplement");
+            let stage_dir = dir.layout().root().join(SUPPLEMENT_DIR);
             let labels =
                 crate::selection::track_labels(dir.record().selection.as_ref(), streams.len());
             let stage_clip = StageClip {
                 audio: plan.clip().map(vod::Clipping::wanted),
                 subtitles: plan.clip().map(vod::Clipping::clip),
-                timeline_start_us: plan.clip().map_or(0, |c| {
-                    i64::try_from(c.source_start_us()).unwrap_or(i64::MAX)
-                }),
+                track_starts_us: plan.clip().map_or_else(
+                    || vec![0; streams.len()],
+                    |c| {
+                        c.track_source_starts_us()
+                            .iter()
+                            .map(|&us| i64::try_from(us).unwrap_or(i64::MAX))
+                            .collect()
+                    },
+                ),
             };
             let (built_audio, built_subs) = blocking({
                 let cancel = cancel.clone();
@@ -195,21 +202,35 @@ pub(crate) async fn run(
         }
     }
 
-    // 3. 汇总全部新增轨道并准备另存字幕输出路径（纯本地模式先确保临时工作目录存在）
+    // 3. 汇总全部新增轨道并准备另存字幕输出路径（纯本地模式经受锁白名单 LocalWorkDir 管控，绝不误删非本库目录）
     if work_dir_handle.is_none() {
-        let dir = output.work_dir.clone();
-        blocking(move || std::fs::create_dir_all(&dir).map_err(io_error("创建", &dir))).await??;
+        local_dir_handle = Some(LocalWorkDir::open(output.work_dir.clone(), lock.take()).await?);
     }
+    let stage_dir = output.work_dir.join(SUPPLEMENT_DIR);
     let mut all_ext_audio = remote_audio;
-    all_ext_audio.extend(request.external_audio);
+    if let Some(base_clip) = request.base.clip
+        && !request.external_audio.is_empty()
+    {
+        let stage = stage_dir.clone();
+        let user_audio = request.external_audio;
+        let cancel_clone = cancel.clone();
+        let work_root = output.work_dir.clone();
+        let clipped_audio = blocking(move || {
+            clip_external_audio(&stage, &user_audio, base_clip, &cancel_clone, &work_root)
+        })
+        .await??;
+        all_ext_audio.extend(clipped_audio);
+    } else {
+        all_ext_audio.extend(request.external_audio);
+    }
     let mut all_ext_subtitles = remote_subtitles;
     if let Some(base_clip) = request.base.clip
         && !request.external_subtitles.is_empty()
     {
-        let stage_dir = output.work_dir.join("supplement");
+        let stage = stage_dir.clone();
         let user_subs = request.external_subtitles;
         let clipped_subs =
-            blocking(move || clip_external_subtitles(&stage_dir, &user_subs, base_clip)).await??;
+            blocking(move || clip_external_subtitles(&stage, &user_subs, base_clip)).await??;
         all_ext_subtitles.extend(clipped_subs);
     } else {
         all_ext_subtitles.extend(request.external_subtitles);
@@ -232,7 +253,21 @@ pub(crate) async fn run(
         blocking(move || output::check_more(&checked)).await??;
     }
 
-    // 4. 混流至临时文件并原子换上目标路径（失败时原成品分毫未动）
+    // 4. 经过网络下载且提供了 expected_sha256 时在混流前二次复核，关闭 TOCTOU 窗口
+    if work_dir_handle.is_some()
+        && let Some(expected) = expected_sha256
+    {
+        let recheck_path = base_path.clone();
+        blocking(move || {
+            let actual = file_sha256(&recheck_path)?;
+            if actual != expected {
+                return Err(Error::BaseFileMismatch { path: recheck_path });
+            }
+            Ok(())
+        })
+        .await??;
+    }
+    // 5. 混流至 Commit 管理的临时文件并原子换上目标路径（无嵌套 .part.part，失败时原成品分毫未动）
     if cancel.is_cancelled() {
         return Err(Error::Cancelled);
     }
@@ -272,7 +307,7 @@ pub(crate) async fn run(
                 keep_existing,
                 mode,
             };
-            let written = hs_m3u8_remux::merge_files_with_subtitles(
+            let written = hs_m3u8_remux::write_files_with_subtitles(
                 &base_input,
                 external,
                 sub_opts,
@@ -287,15 +322,15 @@ pub(crate) async fn run(
     })
     .await??;
 
-    // 清理本次临时目录
+    // 按白名单与持锁顺序安全清理工作目录
     if let Some(dir) = work_dir_handle {
         if !output.keep_work_dir {
-            let stage_dir = dir.layout().root().join("supplement");
-            let _ = std::fs::remove_dir_all(&stage_dir);
             leftovers.extend(dir.remove().await);
         }
-    } else if !output.keep_work_dir {
-        let _ = std::fs::remove_dir_all(&output.work_dir);
+    } else if let Some(local_dir) = local_dir_handle
+        && !output.keep_work_dir
+    {
+        leftovers.extend(local_dir.remove().await);
     }
     drop(lock);
 
@@ -360,6 +395,45 @@ fn verify_base_file(
     Ok((streams, info.subtitle_labels))
 }
 
+/// 按已有成品的时间线范围无损预裁切本地外部音轨并落盘到临时 MKV，与远程音轨及外部字幕保持同一时间基准。
+fn clip_external_audio(
+    stage_dir: &Path,
+    audio: &[ExternalAudio],
+    clip: hs_m3u8_remux::Clip,
+    cancel: &CancellationToken,
+    work_root: &Path,
+) -> Result<Vec<ExternalAudio>, Error> {
+    std::fs::create_dir_all(stage_dir).map_err(io_error("创建", stage_dir))?;
+    let mut out = Vec::with_capacity(audio.len());
+    for (idx, ext) in audio.iter().enumerate() {
+        let path = stage_dir.join(format!("ext_audio_{idx}.mkv"));
+        let token = cancel.clone();
+        let control = Control {
+            cancel: Cancel::new(move || token.is_cancelled()),
+            progress: WriteProgress::default(),
+            clip: Some(clip),
+        };
+        hs_m3u8_remux::write_files_with_subtitles(
+            &[FileInput {
+                path: ext.path.clone(),
+                streams: ext.streams.clone(),
+            }],
+            ExternalInputs::default(),
+            MergeSubtitles::default(),
+            &path,
+            Container::Matroska,
+            &control,
+        )
+        .map_err(|e| output::remux_error(e, work_root))?;
+        out.push(ExternalAudio {
+            path,
+            streams: Streams::AllAudio { video: false },
+            label: ext.label.clone(),
+        });
+    }
+    Ok(out)
+}
+
 /// 按已有成品的时间线范围裁切外部字幕并落盘到临时 WebVTT，使外部字幕与远程补下字幕保持同一时间基准。
 fn clip_external_subtitles(
     stage_dir: &Path,
@@ -418,7 +492,7 @@ fn clip_external_subtitles(
 struct StageClip {
     audio: Option<hs_m3u8_remux::Clip>,
     subtitles: Option<hs_m3u8_remux::Clip>,
-    timeline_start_us: i64,
+    track_starts_us: Vec<i64>,
 }
 
 /// 把下载好的远程独立音轨与字幕轨分别落为临时 MKV 音频文件与对齐裁切后的 WebVTT 文件。
@@ -483,12 +557,12 @@ fn stage_remote_tracks(
                     .collect()
             })
             .collect();
-        let aligned = hs_m3u8_remux::align_subtitles_from(
-            &sub_groups,
-            clip.timeline_start_us,
-            clip.subtitles,
-        )
-        .map_err(|e| output::remux_error(e, work_root))?;
+        let sub_starts: Vec<i64> = sub_tracks_indices
+            .iter()
+            .map(|&i| clip.track_starts_us.get(i).copied().unwrap_or(0))
+            .collect();
+        let aligned = hs_m3u8_remux::align_subtitles_from(&sub_groups, &sub_starts, clip.subtitles)
+            .map_err(|e| output::remux_error(e, work_root))?;
         for (&track_idx, cues) in sub_tracks_indices.iter().zip(aligned) {
             let vtt_path: PathBuf = stage_dir.join(format!("sub_{track_idx}.vtt"));
             let text = hs_m3u8_subtitle::webvtt(&cues.cues);

@@ -65,7 +65,7 @@ pub use crate::codecs::{Codec, Container};
 pub use crate::error::{Error, FfmpegError, Origin, Unsupported};
 pub use crate::files::{
     ExternalAudio, ExternalInputs, ExternalSubtitle, FileInput, FileStreamsInfo, MergeSubtitles,
-    merge_files, merge_files_with_subtitles, probe_file_streams,
+    merge_files, merge_files_with_subtitles, probe_file_streams, write_files_with_subtitles,
 };
 pub use crate::hls::{check, remux, remux_with_external};
 pub use crate::iso639::{language_aliases, same_language};

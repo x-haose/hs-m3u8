@@ -683,7 +683,7 @@ class ExternalSubtitle:
     def __repr__(self) -> builtins.str: ...
     def __new__(cls, path: builtins.str | os.PathLike[str], *, language: typing.Optional[builtins.str] = None, name: typing.Optional[builtins.str] = None, default: builtins.bool = False, forced: builtins.bool = False, offset_ms: builtins.int = 0) -> ExternalSubtitle:
         r"""
-        各参数即同名属性；`offset_ms` 默认 0。
+        各参数即同名属性；`offset_ms` 默认 0，换算为微秒溢出时抛 `InvalidInputError`。
         """
 
 class FetchErrorKind:

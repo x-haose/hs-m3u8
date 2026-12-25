@@ -105,6 +105,40 @@ pub fn merge_files(
     .map(|merged| merged.report)
 }
 
+/// 同 [`merge_files_with_subtitles`]，直接写出到调用方已管理的临时路径 `temp`（不额外追加 `.part` 后缀、不改名），
+/// 供 `Commit` 原子替换流程复用，避免崩溃时在输出旁残留双层 `.part.part` 孤儿文件；失败时删除 `temp`。
+pub fn write_files_with_subtitles(
+    inputs: &[FileInput],
+    external: ExternalInputs<'_>,
+    subtitles: MergeSubtitles,
+    temp: &Path,
+    container: Container,
+    control: &Control,
+) -> Result<Merged, Error> {
+    init();
+    check_clip(control.clip)?;
+    if inputs.is_empty() && external.audio.is_empty() {
+        return Err(Error::NoInputs);
+    }
+    let Some(path) = ffmpeg_path(temp) else {
+        return Err(Error::NonUtf8Path(temp.to_path_buf()));
+    };
+    let all_paths: Vec<&Path> = inputs
+        .iter()
+        .map(|f| f.path.as_path())
+        .chain(external.audio.iter().map(|a| a.path.as_path()))
+        .chain(external.subtitles.iter().map(|s| s.path.as_path()))
+        .collect();
+    check_not_input(&all_paths, &[temp])?;
+    clear_temp(temp)?;
+    let written = write_with_subtitles(inputs, external, subtitles, container, path, control)
+        .and_then(|merged| sync(temp).map(|()| merged));
+    if written.is_err() {
+        let _ = std::fs::remove_file(temp);
+    }
+    written
+}
+
 /// 同 [`merge_files`]，另支持导入带标注的本地外部音轨、本地外部文本字幕（WebVTT / SRT / TTML），以及保留已有输入文件内的
 /// 文本字幕流（SubRip / mov_text，自动适配目标容器编码并随 `control.clip` 同步裁切）。
 pub fn merge_files_with_subtitles(
@@ -266,7 +300,7 @@ fn write_with_subtitles(
     let subtitle_labels: Vec<Label> = if embed_subtitles {
         existing
             .iter()
-            .map(|(label, _)| label.clone())
+            .map(|(_, label, _)| label.clone())
             .chain(external.subtitles.iter().map(|s| s.label.clone()))
             .collect()
     } else {
@@ -290,9 +324,9 @@ fn write_with_subtitles(
     let codec = subtitles::Codec::of(container);
     let mut lanes = Vec::new();
     if read_subtitles {
-        for (i, _) in existing.iter().enumerate() {
+        for (i, (input_idx, _, _)) in existing.iter().enumerate() {
             lanes.push(Lane::external(
-                Origin::Input(i),
+                Origin::Input(*input_idx),
                 embed_subtitles.then_some((media_outputs + i, codec)),
             ));
         }
@@ -308,6 +342,11 @@ fn write_with_subtitles(
     for source in &mut sources {
         start(source)?;
     }
+    let origins_us: Vec<i64> = sources
+        .iter()
+        .take(inputs.len())
+        .map(|s| -s.offset_us)
+        .collect();
     let mut clip_start_us: i64 = 0;
     if let Some(clip) = control.clip {
         let origins: Vec<i64> = sources.iter().map(|s| -s.offset_us).collect();
@@ -329,8 +368,17 @@ fn write_with_subtitles(
             .and_then(|c| c.end)
             .map_or(i64::MAX, crate::clip::micros);
         let existing_len = existing.len();
-        for (i, (_, cues)) in existing.into_iter().enumerate() {
-            lanes[i].load_cues(cues, clip_start_us, clip_end_us)?;
+        for (i, (input_idx, _, raw_cues)) in existing.into_iter().enumerate() {
+            let origin_us = origins_us.get(input_idx).copied().unwrap_or(0);
+            let shifted: Vec<hs_m3u8_subtitle::Cue> = raw_cues
+                .into_iter()
+                .map(|mut cue| {
+                    cue.start_us = cue.start_us.saturating_sub(origin_us);
+                    cue.end_us = cue.end_us.saturating_sub(origin_us);
+                    cue
+                })
+                .collect();
+            lanes[i].load_cues(shifted, clip_start_us, clip_end_us)?;
         }
         for (i, ext_sub) in external.subtitles.iter().enumerate() {
             lanes[existing_len + i].load_external(ext_sub, clip_start_us, clip_end_us)?;
@@ -369,21 +417,15 @@ fn write_with_subtitles(
     })
 }
 
-/// 从 `inputs` 已有容器里读取 SubRip / mov_text 文本字幕流及其标注，按该输入最早媒体起始时刻归零。
+/// 从 `inputs` 已有容器里读取 SubRip / mov_text 文本字幕流及其标注（保留原始容器时间戳，由调用方按对应音视频
+/// 输入源的实际归零基点 `-source.offset_us` 平移归零）。
 fn read_existing_subtitles(
     inputs: &[FileInput],
     cancel: &Cancel,
-) -> Result<Vec<(Label, Vec<hs_m3u8_subtitle::Cue>)>, Error> {
+) -> Result<Vec<(usize, Label, Vec<hs_m3u8_subtitle::Cue>)>, Error> {
     let mut result = Vec::new();
     for (idx, file) in inputs.iter().enumerate() {
         let (mut input, _) = Input::file(&file.path, idx, cancel)?;
-        let origin_us = input
-            .context()
-            .streams()
-            .filter(|s| matches!(s.kind(), Some(StreamKind::Video | StreamKind::Audio)))
-            .filter_map(|s| Some(s.start_time()?.rescale(s.time_base(), MICROS)))
-            .min()
-            .unwrap_or(0);
         let mut sub_streams: Vec<(
             usize,
             CodecId,
@@ -430,14 +472,18 @@ fn read_existing_subtitles(
                 continue;
             };
             let text = match *codec {
-                CodecId::SUBRIP => std::str::from_utf8(data).ok().map(str::to_owned),
-                CodecId::MOV_TEXT => decode_mov_text(data),
+                CodecId::SUBRIP => std::str::from_utf8(data)
+                    .ok()
+                    .map(hs_m3u8_subtitle::escape_srt_markup),
+                CodecId::MOV_TEXT => {
+                    decode_mov_text(data).map(|s| hs_m3u8_subtitle::escape_plain_text(&s))
+                }
                 _ => None,
             };
             let Some(text) = text.filter(|t| !t.is_empty()) else {
                 continue;
             };
-            let start_us = pts.rescale(*tb, MICROS).saturating_sub(origin_us);
+            let start_us = pts.rescale(*tb, MICROS);
             let dur_us = dur.rescale(*tb, MICROS);
             if dur_us > 0 {
                 cues.push(hs_m3u8_subtitle::Cue {
@@ -450,7 +496,7 @@ fn read_existing_subtitles(
             }
         }
         for (_, _, _, label, cues) in sub_streams {
-            result.push((label, cues));
+            result.push((idx, label, cues));
         }
     }
     Ok(result)

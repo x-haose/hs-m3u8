@@ -13,7 +13,7 @@ mod webvtt;
 mod write;
 mod wvtt;
 
-pub use markup::{plain_text, srt_text};
+pub use markup::{escape_plain_text, escape_srt_markup, plain_text, srt_text};
 pub use srt::parse_srt;
 pub use ttml::ttml;
 pub use webvtt::{Error, TimestampMap, WebVtt, parse};
@@ -27,8 +27,10 @@ pub use wvtt::wvtt;
 pub fn parse_text(bytes: &[u8]) -> Result<WebVtt, Error> {
     let text = std::str::from_utf8(bytes).map_err(|_| Error::NotUtf8)?;
     let trimmed = text.strip_prefix('\u{FEFF}').unwrap_or(text).trim_start();
-    if trimmed.starts_with("WEBVTT") {
-        return parse(bytes);
+    if let Some(after) = trimmed.strip_prefix("WEBVTT")
+        && (after.is_empty() || after.starts_with([' ', '\t', '\r', '\n']))
+    {
+        return parse(trimmed.as_bytes());
     }
     if trimmed.starts_with('<') {
         let cues = ttml(trimmed)?;

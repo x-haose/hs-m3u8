@@ -209,6 +209,17 @@ impl OutputOptions {
             self.keep_work_dir,
             Some(self.subtitles.clone()),
         )?;
+        if let Some(sub) = &subtitles_only {
+            let work_lit = lexical(&resolved.work_dir);
+            let sub_lit = lexical(&sub.path);
+            if work_lit.starts_with(&sub_lit) || sub_lit.starts_with(&work_lit) {
+                return Err(Error::InvalidInput(format!(
+                    "输出与任务目录的路径不能相同或互相包含：{} 与 {}",
+                    resolved.work_dir.display(),
+                    sub.path.display()
+                )));
+            }
+        }
         resolved.subtitles_only = subtitles_only;
         Ok(resolved)
     }

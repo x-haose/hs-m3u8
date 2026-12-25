@@ -409,11 +409,17 @@ fn write_temps(
             .iter()
             .map(|g| g.iter().map(track_segments).collect())
             .collect();
-        let timeline_start_us = content.clip.as_ref().map_or(0, |c| {
-            i64::try_from(c.source_start_us()).unwrap_or(i64::MAX)
-        });
+        let track_starts_us: Vec<i64> = content.clip.as_ref().map_or_else(
+            || vec![0; content.streams.len()],
+            |c| {
+                c.track_source_starts_us()
+                    .iter()
+                    .map(|&us| i64::try_from(us).unwrap_or(i64::MAX))
+                    .collect()
+            },
+        );
         let clip = content.clip.as_ref().map(Clipping::clip);
-        let aligned = hs_m3u8_remux::align_subtitles_from(&groups, timeline_start_us, clip)
+        let aligned = hs_m3u8_remux::align_subtitles_from(&groups, &track_starts_us, clip)
             .map_err(|e| remux_error(e, &options.work_dir))?;
         write_subtitle_files(options, &aligned)?;
         return Ok(StagedOutput::SubtitlesOnly(aligned));
@@ -592,10 +598,26 @@ pub(crate) fn remux_error(error: hs_m3u8_remux::Error, work_dir: &Path) -> Error
         hs_m3u8_remux::Error::Unsupported(unsupported) => {
             Error::Unsupported(crate::Unsupported::Merge(unsupported))
         }
-        hs_m3u8_remux::Error::Unrecognized(path) => unrecognized_segment(work_dir, &path),
-        error @ (hs_m3u8_remux::Error::Fmp4 { .. }
-        | hs_m3u8_remux::Error::Fmp4OpenEnded { .. }
-        | hs_m3u8_remux::Error::Subtitle { .. }) => Error::WorkDir {
+        hs_m3u8_remux::Error::Unrecognized(path) => {
+            if path.starts_with(work_dir) {
+                unrecognized_segment(work_dir, &path)
+            } else {
+                Error::Remux(Box::new(hs_m3u8_remux::Error::Unrecognized(path)))
+            }
+        }
+        ref error @ (hs_m3u8_remux::Error::Fmp4 { ref path, .. }
+        | hs_m3u8_remux::Error::Fmp4OpenEnded { ref path, .. })
+            if path.starts_with(work_dir) =>
+        {
+            Error::WorkDir {
+                path: work_dir.to_path_buf(),
+                problem: WorkDirProblem::Corrupt(error.to_string()),
+            }
+        }
+        error @ hs_m3u8_remux::Error::Subtitle {
+            at: hs_m3u8_remux::Origin::Track { .. },
+            ..
+        } => Error::WorkDir {
             path: work_dir.to_path_buf(),
             problem: WorkDirProblem::Corrupt(error.to_string()),
         },

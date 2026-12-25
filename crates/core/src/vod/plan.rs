@@ -121,6 +121,8 @@ pub(crate) struct Clipping {
     clip: Clip,
     /// 可合并的各组里第一条音视频轨下载的部分在播放列表时间线上的起止，微秒；输出里首尾相接
     spans: Vec<Range<u64>>,
+    /// 各轨在首个可合并组里实际保留的首片在原播放列表时间线上的起点（微秒），与计划轨号一一对应
+    track_starts_us: Vec<u64>,
     /// 开头还可以往前多取一个分片：前面还有相接的
     extendable: bool,
 }
@@ -134,6 +136,11 @@ impl Clipping {
     /// 实际下载的首个可合并组在原播放列表时间线上的起点（微秒）。
     pub(crate) fn source_start_us(&self) -> u64 {
         self.spans.first().map_or(0, |s| s.start)
+    }
+
+    /// 各轨在首个可合并组里实际保留的首片在原播放列表时间线上的起点（微秒）。
+    pub(crate) fn track_source_starts_us(&self) -> &[u64] {
+        &self.track_starts_us
     }
 
     /// 输出（不裁时）时间线上的这一段。
@@ -462,6 +469,7 @@ fn keep_clip(
             duration: Duration::from_micros(at),
         });
     }
+    let mut track_starts_us = vec![0u64; tracks.len()];
     for (index, (track, runs)) in tracks.iter_mut().zip(runs).enumerate() {
         let segments = std::mem::take(&mut track.playlist.segments);
         let mut first_sub_run = true;
@@ -475,12 +483,20 @@ fn keep_clip(
                 .filter(|&i| overlaps(&times[i], span))
                 .collect();
             if streams[index] == Streams::Subtitles
+                && !(subtitle_anchor && index == media[0])
                 && first_sub_run
                 && let Some(&first_idx) = chosen.first()
                 && first_idx > 0
                 && !run[first_idx - 1].gap
             {
                 chosen.insert(0, first_idx - 1);
+            }
+            if first_sub_run {
+                if let Some(&first_idx) = chosen.first() {
+                    track_starts_us[index] = times[first_idx].start;
+                } else {
+                    track_starts_us[index] = span.start;
+                }
             }
             first_sub_run = false;
             if chosen.is_empty() && media.contains(&index) {
@@ -494,6 +510,7 @@ fn keep_clip(
     Ok(Clipping {
         clip,
         spans,
+        track_starts_us,
         extendable,
     })
 }

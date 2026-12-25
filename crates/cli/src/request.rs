@@ -186,19 +186,51 @@ fn sha256_hex(s: &str) -> Result<[u8; 32]> {
     Ok(bytes)
 }
 
+/// 按未转义逗号拆分外部轨道规格串；路径或名称中的字面逗号可写作 `\,`。
+fn split_escaped_commas(spec: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut chars = spec.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some(',') => current.push(','),
+                Some(other) => {
+                    current.push('\\');
+                    current.push(other);
+                }
+                None => current.push('\\'),
+            }
+        } else if ch == ',' {
+            parts.push(std::mem::take(&mut current));
+        } else {
+            current.push(ch);
+        }
+    }
+    parts.push(current);
+    parts
+}
+
 fn parse_external_audio(spec: &str) -> Result<h::remux::ExternalAudio> {
-    let mut parts = spec.split(',');
-    let path = parts
+    let parts = split_escaped_commas(spec);
+    let mut iter = parts.into_iter();
+    let path = iter
         .next()
         .filter(|s| !s.is_empty())
         .ok_or_else(|| invalid("--external-audio 缺少文件路径"))?;
     let mut label = h::remux::Label::default();
-    for item in parts {
+    for item in iter {
         if item == "default" {
             label.default = true;
         } else if let Some(v) = item.strip_prefix("lang=") {
+            if v.is_empty() {
+                return Err(invalid("--external-audio lang 不能为空"));
+            }
             label.language = Some(v.to_owned());
         } else if let Some(v) = item.strip_prefix("name=") {
+            if v.is_empty() {
+                return Err(invalid("--external-audio name 不能为空"));
+            }
             label.name = Some(v.to_owned());
         } else {
             return Err(invalid(format!("--external-audio 无法识别的项：{item}")));
@@ -212,21 +244,28 @@ fn parse_external_audio(spec: &str) -> Result<h::remux::ExternalAudio> {
 }
 
 fn parse_external_subtitle(spec: &str) -> Result<h::remux::ExternalSubtitle> {
-    let mut parts = spec.split(',');
-    let path = parts
+    let parts = split_escaped_commas(spec);
+    let mut iter = parts.into_iter();
+    let path = iter
         .next()
         .filter(|s| !s.is_empty())
         .ok_or_else(|| invalid("--external-subtitle 缺少文件路径"))?;
     let mut label = h::remux::Label::default();
     let mut offset_us: i64 = 0;
-    for item in parts {
+    for item in iter {
         if item == "default" {
             label.default = true;
         } else if item == "forced" {
             label.forced = true;
         } else if let Some(v) = item.strip_prefix("lang=") {
+            if v.is_empty() {
+                return Err(invalid("--external-subtitle lang 不能为空"));
+            }
             label.language = Some(v.to_owned());
         } else if let Some(v) = item.strip_prefix("name=") {
+            if v.is_empty() {
+                return Err(invalid("--external-subtitle name 不能为空"));
+            }
             label.name = Some(v.to_owned());
         } else if let Some(v) = item.strip_prefix("offset=") {
             let ms: i64 = v

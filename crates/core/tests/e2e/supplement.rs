@@ -657,3 +657,156 @@ async fn append_workdir_reuses_video_track_with_zero_video_requests() {
         "{err:?}"
     );
 }
+
+/// 审查回归：纯本地补轨绝不误删非空/已有任务目录；换源 URL 追加字幕另存 SRT 不 panic；
+/// 坏外部字幕归类为 Remux 而非 WorkDir::Corrupt；补轨拒绝 video_rule 与直播字幕。
+#[tokio::test(flavor = "multi_thread")]
+async fn supplement_and_append_edge_guards() {
+    let dir = test_dir("supplement_guards");
+    let server = Server::start().await;
+    put_multi_track_hls(&server);
+
+    // 1. 纯本地补轨遇到非空用户 work_dir 时拒绝触碰，用户文件 100% 完好
+    let base_path = dir.join("base.mp4");
+    std::fs::copy(fixtures().join("benchmark/base.mp4"), &base_path).unwrap();
+    let user_dir = dir.join("user_work");
+    std::fs::create_dir_all(&user_dir).unwrap();
+    let user_file = user_dir.join("precious.txt");
+    std::fs::write(&user_file, "do not delete").unwrap();
+    let good_srt = dir.join("ok.srt");
+    std::fs::write(
+        &good_srt,
+        "1\n00:00:00,200 --> 00:00:01,500\nPrice < $10 & <3\n",
+    )
+    .unwrap();
+    let mut bad_dir_out = OutputOptions::new(Target::File(MergedFile {
+        path: dir.join("guarded.mkv"),
+        container: Container::Matroska,
+    }));
+    bad_dir_out.work_dir = Some(user_dir.clone());
+    let mut guarded_req =
+        SupplementRequest::new(ExistingFile::new(base_path.clone()), None, bad_dir_out);
+    guarded_req.external_subtitles = vec![ExternalSubtitle {
+        path: good_srt.clone(),
+        label: Label::default(),
+        offset_us: 0,
+    }];
+    let err = engine()
+        .supplement_file(guarded_req)
+        .unwrap()
+        .wait()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::WorkDir {
+                problem: WorkDirProblem::NotEmpty,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&user_file).unwrap(),
+        "do not delete"
+    );
+
+    // 2. 损坏的外部字幕归类为 Error::Remux（而非 WorkDir::Corrupt）
+    let broken_srt = dir.join("broken.srt");
+    std::fs::write(&broken_srt, "not a subtitle file at all").unwrap();
+    let mut broken_req = SupplementRequest::new(
+        ExistingFile::new(base_path.clone()),
+        None,
+        OutputOptions::new(Target::File(MergedFile {
+            path: dir.join("broken_out.mkv"),
+            container: Container::Matroska,
+        })),
+    );
+    broken_req.external_subtitles = vec![ExternalSubtitle {
+        path: broken_srt,
+        label: Label::default(),
+        offset_us: 0,
+    }];
+    let err = engine()
+        .supplement_file(broken_req)
+        .unwrap()
+        .wait()
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Remux(_)), "{err:?}");
+
+    // 3. 含 `<` / `&` 的 SRT 外部字幕经纯本地补轨写出另存后文本完整不截断
+    let mut literal_out = OutputOptions::new(Target::File(MergedFile {
+        path: dir.join("literal.mkv"),
+        container: Container::Matroska,
+    }));
+    literal_out.subtitles.files = Some(SubtitleFileFormat::Srt);
+    let mut literal_req =
+        SupplementRequest::new(ExistingFile::new(base_path.clone()), None, literal_out);
+    literal_req.external_subtitles = vec![ExternalSubtitle {
+        path: good_srt,
+        label: Label {
+            language: Some("en".into()),
+            ..Label::default()
+        },
+        offset_us: 0,
+    }];
+    let literal_res = engine()
+        .supplement_file(literal_req)
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    let written_srt = std::fs::read_to_string(&literal_res.subtitle_files[0].path).unwrap();
+    assert!(written_srt.contains("Price < $10 & <3"), "{written_srt}");
+
+    // 4. append 换源 URL 追加字幕并另存 SRT 不 panic 且正确产出字幕文件
+    let work_dir = dir.join("url_append.hsdl");
+    let mut first = request(server.url("master.m3u8?v=1"), &dir);
+    first.source.preference.audio = Renditions::Default;
+    first.source.preference.subtitles = Renditions::None;
+    first.output.work_dir = Some(work_dir.clone());
+    first.output.keep_work_dir = true;
+    first.output.target = Target::File(MergedFile {
+        path: dir.join("u1.mkv"),
+        container: Container::Matroska,
+    });
+    run(first).await.unwrap();
+
+    let mut second = request(server.url("master.m3u8?v=2"), &dir);
+    second.source.preference.audio = Renditions::Default;
+    second.source.preference.subtitles = Renditions::Default;
+    second.output.work_dir = Some(work_dir);
+    second.output.target = Target::File(MergedFile {
+        path: dir.join("u2.mkv"),
+        container: Container::Matroska,
+    });
+    second.output.subtitles.files = Some(SubtitleFileFormat::Srt);
+    second.append = true;
+    let out2 = run(second).await.unwrap();
+    assert_eq!(out2.subtitle_files.len(), 1);
+    assert!(
+        std::fs::read_to_string(&out2.subtitle_files[0].path)
+            .unwrap()
+            .contains("第一句中文")
+    );
+
+    // 5. 补轨拒绝 video_rule（零网络请求）
+    let mut bad_source = Source::new(server.url("master.m3u8"));
+    bad_source.preference.subtitles = Renditions::All;
+    bad_source.rules =
+        hs_m3u8_core::TrackRules::parse(Some("duration>=1"), None, None, None).unwrap();
+    let bad_rule_req = SupplementRequest::new(
+        ExistingFile::new(base_path),
+        Some(bad_source),
+        OutputOptions::new(Target::File(MergedFile {
+            path: dir.join("never.mkv"),
+            container: Container::Matroska,
+        })),
+    );
+    assert!(matches!(
+        engine().supplement_file(bad_rule_req),
+        Err(Error::InvalidInput(_))
+    ));
+}

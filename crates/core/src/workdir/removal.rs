@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 use super::names::{parse_init_name, parse_segment_name};
 use super::outputs::OUTPUTS_FILE;
 use super::ranges::RANGES_FILE;
-use super::{DATA_FILE, JOB_FILE, LOCK_FILE, Lock, Recorded, TRACKS_DIR};
+use super::{DATA_FILE, JOB_FILE, LOCK_FILE, Lock, Recorded, SUPPLEMENT_DIR, TRACKS_DIR};
 use crate::entries::{self, is_canonical_number};
 use crate::error::io_error;
 use crate::{Error, Leftover, LeftoverKind, blocking, busy};
@@ -61,7 +61,8 @@ pub(super) async fn remove_steps(
     }))
 }
 
-/// 删掉任务目录 `root` 下各轨的分片与 init 段（见 [`remove_tracks`]），返回认不得、留下的文件。
+/// 删掉任务目录 `root` 下各轨的分片与 init 段（见 [`remove_tracks`]）及补轨临时目录 `supplement/` 中的本库白名单文件，
+/// 返回认不得、留下的文件。
 pub(super) fn remove_tracks_of(root: &Path) -> Result<Vec<PathBuf>, Error> {
     let tracks = root.join(TRACKS_DIR);
     let mut kept = Vec::new();
@@ -69,7 +70,50 @@ pub(super) fn remove_tracks_of(root: &Path) -> Result<Vec<PathBuf>, Error> {
     if entries::kind_of(&tracks)?.is_some_and(|kind| kind.is_dir()) {
         remove_tracks(&tracks, &mut kept)?;
     }
+    let supplement = root.join(SUPPLEMENT_DIR);
+    if entries::kind_of(&supplement)?.is_some_and(|kind| kind.is_dir()) {
+        remove_supplement(&supplement, &mut kept)?;
+    }
     Ok(kept)
+}
+
+/// 删掉 `supplement/` 中本库写出的临时音轨与字幕文件（含 `.part`），认不得的记进 `kept`。
+fn remove_supplement(dir: &Path, kept: &mut Vec<PathBuf>) -> Result<(), Error> {
+    let before = kept.len();
+    let mut system = Vec::new();
+    for entry in entries::list(dir)? {
+        if entry.is_system_file() {
+            system.push(entry);
+            continue;
+        }
+        let ours = entry.kind.is_file() && entry.name.to_str().is_some_and(is_supplement_temp_name);
+        if ours {
+            busy::retrying(|| fs::remove_file(&entry.path))
+                .map_err(io_error("删除", &entry.path))?;
+        } else {
+            kept.push(entry.path);
+        }
+    }
+    for entry in &system {
+        remove_system_file(entry, &kept[before..])?;
+    }
+    if kept.len() == before {
+        fs::remove_dir(dir).map_err(io_error("删除", dir))?;
+    }
+    Ok(())
+}
+
+fn is_supplement_temp_name(name: &str) -> bool {
+    let name = name.strip_suffix(".part").unwrap_or(name);
+    let check = |prefix: &str, suffix: &str| {
+        name.strip_prefix(prefix)
+            .and_then(|s| s.strip_suffix(suffix))
+            .is_some_and(is_canonical_number)
+    };
+    check("audio_", ".mkv")
+        || check("ext_audio_", ".mkv")
+        || check("sub_", ".vtt")
+        || check("ext_sub_", ".vtt")
 }
 
 /// [`super::WorkDir::remove`] 的第二步：持着 `lock` 删除各轨之外的内容，`kept` 为第一步留下的；返回不是本库写的、留下的
@@ -98,7 +142,7 @@ fn remove_locked(root: &Path, lock: Lock, mut kept: Vec<PathBuf>) -> Result<Vec<
             Some(LOCK_FILE) => {}
             Some(JOB_FILE) if kind.is_file() => job = Some(entry.path),
             // 第一步已删过，还在即里面有留下的（已在 kept 中）
-            Some(TRACKS_DIR) if kind.is_dir() => {}
+            Some(TRACKS_DIR | SUPPLEMENT_DIR) if kind.is_dir() => {}
             _ if entry.is_system_file() => system.push(entry),
             _ if ours => {
                 busy::retrying(|| fs::remove_file(path)).map_err(io_error("删除", path))?

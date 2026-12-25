@@ -172,9 +172,11 @@ impl HlsRecord {
     }
 
     /// 按轨增量补下时，核对能否在 `self` 基础上补轨，并计算 `current` 各轨的新槽位映射与哪些轨复用已有分片。
+    /// `disk_slots` 为磁盘 `tracks/` 下已有目录编号，分配新槽位时避开所有已有槽位，防止减轨后再补轨撞占残留目录。
     pub(super) fn append_plan(
         &self,
         current: &HlsRecord,
+        disk_slots: &[usize],
     ) -> Result<(Vec<usize>, Vec<bool>), WorkDirProblem> {
         let (recorded, current_type) = (self.job_type(), current.job_type());
         if recorded != current_type {
@@ -184,6 +186,10 @@ impl HlsRecord {
             });
         }
         if !matches!(self.kind, RecordKind::Vod { .. }) {
+            return Err(WorkDirProblem::TracksMismatch);
+        }
+        // v13..v20 旧目录没有记录 clip 与单轨分片摘要，无法可靠核对每条轨是否一致，拒绝盲目复用
+        if self.track_digests.is_empty() {
             return Err(WorkDirProblem::TracksMismatch);
         }
         if self.audio_only != current.audio_only || self.subtitle_only != current.subtitle_only {
@@ -209,6 +215,7 @@ impl HlsRecord {
         let mut used_prev = vec![false; prev_chosen.len()];
         let mut next_slot = (0..prev_chosen.len())
             .map(|j| self.slot_of(j))
+            .chain(disk_slots.iter().copied())
             .max()
             .map_or(0, |m| m + 1);
         let mut new_slots = Vec::with_capacity(cur_chosen.len());
@@ -941,6 +948,27 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Recorded, WorkDirProblem> {
         ));
     }
     let streams = record.streams();
+    if record.subtitle_only && streams.is_empty() {
+        return Err(WorkDirProblem::Corrupt(
+            "job.json 标记了仅下字幕但没有任何字幕轨".to_owned(),
+        ));
+    }
+    if !record.track_slots.is_empty() {
+        if record.track_slots.len() != streams.len() {
+            return Err(WorkDirProblem::Corrupt(format!(
+                "job.json 的 track_slots 长度为 {}，与轨道数 {} 不符",
+                record.track_slots.len(),
+                streams.len()
+            )));
+        }
+        let mut sorted = record.track_slots.clone();
+        sorted.sort_unstable();
+        if sorted.windows(2).any(|w| w[0] == w[1]) {
+            return Err(WorkDirProblem::Corrupt(
+                "job.json 的 track_slots 包含重复槽位".to_owned(),
+            ));
+        }
+    }
     if let Some(&(session, track)) = tails
         .iter()
         .find(|(_, track)| streams.get(*track) != Some(&Streams::Subtitles))

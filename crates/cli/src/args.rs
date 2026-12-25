@@ -543,6 +543,9 @@ pub fn parse(json: &mut bool) -> Result<Args> {
         }
         input = Some(std::mem::replace(&mut command, "download".into()));
     }
+    if command.is_empty() && options.contains_key("base") {
+        command = "download".into();
+    }
     let input = input.unwrap_or_default();
     let args = Args {
         command,
@@ -600,6 +603,53 @@ pub fn parse(json: &mut bool) -> Result<Args> {
         .find(|name| args.has(name))
     {
         return Err(invalid(format!("--interactive 与 --{name} 互斥")));
+    }
+    if args.has("base") {
+        if let Some(name) = [
+            "template",
+            "interactive",
+            "append",
+            "reselect",
+            "audio-only",
+            "subtitles-only",
+            "vod-only",
+            "hls",
+            "max-duration",
+            "from-end",
+            "stall-timeout",
+        ]
+        .into_iter()
+        .find(|name| args.has(name))
+        {
+            return Err(invalid(format!("--base 与 --{name} 互斥")));
+        }
+        if args.input.is_empty()
+            && let Some(name) = [
+                "audio",
+                "subtitles",
+                "variant",
+                "video-rule",
+                "audio-rule",
+                "subtitle-rule",
+                "period",
+                "max-height",
+                "compatible",
+                "header",
+                "base-url",
+                "proxy",
+                "key",
+                "iv",
+                "concurrency",
+                "speed-limit",
+                "attempts",
+                "retry-delay",
+                "timeout",
+            ]
+            .into_iter()
+            .find(|name| args.has(name))
+        {
+            return Err(invalid(format!("未提供来源清单时不能使用 --{name}")));
+        }
     }
     Ok(args)
 }

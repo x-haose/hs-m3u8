@@ -254,11 +254,17 @@ async fn verify_completed(
         !missing
     });
     let (tracks, changed) = (plan.tracks.len(), dir.source_change().is_some());
-    // 按轨增量补下且来源未变时，已复用轨道的完整分片无需重新联网核对（保证视频流量严格为 0 字节）
+    // 按轨增量补下且来源未变时，仅对计划分片已全部在盘的复用轨道跳过重新联网核对（保证完整视频零请求，
+    // 而中断半完成的复用轨道仍须核对以防同地址内容变更被混拼）
     let groups: Vec<Group> = if !changed && !damaged {
+        let complete_reused: Vec<bool> = (0..tracks)
+            .map(|t| {
+                dir.is_reused_track(t) && names[t].iter().all(|n| layout.segment(t, n).is_file())
+            })
+            .collect();
         groups
             .into_iter()
-            .filter(|g| !dir.is_reused_track(g.track))
+            .filter(|g| !complete_reused[g.track])
             .collect()
     } else {
         groups
@@ -440,16 +446,18 @@ async fn store_inits(
     let layout = dir.layout();
     let mut all = Vec::with_capacity(plan.tracks.len());
     for (track, t) in plan.tracks.iter().enumerate() {
-        let reused_local = if dir.is_reused_track(track) && !t.inits.is_empty() {
-            let l = layout.clone();
-            let segs = t.segments.clone();
-            let inits_len = t.inits.len();
-            let init_indices: Vec<Option<usize>> = segs.iter().map(|s| t.init_index(s)).collect();
-            blocking(move || resolve_reused_inits(&l, track, &segs, &init_indices, inits_len))
-                .await??
-        } else {
-            None
-        };
+        let reused_local =
+            if dir.source_change().is_none() && dir.is_reused_track(track) && !t.inits.is_empty() {
+                let l = layout.clone();
+                let segs = t.segments.clone();
+                let inits_len = t.inits.len();
+                let init_indices: Vec<Option<usize>> =
+                    segs.iter().map(|s| t.init_index(s)).collect();
+                blocking(move || resolve_reused_inits(&l, track, &segs, &init_indices, inits_len))
+                    .await??
+            } else {
+                None
+            };
         if let Some(resolved) = reused_local {
             let mut fingerprints = Vec::with_capacity(t.inits.len());
             for (init, (fingerprint, len)) in t.inits.iter().zip(resolved) {
@@ -506,16 +514,20 @@ fn resolve_reused_inits(
     for (seg, init_idx) in segments.iter().zip(init_indices) {
         let Some(idx) = *init_idx else { continue };
         let seg_id = Fingerprint::of_segment(&seg.uri, seg.byte_range);
-        let Some(matched_seg) = existing_segs.iter().find(|n| {
+        let mut matched_fps = existing_segs.iter().filter(|n| {
             n.session == 0
                 && n.sequence == seg.sequence
                 && n.discontinuity == seg.discontinuity
                 && n.duration_us == seg.duration_us
                 && n.id == seg_id
-        }) else {
+        });
+        let Some(first_seg) = matched_fps.next() else {
             continue;
         };
-        let Some(fp) = matched_seg.init else { continue };
+        let Some(fp) = first_seg.init else { continue };
+        if matched_fps.any(|other| other.init != Some(fp)) {
+            return Ok(None);
+        }
         let Some(&(_, len)) = existing_inits.iter().find(|(f, _)| *f == fp) else {
             continue;
         };

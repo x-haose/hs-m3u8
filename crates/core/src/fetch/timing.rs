@@ -82,7 +82,7 @@ impl Timelines {
         cancel: &CancellationToken,
     ) -> Result<(), Error> {
         let layout = dir.layout().clone();
-        let streams = dir.record().streams();
+        let streams = dir.target_record().streams();
         let cancel = cancel.clone();
         let mut observed = std::mem::take(self);
         *self = blocking(move || {

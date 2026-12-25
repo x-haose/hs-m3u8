@@ -300,6 +300,11 @@ impl SupplementRequest {
         }
         if let Some(source) = &self.source {
             source.validate_playlist(local)?;
+            if source.rules.video.is_some() {
+                return Err(Error::InvalidInput(
+                    "对已有成品补轨不支持设置视频选轨规则（video_rule）".into(),
+                ));
+            }
             if source.preference.audio == hls::Renditions::None
                 && source.rules.audio.is_none()
                 && source.preference.subtitles == hls::Renditions::None
@@ -317,6 +322,11 @@ impl SupplementRequest {
             ));
         }
         check_external_audio(&self.external_audio)?;
+        for ext in &self.external_subtitles {
+            if ext.path.as_os_str().is_empty() {
+                return Err(Error::InvalidInput("外部字幕路径为空".into()));
+            }
+        }
         let output = self.output.resolve()?;
         if output.merged().is_none() || output.get(crate::workdir::OutputKind::Hls).is_some() {
             return Err(Error::InvalidInput(
@@ -440,6 +450,11 @@ impl JobRequest {
         if output.subtitles_only.is_some() {
             if self.audio_only {
                 return Err(Error::InvalidInput("仅下字幕不能与只要音频同时开启".into()));
+            }
+            if self.source.rules.video.is_some() || self.source.rules.audio.is_some() {
+                return Err(Error::InvalidInput(
+                    "仅下字幕不支持设置视频或音频选轨规则".into(),
+                ));
             }
             if !self.external_audio.is_empty() || !self.external_subtitles.is_empty() {
                 return Err(Error::InvalidInput(

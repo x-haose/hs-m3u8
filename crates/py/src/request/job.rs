@@ -282,25 +282,29 @@ record! {
 #[gen_stub_pymethods]
 #[pymethods]
 impl ExternalSubtitle {
-    /// 各参数即同名属性；`offset_ms` 默认 0。
+    /// 各参数即同名属性；`offset_ms` 默认 0，换算为微秒溢出时抛 `InvalidInputError`。
     #[new]
     #[pyo3(signature = (path, *, language = None, name = None, default = false, forced = false, offset_ms = 0))]
     fn new(
+        py: Python<'_>,
         path: PyPath,
         language: Option<String>,
         name: Option<String>,
         default: bool,
         forced: bool,
         offset_ms: i64,
-    ) -> Self {
-        ExternalSubtitle {
+    ) -> PyResult<Self> {
+        if offset_ms.checked_mul(1000).is_none() {
+            return Err(invalid_input(py, "offset_ms 超出有效微秒范围".to_owned()));
+        }
+        Ok(ExternalSubtitle {
             path,
             language,
             name,
             default,
             forced,
             offset_ms,
-        }
+        })
     }
 }
 
@@ -314,7 +318,10 @@ impl ExternalSubtitle {
                 default: self.default,
                 forced: self.forced,
             },
-            offset_us: self.offset_ms.saturating_mul(1000),
+            offset_us: self
+                .offset_ms
+                .checked_mul(1000)
+                .expect("ExternalSubtitle::new 已校验 offset_ms 不溢出"),
         }
     }
 }

@@ -265,11 +265,14 @@ pub(crate) async fn resolve_playlist(
         None => None,
     };
     if source.rules.needs_duration() {
-        for url in
-            source
-                .rules
-                .duration_urls(&master, previous.as_ref(), &source.preference, &context)?
-        {
+        for url in source.rules.duration_urls(
+            &master,
+            previous.as_ref(),
+            &source.preference,
+            &context,
+            want_variant,
+            want_audio,
+        )? {
             let us = if let Some(p) = dash.as_mut() {
                 match source.rules.align(p, &[&url]) {
                     Ok(()) => (),
