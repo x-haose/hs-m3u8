@@ -4,9 +4,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use std::time::Duration;
+
 use hs_m3u8_remux::{
-    Cancel, Codec, Container, Control, Error, FileInput, MediaReport, Origin, StreamKind, Streams,
-    Unsupported, WriteProgress, merge_files,
+    Cancel, Clip, Codec, Container, Control, Error, ExternalAudio, ExternalInputs,
+    ExternalSubtitle, FileInput, Label, MediaReport, MergeSubtitles, Origin, StreamKind, Streams,
+    SubtitleMode, Unsupported, WriteProgress, merge_files, merge_files_with_subtitles,
+    probe_file_streams,
 };
 
 use crate::media::{MediaFile, codecs};
@@ -569,5 +573,169 @@ fn fifos_do_not_block() {
     assert!(
         matches!(&err, Error::Io { cause, .. } if cause.kind() == std::io::ErrorKind::InvalidInput),
         "{err:?}"
+    );
+}
+
+/// merge_files_with_subtitles 与 probe_file_streams：保留原成品内封文本字幕、跨 MP4/MKV 转换并追加外部字幕与音轨，支持 clip 裁切。
+#[test]
+fn merge_files_with_subtitles_preserves_and_appends_across_containers() {
+    let dir = work_dir("files_subtitles_supplement");
+    let zh_srt = dir.join("zh.srt");
+    std::fs::write(
+        &zh_srt,
+        "1\n00:00:00,200 --> 00:00:01,000\n原生中文\n\n2\n00:00:01,200 --> 00:00:02,000\n第二句\n",
+    )
+    .unwrap();
+    let en_vtt = dir.join("en.vtt");
+    std::fs::write(
+        &en_vtt,
+        "WEBVTT\n\n00:00.300 --> 00:00.900\nEnglish line\n\n00:01.300 --> 00:01.900\nSecond line\n",
+    )
+    .unwrap();
+
+    // 第一步：产出带内置 mov_text 字幕的 MP4 成品
+    let base_mp4 = dir.join("base.mp4");
+    merge_files_with_subtitles(
+        &[input("av_h264_ac3.mkv", Streams::All)],
+        ExternalInputs {
+            audio: &[],
+            subtitles: &[ExternalSubtitle {
+                path: zh_srt,
+                label: Label {
+                    language: Some("zh-Hans".into()),
+                    name: Some("简体".into()),
+                    default: true,
+                    forced: false,
+                },
+                offset_us: 0,
+            }],
+            ..ExternalInputs::default()
+        },
+        MergeSubtitles {
+            keep_existing: false,
+            mode: SubtitleMode::Embed,
+        },
+        &base_mp4,
+        Container::Mp4,
+        &Control::default(),
+    )
+    .unwrap();
+
+    let probed = probe_file_streams(&base_mp4).unwrap();
+    assert!(probed.has_video);
+    assert_eq!(probed.audio_count, 1);
+    assert_eq!(probed.subtitle_labels.len(), 1);
+    assert_eq!(probed.subtitle_labels[0].language.as_deref(), Some("zho"));
+
+    // 第二步：保留原 MP4 内置字幕，追加外部音轨与英文 WebVTT 字幕，转封为 MKV
+    let supplemented_mkv = dir.join("supplemented.mkv");
+    let kept = merge_files_with_subtitles(
+        &[FileInput {
+            path: base_mp4.clone(),
+            streams: Streams::AllAudio { video: true },
+        }],
+        ExternalInputs {
+            audio: &[ExternalAudio {
+                path: file("audio_aac.m4a"),
+                streams: Streams::Audio,
+                label: Label {
+                    language: Some("ja".into()),
+                    name: Some("Japanese".into()),
+                    default: false,
+                    forced: false,
+                },
+            }],
+            subtitles: &[ExternalSubtitle {
+                path: en_vtt.clone(),
+                label: Label {
+                    language: Some("en".into()),
+                    name: Some("English".into()),
+                    default: false,
+                    forced: true,
+                },
+                offset_us: 0,
+            }],
+            ..ExternalInputs::default()
+        },
+        MergeSubtitles {
+            keep_existing: true,
+            mode: SubtitleMode::Embed,
+        },
+        &supplemented_mkv,
+        Container::Matroska,
+        &Control::default(),
+    )
+    .unwrap();
+    let kinds: Vec<StreamKind> = kept.report.streams.iter().map(|s| s.shape.kind()).collect();
+    assert_eq!(
+        kinds,
+        [
+            StreamKind::Video,
+            StreamKind::Audio,
+            StreamKind::Audio,
+            StreamKind::Subtitle,
+            StreamKind::Subtitle
+        ]
+    );
+    assert_eq!(kept.subtitles.len(), 2);
+    assert_eq!(kept.subtitles[0].cues[0].text, "原生中文");
+    assert_eq!(kept.subtitles[1].cues[0].text, "English line");
+    let mkv_file = MediaFile::open(&supplemented_mkv).unwrap();
+    let subs: Vec<_> = mkv_file
+        .streams()
+        .into_iter()
+        .filter(|s| s.kind == Some(StreamKind::Subtitle))
+        .collect();
+    assert_eq!(subs.len(), 2);
+    assert!(subs[1].forced);
+
+    // 第三步：从 MKV 再次保留原两条字幕并按 clip 裁切写回 MP4，或 drop 原字幕
+    let dropped_mp4 = dir.join("dropped.mp4");
+    let dropped = merge_files_with_subtitles(
+        &[FileInput {
+            path: supplemented_mkv.clone(),
+            streams: Streams::AllAudio { video: true },
+        }],
+        ExternalInputs {
+            audio: &[],
+            subtitles: &[ExternalSubtitle {
+                path: en_vtt,
+                label: Label {
+                    language: Some("en".into()),
+                    name: None,
+                    default: false,
+                    forced: false,
+                },
+                offset_us: 0,
+            }],
+            ..ExternalInputs::default()
+        },
+        MergeSubtitles {
+            keep_existing: false,
+            mode: SubtitleMode::Embed,
+        },
+        &dropped_mp4,
+        Container::Mp4,
+        &Control {
+            clip: Some(Clip {
+                start: Duration::from_secs(1),
+                end: Some(Duration::from_secs(2)),
+            }),
+            ..Control::default()
+        },
+    )
+    .unwrap();
+    let dropped_subs: Vec<_> = dropped
+        .report
+        .streams
+        .iter()
+        .filter(|s| s.shape.kind() == StreamKind::Subtitle)
+        .collect();
+    assert_eq!(dropped_subs.len(), 1);
+    assert!(
+        dropped.subtitles[0]
+            .cues
+            .iter()
+            .any(|c| c.text == "Second line")
     );
 }

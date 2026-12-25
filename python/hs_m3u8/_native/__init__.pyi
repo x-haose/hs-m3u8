@@ -11,10 +11,14 @@ __all__ = [
     "AudioChoice",
     "AudioInfo",
     "AudioKey",
+    "BaseFileMismatchError",
     "Clip",
     "Container",
     "Encryption",
     "Engine",
+    "ExistingFile",
+    "ExternalAudio",
+    "ExternalSubtitle",
     "FetchErrorKind",
     "FetchFailure",
     "FileCount",
@@ -106,6 +110,7 @@ __all__ = [
     "SubtitleOutput",
     "SubtitleProblem",
     "SubtitleSupport",
+    "SupplementRequest",
     "SystemProxyError",
     "TailCause",
     "Target",
@@ -124,6 +129,7 @@ __all__ = [
     "WorkDirError",
     "WorkDirProblem",
     "Writing",
+    "file_sha256",
 ]
 
 class AudioChoice:
@@ -395,6 +401,26 @@ class AudioKey:
 
 
 @typing.final
+class BaseFileMismatchError(RequestError):
+    r"""
+    已有成品文件的内容摘要与预期不符，拒绝复用。
+    """
+    @property
+    def path(self) -> pathlib.Path:
+        r"""
+        被拒收的成品路径
+        """
+    def __new__(cls, message: builtins.str, *, path: builtins.str | os.PathLike[str], retryable: builtins.bool = False, retry_after: typing.Optional[datetime.timedelta] = None, segment: typing.Optional[SegmentRef] = None, key_url: typing.Optional[builtins.str] = None, leftovers: typing.Optional[collections.abc.Sequence[Leftover]] = None) -> BaseFileMismatchError:
+        r"""
+        `message` 为说明（`str(异常)`）；其余各参数即同名属性，基类 `HsM3u8Error` 的可省略，`leftovers` 为
+        None 时为空。
+        """
+    def __init__(self, message: builtins.str, *, path: builtins.str | os.PathLike[str], retryable: builtins.bool = False, retry_after: typing.Optional[datetime.timedelta] = None, segment: typing.Optional[SegmentRef] = None, key_url: typing.Optional[builtins.str] = None, leftovers: typing.Optional[collections.abc.Sequence[Leftover]] = None) -> None:
+        r"""
+        同构造函数：把说明放进 `args`。
+        """
+
+@typing.final
 class Clip:
     r"""
     内容里的一段。时刻从内容开头算起。
@@ -537,6 +563,10 @@ class Engine:
         校验请求并开始任务；参数错误立即抛出。输出已存在等要读文件系统的检查、建出输出所在的目录在任务开头、任何
         下载之前进行，结果经 `Job.wait` 抛出。
         """
+    def supplement_file(self, request: SupplementRequest) -> Job:
+        r"""
+        对已完成的本地成品文件按轨补下字幕与/或独立音轨，或混入本地外部轨道（视频数据网络请求严格为 0 字节）。
+        """
     def merge_recorded(self, output: OutputOptions) -> Job:
         r"""
         不联网，只把任务目录中已录到的直播分片写成输出；用于中断后不再续录、或来源已取不到的录制。进度给出已录的
@@ -545,6 +575,115 @@ class Engine:
         再次运行即可续传）；没有可合并的分片时抛 `NothingRecordedError`。结果的 `LiveReport.end` 为 None。录到了字幕时
         按 `OutputOptions.subtitles` 处理（默认封进合并文件）；既不封进、也不另存、又没有本地 HLS 输出时 `Job.wait` 抛
         `InvalidInputError`；录的是只要音频（`JobRequest.audio_only`）而输出有本地 HLS 时同样。
+        """
+
+@typing.final
+class ExistingFile:
+    r"""
+    已完成的本地成品文件，用于按轨补下而不重新下载视频。
+    """
+    @property
+    def path(self) -> pathlib.Path:
+        r"""
+        已有成品文件的本地路径
+        """
+    @property
+    def expected_sha256(self) -> typing.Optional[bytes]:
+        r"""
+        预期的 32 字节 SHA-256 摘要；不符时抛 `BaseFileMismatchError`，None 不校验
+        """
+    @property
+    def clip(self) -> typing.Optional[Clip]:
+        r"""
+        生成该成品时使用的裁切范围；None 表示整片
+        """
+    @property
+    def keep_subtitles(self) -> builtins.bool:
+        r"""
+        是否保留原成品内的文本字幕流（SubRip / mov_text）
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __hash__(self) -> builtins.int: ...
+    def __new__(cls, path: builtins.str | os.PathLike[str], *, expected_sha256: typing.Optional[bytes] = None, clip: typing.Optional[Clip] = None, keep_subtitles: builtins.bool = True) -> ExistingFile:
+        r"""
+        `expected_sha256` 须为 32 字节（可由 `file_sha256` 计算），否则抛 `InvalidInputError`。
+        """
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class ExternalAudio:
+    r"""
+    导入的本地外部音轨文件。
+    """
+    @property
+    def path(self) -> pathlib.Path:
+        r"""
+        本地音频文件路径
+        """
+    @property
+    def language(self) -> typing.Optional[builtins.str]:
+        r"""
+        语言标签（如 `"zh"`、`"en"`）；None 时沿用文件自带语言
+        """
+    @property
+    def name(self) -> typing.Optional[builtins.str]:
+        r"""
+        轨道名称；None 时默认使用语言标签
+        """
+    @property
+    def default(self) -> builtins.bool:
+        r"""
+        是否标记为默认音轨
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __hash__(self) -> builtins.int: ...
+    def __repr__(self) -> builtins.str: ...
+    def __new__(cls, path: builtins.str | os.PathLike[str], *, language: typing.Optional[builtins.str] = None, name: typing.Optional[builtins.str] = None, default: builtins.bool = False) -> ExternalAudio:
+        r"""
+        各参数即同名属性。
+        """
+
+@typing.final
+class ExternalSubtitle:
+    r"""
+    导入的本地外部文本字幕文件（WebVTT、SRT 或 TTML）。
+    """
+    @property
+    def path(self) -> pathlib.Path:
+        r"""
+        本地字幕文件路径
+        """
+    @property
+    def language(self) -> typing.Optional[builtins.str]:
+        r"""
+        语言标签（如 `"zh-Hans"`、`"en"`）
+        """
+    @property
+    def name(self) -> typing.Optional[builtins.str]:
+        r"""
+        轨道名称
+        """
+    @property
+    def default(self) -> builtins.bool:
+        r"""
+        是否标记为默认字幕
+        """
+    @property
+    def forced(self) -> builtins.bool:
+        r"""
+        是否标记为强制字幕
+        """
+    @property
+    def offset_ms(self) -> builtins.int:
+        r"""
+        时间偏移，毫秒（正值延后，负值提前）
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __hash__(self) -> builtins.int: ...
+    def __repr__(self) -> builtins.str: ...
+    def __new__(cls, path: builtins.str | os.PathLike[str], *, language: typing.Optional[builtins.str] = None, name: typing.Optional[builtins.str] = None, default: builtins.bool = False, forced: builtins.bool = False, offset_ms: builtins.int = 0) -> ExternalSubtitle:
+        r"""
+        各参数即同名属性；`offset_ms` 默认 0。
         """
 
 class FetchErrorKind:
@@ -1492,9 +1631,24 @@ class JobRequest:
         直接改记。轨道结构（有无独立音频）与记录的不同仍报 `WorkDirProblem.TracksMismatch`，点播的分片与记录的不一致仍报
         `WorkDirProblem.PlanChanged`
         """
+    @property
+    def external_audio(self) -> builtins.tuple[ExternalAudio, ...]:
+        r"""
+        合并时额外导入的本地外部音轨
+        """
+    @property
+    def external_subtitles(self) -> builtins.tuple[ExternalSubtitle, ...]:
+        r"""
+        合并时额外导入的本地外部文本字幕
+        """
+    @property
+    def append(self) -> builtins.bool:
+        r"""
+        按轨增量补下：复用已有同源点播任务目录中已落盘的轨道并只下载新增轨道
+        """
     def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
     def __hash__(self) -> builtins.int: ...
-    def __new__(cls, source: Source, output: OutputOptions, *, key: typing.Optional[KeyOverride] = None, concurrency: builtins.int = ..., live: typing.Optional[LiveOptions] = ..., reselect: builtins.bool = False, speed_limit: typing.Optional[builtins.int] = None, clip: typing.Optional[Clip] = None, audio_only: builtins.bool = False) -> JobRequest:
+    def __new__(cls, source: Source, output: OutputOptions, *, key: typing.Optional[KeyOverride] = None, concurrency: builtins.int = ..., live: typing.Optional[LiveOptions] = ..., reselect: builtins.bool = False, speed_limit: typing.Optional[builtins.int] = None, clip: typing.Optional[Clip] = None, audio_only: builtins.bool = False, external_audio: typing.Sequence[ExternalAudio] = ..., external_subtitles: typing.Sequence[ExternalSubtitle] = ..., append: builtins.bool = False) -> JobRequest:
         r"""
         `concurrency` 默认 16，它与 `speed_limit` 小于 1 时抛 `InvalidInputError`；`live` 默认 `LiveOptions()`。
         """
@@ -2732,7 +2886,7 @@ class OutputOptions:
     输出到哪里、任务目录在哪里；下载（`JobRequest.output`）与只合并（`Engine.merge_recorded`）共用。
     """
     @property
-    def target(self) -> Target.Mp4 | Target.Hls | Target.Both | Target.File | Target.FileAndHls:
+    def target(self) -> Target.Mp4 | Target.Hls | Target.Both | Target.File | Target.FileAndHls | Target.Subtitles:
         r"""
         输出什么
         """
@@ -4785,6 +4939,59 @@ class SubtitleSupport:
 
 
 @typing.final
+class SupplementRequest:
+    r"""
+    对已有成品文件补下字幕与/或独立音轨，或混入本地外部轨道的请求（视频流量严格 0 字节）。
+    """
+    @property
+    def base(self) -> ExistingFile:
+        r"""
+        已有成品文件与校验/时间线信息
+        """
+    @property
+    def output(self) -> OutputOptions:
+        r"""
+        输出到哪里与任务目录设置
+        """
+    @property
+    def source(self) -> typing.Optional[Source]:
+        r"""
+        要补下远端字幕或独立音轨的来源；只混入本地外部轨道时为 None
+        """
+    @property
+    def key(self) -> typing.Optional[KeyOverride]:
+        r"""
+        自定义解密 key；None 时按播放列表取 key
+        """
+    @property
+    def concurrency(self) -> builtins.int:
+        r"""
+        本任务同时下载的分片数，至少 1，默认 16
+        """
+    @property
+    def speed_limit(self) -> typing.Optional[builtins.int]:
+        r"""
+        本任务的下载速度上限，字节每秒，至少 1；None 不限
+        """
+    @property
+    def external_audio(self) -> builtins.tuple[ExternalAudio, ...]:
+        r"""
+        额外导入的本地外部音轨
+        """
+    @property
+    def external_subtitles(self) -> builtins.tuple[ExternalSubtitle, ...]:
+        r"""
+        额外导入的本地外部文本字幕
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __hash__(self) -> builtins.int: ...
+    def __new__(cls, base: ExistingFile, output: OutputOptions, *, source: typing.Optional[Source] = None, key: typing.Optional[KeyOverride] = None, concurrency: builtins.int = ..., speed_limit: typing.Optional[builtins.int] = None, external_audio: typing.Sequence[ExternalAudio] = ..., external_subtitles: typing.Sequence[ExternalSubtitle] = ...) -> SupplementRequest:
+        r"""
+        对已有成品文件补轨或混入外部轨道；`concurrency` 默认 16。
+        """
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
 class SystemProxyError(HsM3u8Error):
     r"""
     系统代理（`Proxy.System()`）用不了：设置的值用不了（写错、用了 PAC 或自动发现），或读不出（系统的接口失败）。
@@ -4937,6 +5144,24 @@ class Target:
             本地 HLS 目录的路径
             """
         def __new__(cls, *, path: builtins.str | os.PathLike[str], container: Container, hls: builtins.str | os.PathLike[str]) -> Target.FileAndHls: ...
+
+    @typing.final
+    class Subtitles(Target):
+        r"""
+        仅下载字幕文件（`.srt` 或 `.vtt`），不下载视频与音频分片
+        """
+        __match_args__ = ("path", "format",)
+        @property
+        def path(self) -> pathlib.Path:
+            r"""
+            单条字幕时的输出路径，多条时按 `<主名>.<语言>[.forced][.n].<扩展名>` 写到同目录
+            """
+        @property
+        def format(self) -> SubtitleFileFormat.Srt | SubtitleFileFormat.WebVtt:
+            r"""
+            字幕文件格式
+            """
+        def __new__(cls, *, path: builtins.str | os.PathLike[str], format: SubtitleFileFormat) -> Target.Subtitles: ...
 
 
 @typing.final
@@ -5627,4 +5852,9 @@ class Writing:
         各参数即同名属性。
         """
     def __repr__(self) -> builtins.str: ...
+
+def file_sha256(path: builtins.str | os.PathLike[str]) -> bytes:
+    r"""
+    流式计算本地文件的 SHA-256 摘要（32 字节），用于 `ExistingFile.expected_sha256` 身份核验。
+    """
 

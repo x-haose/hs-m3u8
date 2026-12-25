@@ -1,27 +1,30 @@
-//! HLS 的字幕轨：逐组读 WebVTT 分片，按 X-TIMESTAMP-MAP 换到媒体时间线，用本组的偏移平移到输出时间线，生成要封进
-//! 输出的字幕包（Matroska 为 SubRip，MP4 为 mov_text），并留下对齐后的 cue 供另存为文件。
+//! HLS 与外部文件的字幕轨：逐组读 WebVTT 分片（或外部 WebVTT/SRT/TTML 文件、已有容器内的文本字幕），换到输出时间线，
+//! 生成要封进输出的字幕包（Matroska 为 SubRip，MP4 为 mov_text），并留下对齐后的 cue 供另存为文件。
 //!
 //! 对齐规则（RFC 8216 3.5，与 hls.js 相同）：cue 的媒体时刻为 MPEGTS + (cue − LOCAL)，没有 X-TIMESTAMP-MAP 时本地 0 即
-//! 媒体 0；33 位回绕按离本组最早的呈现时刻最近的一种展开（同 [`crate::timing`] 对齐各输入的做法）。开始早于本组起点的从
-//! 起点开始，结束不晚于起点的丢掉；起止换到字幕流的时间基（1 毫秒，四舍五入），再去重（见 [`hs_m3u8_subtitle::dedup`]）。
-//! 解析时跳过的块与丢掉的 cue 记在 [`Lane::aligned_discarded`]。
+//! 媒体 0；33 位回绕按离本组最早的呈现时刻最近的一种展开（同 [`crate::timing`] 对齐各输入的做法）。同组内偶发丢失
+//! X-TIMESTAMP-MAP 的分片沿用本组之前已建立的映射基准；高 PTS 起点直播源全组均无 X-TIMESTAMP-MAP 且按原规则全部落在本组
+//! 起点之前时，按相对时间（片内从 0 重置时累计分片时长，否则整体从组起点起算）对齐。开始早于本组起点的从起点开始，结束不
+//! 晚于起点的丢掉；起止换到字幕流的时间基（1 毫秒，四舍五入），再去重（见 [`hs_m3u8_subtitle::dedup`]）。解析时跳过的块与
+//! 丢掉的 cue 记在 [`Lane::aligned_discarded`]。
 //!
-//! 封进输出时每路字幕流的起点不往回走：SubRip 后一条的起点不早于前一条的（Matroska 允许重叠），mov_text 的段不早于
-//! 前一段的结尾（MP4 同一时刻只有一个样本，起点严格递增）。推到没有长度的（mov_text 按切出的段计）与没有文字的
-//! cue（换成这种编码的文字后为空：SubRip 保留样式标签，mov_text 只留纯文字）不封进输出，记在
-//! [`Lane::packet_discarded`]。另存的文件用对齐、去重之后的 cue，不随封进输出时的推后而变。
-//!
-//! 简化：结束晚于本组画面结尾的 cue 不截短：可能延续到下一组的开头（封进输出时下一组开头的字幕因而推后，只出在字幕比画
-//! 面长的组上；另存的文件里按起点排列、可以重叠），最后一组的会把字幕流拉得比画面长（MP4 的总时长随之变长）。组的实际结
-//! 尾要等这一组写完才知道，而字幕包须与画面交错写出；要截时先读完一组得出结尾，再生成这一组的字幕包。
+//! 封进输出时每路字幕流的起点不往回走：SubRip 后一条的起点不早于前一条的（Matroska 允许重叠），mov_text 的段不早于前一段
+//! 的结尾（MP4 同一时刻只有一个样本，起点严格递增）。推到没有长度的与没有文字的 cue 不封进输出，记在
+//! [`Lane::packet_discarded`]。
 
 use std::collections::VecDeque;
 use std::path::Path;
 
 use hs_m3u8_subtitle::{self as subtitle, Cue, TimestampMap};
 
+use crate::clip::micros;
 use crate::timing::wrap_shift_us;
-use crate::{Container, Error, Origin, TrackSegments, Unsupported};
+use crate::{
+    Clip, Container, Error, ExternalSubtitle, Origin, SubtitleCues, TrackSegments, Unsupported,
+};
+
+/// 高 PTS 起点无 X-TIMESTAMP-MAP 回退阈值（微秒）：避开普通点播 TS 常见的 ~1.4s 起始偏移。
+const HIGH_PTS_THRESHOLD_US: i64 = 10_000_000;
 
 /// 字幕流的时间基的一个 tick，微秒：WebVTT 的精度为 1 毫秒，Matroska 的时间基也是；cue 的起止先换到它，写出时不再舍入。
 pub(crate) const TICK_US: i64 = 1000;
@@ -64,6 +67,8 @@ pub(crate) struct Lane {
     pub(crate) track: usize,
     /// 正在写的组
     group: usize,
+    /// 报错时的来源位置（外部字幕或合并文件输入用 `Origin::Input`）
+    origin: Option<Origin>,
     /// 封进输出时的输出流下标与编码；不封时为 None，只留下 cue
     pub(crate) output: Option<(usize, Codec)>,
     /// 本组待写的包，按时刻排列
@@ -83,6 +88,21 @@ impl Lane {
         Lane {
             track,
             group: 0,
+            origin: None,
+            output,
+            queue: VecDeque::new(),
+            last: None,
+            cues: Vec::new(),
+            aligned_discarded: 0,
+            packet_discarded: 0,
+        }
+    }
+
+    pub(crate) fn external(origin: Origin, output: Option<(usize, Codec)>) -> Lane {
+        Lane {
+            track: origin.index(),
+            group: 0,
+            origin: Some(origin),
             output,
             queue: VecDeque::new(),
             last: None,
@@ -106,17 +126,162 @@ impl Lane {
         self.group = group;
         let at = self.at();
         let start_us = reference_us + offset_us;
-        let mut cues = Vec::new();
+        let mut parsed_segments = Vec::with_capacity(segments.segments.len());
+        let mut any_map = false;
+        let mut total_cues = 0usize;
         for segment in &segments.segments {
             let parsed = read(&segment.path, at)?;
             self.aligned_discarded += parsed.skipped as u64;
-            for cue in parsed.cues {
-                match align(cue, parsed.map.as_ref(), reference_us, offset_us, start_us) {
+            any_map |= parsed.map.is_some();
+            total_cues += parsed.cues.len();
+            parsed_segments.push((segment.duration_us, parsed));
+        }
+
+        let mut cues = Vec::new();
+        let mut discarded_here = 0u64;
+        let mut last_map: Option<TimestampMap> = None;
+        for (_, parsed) in &parsed_segments {
+            if let Some(map) = parsed.map {
+                last_map = Some(map);
+            }
+            let effective_map = parsed.map.as_ref().or(last_map.as_ref());
+            for cue in &parsed.cues {
+                match align(
+                    cue.clone(),
+                    effective_map,
+                    reference_us,
+                    offset_us,
+                    start_us,
+                ) {
                     Some(cue) => cues.push(cue),
                     None if clipped => {}
-                    None => self.aligned_discarded += 1,
+                    None => discarded_here += 1,
                 }
             }
+        }
+
+        // 高 PTS 直播源的 WebVTT 常漏写 X-TIMESTAMP-MAP：若全组均无 map、非裁切首组且按原规则全员落在起点前，
+        // 按相对时间（分片独立从 0 计时或组内连续相对时间）对齐到 start_us。
+        if !any_map
+            && !clipped
+            && total_cues > 0
+            && cues.is_empty()
+            && reference_us >= HIGH_PTS_THRESHOLD_US
+        {
+            let per_segment = is_per_segment_relative(&parsed_segments);
+            let mut seg_offset_us: i64 = 0;
+            discarded_here = 0;
+            for (duration_us, parsed) in &parsed_segments {
+                let shift = if per_segment {
+                    start_us.saturating_add(seg_offset_us)
+                } else {
+                    start_us
+                };
+                for cue in &parsed.cues {
+                    match shift_cue(cue.clone(), shift, start_us) {
+                        Some(cue) => cues.push(cue),
+                        None => discarded_here += 1,
+                    }
+                }
+                seg_offset_us =
+                    seg_offset_us.saturating_add(i64::try_from(*duration_us).unwrap_or(i64::MAX));
+            }
+        } else if !any_map
+            && !clipped
+            && total_cues > 0
+            && is_per_segment_relative(&parsed_segments)
+        {
+            // 即使 reference_us 接近 0，每片各自从 0 重新计时的无 map 字幕也须累计分片偏移，否则会全部重叠在 0 处。
+            cues.clear();
+            discarded_here = 0;
+            let mut seg_offset_us: i64 = 0;
+            for (duration_us, parsed) in &parsed_segments {
+                let shift = start_us.saturating_add(seg_offset_us);
+                for cue in &parsed.cues {
+                    match shift_cue(cue.clone(), shift, start_us) {
+                        Some(cue) => cues.push(cue),
+                        None => discarded_here += 1,
+                    }
+                }
+                seg_offset_us =
+                    seg_offset_us.saturating_add(i64::try_from(*duration_us).unwrap_or(i64::MAX));
+            }
+        }
+
+        self.aligned_discarded += discarded_here;
+        subtitle::dedup(&mut cues);
+        if let Some((_, codec)) = self.output {
+            self.queue_packets(&cues, codec, at)?;
+        }
+        self.cues.extend(cues);
+        Ok(())
+    }
+
+    /// 加载外部文本字幕文件（WebVTT、SRT 或 TTML），应用 `offset_us` 与输出裁切范围 `[clip_start_us, clip_end_us)`。
+    pub(crate) fn load_external(
+        &mut self,
+        subtitle: &ExternalSubtitle,
+        clip_start_us: i64,
+        clip_end_us: i64,
+    ) -> Result<(), Error> {
+        let at = self.at();
+        let bytes = std::fs::read(&subtitle.path).map_err(|cause| Error::Io {
+            action: "读取",
+            path: subtitle.path.clone(),
+            cause,
+        })?;
+        let parsed = subtitle::parse_text(&bytes).map_err(|cause| Error::Subtitle {
+            at,
+            path: subtitle.path.clone(),
+            cause,
+        })?;
+        self.aligned_discarded += parsed.skipped as u64;
+        let cues: Vec<Cue> = parsed
+            .cues
+            .into_iter()
+            .filter_map(|cue| {
+                let start = TimestampMap::media_us(parsed.map.as_ref(), cue.start_us)?;
+                let end = TimestampMap::media_us(parsed.map.as_ref(), cue.end_us)?;
+                Some(Cue {
+                    start_us: start.checked_add(subtitle.offset_us)?,
+                    end_us: end.checked_add(subtitle.offset_us)?,
+                    ..cue
+                })
+            })
+            .collect();
+        self.load_cues(cues, clip_start_us, clip_end_us)
+    }
+
+    /// 加载已在时间线上的 cue（如从已有容器读出的文本字幕或外部字幕），按 `[clip_start_us, clip_end_us)` 平移到 0 起算。
+    pub(crate) fn load_cues(
+        &mut self,
+        raw_cues: Vec<Cue>,
+        clip_start_us: i64,
+        clip_end_us: i64,
+    ) -> Result<(), Error> {
+        let at = self.at();
+        let clipped = clip_start_us > 0 || clip_end_us < i64::MAX;
+        let limit_us = if clip_end_us < i64::MAX {
+            clip_end_us.saturating_sub(clip_start_us)
+        } else {
+            i64::MAX
+        };
+        let mut cues = Vec::new();
+        for cue in raw_cues {
+            let Some(mut shifted) = shift_cue(cue, -clip_start_us, 0) else {
+                if !clipped {
+                    self.aligned_discarded += 1;
+                }
+                continue;
+            };
+            if shifted.start_us >= limit_us {
+                continue;
+            }
+            shifted.end_us = shifted.end_us.min(limit_us);
+            if shifted.end_us <= shifted.start_us {
+                continue;
+            }
+            cues.push(shifted);
         }
         subtitle::dedup(&mut cues);
         if let Some((_, codec)) = self.output {
@@ -198,16 +363,180 @@ impl Lane {
 
     /// 正在写的组里的这条轨，报错时用。
     pub(crate) fn at(&self) -> Origin {
-        Origin::Track {
+        self.origin.unwrap_or(Origin::Track {
             group: self.group,
             track: self.track,
-        }
+        })
     }
 
     /// 队首的包在输出时间线上的起点。
     pub(crate) fn front_us(&self) -> Option<i64> {
         self.queue.front().map(|p| p.start_us)
     }
+}
+
+/// 纯字幕对齐导出（不经 FFmpeg）：用于仅下字幕任务。`groups` 按不连续段组组织，每组各轨对应一条字幕轨；
+/// `clip` 有值时按播放列表时间线精确裁切 `[clip.start, clip.end)` 并平移至 0 起算。
+pub fn align_subtitles(
+    groups: &[Vec<TrackSegments>],
+    clip: Option<Clip>,
+) -> Result<Vec<SubtitleCues>, Error> {
+    align_subtitles_from(groups, 0, clip)
+}
+
+/// 同 [`align_subtitles`]，另接受首组在原播放列表时间线上的起始偏移 `timeline_start_us`（微秒）：
+/// 当下载阶段已按 `clip` 跳过前置分片时，避免对本身已带全局时间戳的分片重复叠加偏移，同时保证每片归零型字幕仍按
+/// `timeline_start_us` 正确对齐到原时间线后再裁切 `[clip.start, clip.end)`。
+pub fn align_subtitles_from(
+    groups: &[Vec<TrackSegments>],
+    timeline_start_us: i64,
+    clip: Option<Clip>,
+) -> Result<Vec<SubtitleCues>, Error> {
+    crate::clip::check_clip(clip)?;
+    let first = groups.first().ok_or(Error::NoGroups)?;
+    let track_count = first.len();
+    for (group, tracks) in groups.iter().enumerate() {
+        if tracks.len() != track_count {
+            return Err(Error::TrackCount {
+                group,
+                expected: track_count,
+                found: tracks.len(),
+            });
+        }
+    }
+    let clip_start_us = clip.map_or(0, |c| micros(c.start));
+    let clip_end_us = clip.and_then(|c| c.end).map_or(i64::MAX, micros);
+    let mut lanes: Vec<Lane> = (0..track_count).map(|t| Lane::new(t, None)).collect();
+    let mut group_start_us: i64 = timeline_start_us;
+    for (group_index, tracks) in groups.iter().enumerate() {
+        let group_duration_us: i64 = tracks
+            .iter()
+            .map(|t| {
+                t.segments
+                    .iter()
+                    .map(|s| i64::try_from(s.duration_us).unwrap_or(i64::MAX))
+                    .fold(0i64, i64::saturating_add)
+            })
+            .max()
+            .unwrap_or(0);
+        for (track_index, segments) in tracks.iter().enumerate() {
+            let at = Origin::Track {
+                group: group_index,
+                track: track_index,
+            };
+            let (reference_us, absolute_first_group) =
+                first_group_reference(segments, at, group_index == 0, timeline_start_us)?;
+            let base = if absolute_first_group {
+                0
+            } else {
+                group_start_us
+            };
+            let offset_us = base.saturating_sub(reference_us);
+            lanes[track_index].load_group(group_index, segments, reference_us, offset_us, false)?;
+        }
+        group_start_us = group_start_us.saturating_add(group_duration_us);
+    }
+    let mut out = Vec::with_capacity(track_count);
+    for lane in lanes {
+        let discarded = lane.aligned_discarded;
+        let all = lane.into_cues(i64::MAX);
+        if clip.is_some() {
+            let mut clipped_lane = Lane::new(0, None);
+            clipped_lane.aligned_discarded = discarded;
+            clipped_lane.load_cues(all, clip_start_us, clip_end_us)?;
+            let total_discarded = clipped_lane.aligned_discarded;
+            out.push(SubtitleCues {
+                discarded_cues: total_discarded,
+                cues: clipped_lane.into_cues(i64::MAX),
+            });
+        } else {
+            out.push(SubtitleCues {
+                discarded_cues: discarded,
+                cues: all,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// 纯字幕模式下估算单组媒体参考起点及首组是否已处于源全局时间线（无需叠加 `timeline_start_us`）。
+fn first_group_reference(
+    segments: &TrackSegments,
+    at: Origin,
+    is_first_group: bool,
+    timeline_start_us: i64,
+) -> Result<(i64, bool), Error> {
+    let mut reference_us = None;
+    let mut has_map = false;
+    let mut max_end_us: i64 = 0;
+    for segment in &segments.segments {
+        let parsed = read(&segment.path, at)?;
+        if let Some(map) = parsed.map {
+            has_map = true;
+            if reference_us.is_none()
+                && let Some(origin) = TimestampMap::media_us(Some(&map), 0)
+            {
+                reference_us = Some(origin.max(0));
+            }
+        }
+        for cue in &parsed.cues {
+            max_end_us = max_end_us.max(cue.end_us);
+        }
+    }
+    let reference = reference_us.unwrap_or(0);
+    let already_global =
+        is_first_group && timeline_start_us > 0 && (has_map || max_end_us > timeline_start_us);
+    Ok((reference, already_global))
+}
+
+/// 判断无 X-TIMESTAMP-MAP 的多片字幕是否为每片各自从 0 重新计时：至少两片含 cue，不存在与前一片完全相同的跨片重复 cue
+/// （重复 cue 证明各片共享同一条全局时间线），且存在后一片最早 cue 起点严格小于前序分片累计时长的一半、同时早于前一片最后
+/// cue 终点。
+fn is_per_segment_relative(segments: &[(u64, subtitle::WebVtt)]) -> bool {
+    let mut prev_cues: Option<&[Cue]> = None;
+    let mut prev_max_end: Option<i64> = None;
+    let mut elapsed_us: i64 = 0;
+    let mut resets = 0usize;
+    let mut non_empty = 0usize;
+    for (duration_us, parsed) in segments {
+        if let (Some(min_start), Some(max_end)) = (
+            parsed.cues.iter().map(|c| c.start_us).min(),
+            parsed.cues.iter().map(|c| c.end_us).max(),
+        ) {
+            if let Some(previous) = prev_cues
+                && parsed.cues.iter().any(|c| {
+                    previous.iter().any(|p| {
+                        p.start_us == c.start_us && p.end_us == c.end_us && p.text == c.text
+                    })
+                })
+            {
+                return false;
+            }
+            non_empty += 1;
+            if let Some(prev_end) = prev_max_end
+                && min_start < prev_end
+                && min_start < elapsed_us / 2
+            {
+                resets += 1;
+            }
+            prev_cues = Some(&parsed.cues);
+            prev_max_end = Some(max_end);
+        }
+        elapsed_us = elapsed_us.saturating_add(i64::try_from(*duration_us).unwrap_or(i64::MAX));
+    }
+    non_empty >= 2 && resets > 0
+}
+
+fn shift_cue(mut cue: Cue, shift_us: i64, floor_us: i64) -> Option<Cue> {
+    let start = cue.start_us.checked_add(shift_us)?.max(floor_us);
+    let end = cue.end_us.checked_add(shift_us)?;
+    let (start, end) = (to_tick(start)?, to_tick(end)?);
+    if end <= start {
+        return None;
+    }
+    cue.start_us = start;
+    cue.end_us = end;
+    Some(cue)
 }
 
 /// 一条 cue 换到输出时间线：媒体时刻（见模块说明）展开回绕、加上 `offset_us`，开始早于本组起点 `start_us` 的从起点开始，
@@ -290,5 +619,110 @@ mod tests {
         let wrap = 95_443_717_689;
         let near_wrap = align(cue(wrap - 1_000, wrap + 2_000), None, 1_000, 0, 0);
         assert_eq!(near_wrap.map(|c| (c.start_us, c.end_us)), Some((0, 2_000)));
+    }
+
+    #[test]
+    fn high_pts_live_subtitles_without_map_align_relatively_and_dedup_cross_segment() {
+        let dir = std::env::temp_dir().join("hs_m3u8_remux_high_pts_sub_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. 高 PTS (10 小时 = 36_000s) 无 map，两片连续相对时间
+        let s0 = dir.join("c0.vtt");
+        let s1 = dir.join("c1.vtt");
+        std::fs::write(&s0, "WEBVTT\n\n00:00.200 --> 00:01.800\n第一句\n").unwrap();
+        std::fs::write(&s1, "WEBVTT\n\n00:02.100 --> 00:03.500\n第二句\n").unwrap();
+        let segs = TrackSegments {
+            init: None,
+            segments: vec![
+                crate::Segment {
+                    path: s0,
+                    duration_us: 2_000_000,
+                },
+                crate::Segment {
+                    path: s1,
+                    duration_us: 2_000_000,
+                },
+            ],
+            gaps: Vec::new(),
+        };
+        let high_pts = 36_000_000_000i64;
+        let mut lane = Lane::new(1, None);
+        lane.load_group(0, &segs, high_pts, -high_pts, false)
+            .unwrap();
+        let got: Vec<(i64, i64, String)> = lane
+            .into_cues(i64::MAX)
+            .into_iter()
+            .map(|c| (c.start_us / 1000, c.end_us / 1000, c.text))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (200, 1800, "第一句".to_owned()),
+                (2100, 3500, "第二句".to_owned()),
+            ]
+        );
+
+        // 2. 高 PTS 无 map，每片各自从 0 重新计时
+        let r0 = dir.join("r0.vtt");
+        let r1 = dir.join("r1.vtt");
+        std::fs::write(&r0, "WEBVTT\n\n00:00.200 --> 00:01.500\n片零\n").unwrap();
+        std::fs::write(&r1, "WEBVTT\n\n00:00.300 --> 00:01.600\n片一\n").unwrap();
+        let reset_segs = TrackSegments {
+            init: None,
+            segments: vec![
+                crate::Segment {
+                    path: r0,
+                    duration_us: 2_000_000,
+                },
+                crate::Segment {
+                    path: r1,
+                    duration_us: 2_000_000,
+                },
+            ],
+            gaps: Vec::new(),
+        };
+        let mut lane_reset = Lane::new(1, None);
+        lane_reset
+            .load_group(0, &reset_segs, high_pts, -high_pts, false)
+            .unwrap();
+        let got_reset: Vec<(i64, i64, String)> = lane_reset
+            .into_cues(i64::MAX)
+            .into_iter()
+            .map(|c| (c.start_us / 1000, c.end_us / 1000, c.text))
+            .collect();
+        assert_eq!(
+            got_reset,
+            [
+                (200, 1500, "片零".to_owned()),
+                (2300, 3600, "片一".to_owned()),
+            ]
+        );
+
+        // 3. 跨片重复 cue（全局时间线）不误判为每片归零，照常去重为 1 条
+        let d0 = dir.join("d0.vtt");
+        let d1 = dir.join("d1.vtt");
+        let shared = "WEBVTT\n\n00:00.300 --> 00:01.200\n跨片\n";
+        std::fs::write(&d0, shared).unwrap();
+        std::fs::write(&d1, shared).unwrap();
+        let dup_segs = TrackSegments {
+            init: None,
+            segments: vec![
+                crate::Segment {
+                    path: d0,
+                    duration_us: 1_000_000,
+                },
+                crate::Segment {
+                    path: d1,
+                    duration_us: 1_000_000,
+                },
+            ],
+            gaps: Vec::new(),
+        };
+        let mut lane_dup = Lane::new(1, None);
+        lane_dup.load_group(0, &dup_segs, 0, 0, false).unwrap();
+        assert_eq!(lane_dup.into_cues(i64::MAX).len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

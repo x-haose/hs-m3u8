@@ -63,9 +63,13 @@ use std::time::Duration;
 pub use crate::clip::decodable_at;
 pub use crate::codecs::{Codec, Container};
 pub use crate::error::{Error, FfmpegError, Origin, Unsupported};
-pub use crate::files::{FileInput, merge_files};
-pub use crate::hls::{check, remux};
+pub use crate::files::{
+    ExternalAudio, ExternalInputs, ExternalSubtitle, FileInput, FileStreamsInfo, MergeSubtitles,
+    merge_files, merge_files_with_subtitles, probe_file_streams,
+};
+pub use crate::hls::{check, remux, remux_with_external};
 pub use crate::iso639::{language_aliases, same_language};
+pub use crate::subtitles::{align_subtitles, align_subtitles_from};
 pub use crate::text_samples::{TextSample, text_samples};
 pub use crate::timeline::Timeline;
 

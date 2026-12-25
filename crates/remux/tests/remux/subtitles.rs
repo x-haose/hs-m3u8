@@ -4,12 +4,13 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use hs_m3u8_remux::{
-    Clip, Container, Control, DiscontinuityGroup, Label, Segment, Shape, StreamKind, Streams,
-    SubtitleMode, Track, TrackSegments,
+    Clip, Container, Control, DiscontinuityGroup, ExternalAudio, ExternalInputs, ExternalSubtitle,
+    Label, Segment, Shape, StreamKind, Streams, SubtitleMode, Track, TrackSegments,
+    align_subtitles, remux_with_external,
 };
 
 use crate::media::MediaFile;
-use crate::{group, track, work_dir};
+use crate::{fixtures, group, track, work_dir};
 
 /// ts_a 第 0 组最早的 PTS（音频的第一个包），90 kHz：字幕的 MPEGTS 写它时，本地时刻即输出时刻。
 const TS_A_START: u64 = 131_280;
@@ -499,6 +500,285 @@ fn clips_without_cues_are_merged() {
             .unwrap();
             assert!(merged.subtitles[0].cues.is_empty(), "{name}");
             assert!(merged.report.streams[0].packets > 0, "{name}");
+        }
+    }
+}
+
+/// 同组内个别分片丢失 X-TIMESTAMP-MAP 时沿用前一片的映射基准，不跳变回 0。
+#[test]
+fn subtitles_carry_timestamp_map_across_segments_when_dropped() {
+    let dir = work_dir("sub_drop_map");
+    let seg0 = dir.join("s0.vtt");
+    let seg1 = dir.join("s1.vtt");
+    std::fs::write(
+        &seg0,
+        format!(
+            "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:{TS_A_START},LOCAL:00:00:00.000\n\n\
+             00:00.200 --> 00:00.800\n第一片\n"
+        ),
+    )
+    .unwrap();
+    // 第二片丢失 X-TIMESTAMP-MAP，但本地时间仍延续同一条时间线
+    std::fs::write(&seg1, "WEBVTT\n\n00:01.200 --> 00:01.700\n第二片\n").unwrap();
+    let sub = TrackSegments {
+        init: None,
+        segments: vec![
+            Segment {
+                path: seg0,
+                duration_us: 1_000_000,
+            },
+            Segment {
+                path: seg1,
+                duration_us: 1_000_000,
+            },
+        ],
+        gaps: Vec::new(),
+    };
+    let output = dir.join("carry.mkv");
+    let merged = hs_m3u8_remux::remux(
+        &tracks(),
+        &[group([track("ts_a"), sub])],
+        &output,
+        Container::Matroska,
+        SubtitleMode::Embed,
+        &Control::default(),
+    )
+    .unwrap();
+    let times: Vec<(i64, i64, &str)> = merged.subtitles[0]
+        .cues
+        .iter()
+        .map(|c| (c.start_us / 1000, c.end_us / 1000, c.text.as_str()))
+        .collect();
+    assert_eq!(times, [(200, 800, "第一片"), (1200, 1700, "第二片")]);
+}
+
+/// 同组内无 X-TIMESTAMP-MAP 且各分片各自从 0 重新计时：按分片时长累加偏移，不堆叠在第 0 秒。
+#[test]
+fn subtitles_resetting_to_zero_per_segment_accumulate_duration() {
+    let dir = work_dir("sub_reset_zero");
+    let seg0 = dir.join("s0.vtt");
+    let seg1 = dir.join("s1.vtt");
+    std::fs::write(&seg0, "WEBVTT\n\n00:00.200 --> 00:00.800\n片零\n").unwrap();
+    std::fs::write(&seg1, "WEBVTT\n\n00:00.100 --> 00:00.600\n片一\n").unwrap();
+    let sub = TrackSegments {
+        init: None,
+        segments: vec![
+            Segment {
+                path: seg0,
+                duration_us: 1_000_000,
+            },
+            Segment {
+                path: seg1,
+                duration_us: 1_000_000,
+            },
+        ],
+        gaps: Vec::new(),
+    };
+    let output = dir.join("reset.mkv");
+    let merged = hs_m3u8_remux::remux(
+        &tracks(),
+        &[group([track("ts_a"), sub])],
+        &output,
+        Container::Matroska,
+        SubtitleMode::Embed,
+        &Control::default(),
+    )
+    .unwrap();
+    let times: Vec<(i64, i64, &str)> = merged.subtitles[0]
+        .cues
+        .iter()
+        .map(|c| (c.start_us / 1000, c.end_us / 1000, c.text.as_str()))
+        .collect();
+    assert_eq!(times, [(200, 800, "片零"), (1100, 1600, "片一")]);
+}
+
+/// 纯字幕对齐（align_subtitles）：支持多组与 clip 精确裁切并平移至 0 起算。
+#[test]
+fn align_subtitles_handles_full_and_clipped_ranges() {
+    let dir = work_dir("sub_align_only");
+    let s0 = dir.join("g0.vtt");
+    let s1 = dir.join("g1.vtt");
+    std::fs::write(
+        &s0,
+        "WEBVTT\n\n00:00.500 --> 00:01.500\n早\n\n00:01.800 --> 00:02.400\n跨界\n",
+    )
+    .unwrap();
+    std::fs::write(&s1, "WEBVTT\n\n00:00.500 --> 00:01.500\n后组\n").unwrap();
+    let groups = vec![
+        vec![TrackSegments {
+            init: None,
+            segments: vec![Segment {
+                path: s0,
+                duration_us: 2_000_000,
+            }],
+            gaps: Vec::new(),
+        }],
+        vec![TrackSegments {
+            init: None,
+            segments: vec![Segment {
+                path: s1,
+                duration_us: 2_000_000,
+            }],
+            gaps: Vec::new(),
+        }],
+    ];
+
+    let full = align_subtitles(&groups, None).unwrap();
+    let full_times: Vec<(i64, i64, &str)> = full[0]
+        .cues
+        .iter()
+        .map(|c| (c.start_us / 1000, c.end_us / 1000, c.text.as_str()))
+        .collect();
+    assert_eq!(
+        full_times,
+        [
+            (500, 1500, "早"),
+            (1800, 2400, "跨界"),
+            (2500, 3500, "后组")
+        ]
+    );
+
+    let clipped = align_subtitles(
+        &groups,
+        Some(Clip {
+            start: Duration::from_secs(2),
+            end: Some(Duration::from_secs(3)),
+        }),
+    )
+    .unwrap();
+    let clipped_times: Vec<(i64, i64, &str)> = clipped[0]
+        .cues
+        .iter()
+        .map(|c| (c.start_us / 1000, c.end_us / 1000, c.text.as_str()))
+        .collect();
+    assert_eq!(clipped_times, [(0, 400, "跨界"), (500, 1000, "后组")]);
+}
+
+/// remux_with_external：导入本地外部音轨与 SRT / TTML 字幕，并随 clip 同步裁切（MP4 与 MKV）。
+#[test]
+fn remux_with_external_imports_audio_and_text_subtitles_with_clip() {
+    let dir = work_dir("sub_external_hls");
+    let srt_path = dir.join("zh.srt");
+    std::fs::write(
+        &srt_path,
+        "1\n00:00:00,400 --> 00:00:01,200\n早段\n\n2\n00:00:01,300 --> 00:00:02,800\n目标句\n",
+    )
+    .unwrap();
+    let ttml_path = dir.join("en.ttml");
+    std::fs::write(
+        &ttml_path,
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<tt xmlns="http://www.w3.org/ns/ttml"><body><div>
+  <p begin="00:00:01.000" end="00:00:02.000">Signs</p>
+</div></body></tt>"#,
+    )
+    .unwrap();
+    let ext_audio = [ExternalAudio {
+        path: fixtures().join("files/audio_aac.m4a"),
+        streams: Streams::Audio,
+        label: Label {
+            language: Some("fr".into()),
+            name: Some("French".into()),
+            default: false,
+            forced: false,
+        },
+    }];
+    let ext_subs = [
+        ExternalSubtitle {
+            path: srt_path,
+            label: Label {
+                language: Some("zh-Hans".into()),
+                name: Some("简体".into()),
+                default: true,
+                forced: false,
+            },
+            offset_us: 100_000,
+        },
+        ExternalSubtitle {
+            path: ttml_path,
+            label: Label {
+                language: Some("en".into()),
+                name: Some("Forced".into()),
+                default: false,
+                forced: true,
+            },
+            offset_us: 0,
+        },
+    ];
+    let external = ExternalInputs {
+        audio: &ext_audio,
+        subtitles: &ext_subs,
+        ..ExternalInputs::default()
+    };
+    let hls_tracks = [Track {
+        streams: Streams::All,
+        label: Label::default(),
+    }];
+    let groups = [group([track("ts_long")])];
+    let clip_ctrl = Control {
+        clip: Some(Clip {
+            start: Duration::from_millis(1200),
+            end: Some(Duration::from_millis(2600)),
+        }),
+        ..Control::default()
+    };
+
+    for (container, name) in [
+        (Container::Matroska, "ext.mkv"),
+        (Container::Mp4, "ext.mp4"),
+    ] {
+        let output = dir.join(name);
+        let merged = remux_with_external(
+            &hls_tracks,
+            &groups,
+            external,
+            &output,
+            container,
+            SubtitleMode::Embed,
+            &clip_ctrl,
+        )
+        .unwrap();
+        let kinds: Vec<StreamKind> = merged
+            .report
+            .streams
+            .iter()
+            .map(|s| s.shape.kind())
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                StreamKind::Video,
+                StreamKind::Audio,
+                StreamKind::Audio,
+                StreamKind::Subtitle,
+                StreamKind::Subtitle
+            ],
+            "{name}"
+        );
+        // 关键帧裁切起点约 1.0s：zh.srt 第二条 (1300+100=1400ms..2900ms) 平移后应落在约 400ms..1600ms
+        assert_eq!(merged.subtitles.len(), 2, "{name}");
+        assert!(
+            merged.subtitles[0]
+                .cues
+                .iter()
+                .any(|c| c.text == "目标句" && (300_000..=500_000).contains(&c.start_us)),
+            "{name}: {:?}",
+            merged.subtitles[0].cues
+        );
+        assert!(
+            merged.subtitles[1].cues.iter().any(|c| c.text == "Signs"),
+            "{name}: {:?}",
+            merged.subtitles[1].cues
+        );
+        let file = MediaFile::open(&output).unwrap();
+        let subs: Vec<_> = file
+            .streams()
+            .into_iter()
+            .filter(|s| s.kind == Some(StreamKind::Subtitle))
+            .collect();
+        assert_eq!(subs.len(), 2, "{name}");
+        if container == Container::Matroska {
+            assert!(subs[1].forced, "{name}");
         }
     }
 }

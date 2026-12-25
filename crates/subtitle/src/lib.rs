@@ -7,18 +7,44 @@
 use std::collections::HashMap;
 
 mod markup;
+mod srt;
 mod ttml;
 mod webvtt;
 mod write;
 mod wvtt;
 
 pub use markup::{plain_text, srt_text};
+pub use srt::parse_srt;
 pub use ttml::ttml;
 pub use webvtt::{Error, TimestampMap, WebVtt, parse};
 pub use write::{
     MOV_TEXT_SAMPLE_ENTRY, Slice, TooLong, mov_text_sample, slices, srt, timestamp_map, webvtt,
 };
 pub use wvtt::wvtt;
+
+/// 按内容自动识别并解析外部文本字幕文件（WebVTT、TTML 或 SRT）。
+/// TTML 里未写结束时刻的 cue 视为无效并计入 [`WebVtt::skipped`]。
+pub fn parse_text(bytes: &[u8]) -> Result<WebVtt, Error> {
+    let text = std::str::from_utf8(bytes).map_err(|_| Error::NotUtf8)?;
+    let trimmed = text.strip_prefix('\u{FEFF}').unwrap_or(text).trim_start();
+    if trimmed.starts_with("WEBVTT") {
+        return parse(bytes);
+    }
+    if trimmed.starts_with('<') {
+        let cues = ttml(trimmed)?;
+        let total = cues.len();
+        let cues: Vec<Cue> = cues
+            .into_iter()
+            .filter(|c| c.end_us < i64::MAX && c.end_us > c.start_us)
+            .collect();
+        return Ok(WebVtt {
+            map: None,
+            skipped: total - cues.len(),
+            cues,
+        });
+    }
+    parse_srt(bytes)
+}
 
 /// 一条 cue。
 #[derive(Debug, Clone, PartialEq, Eq)]

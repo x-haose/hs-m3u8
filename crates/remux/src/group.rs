@@ -352,6 +352,23 @@ pub(crate) fn sources(
     sources
 }
 
+/// 单个打开的外部音频文件换成从输出流 `out_offset` 起算的读包输入。
+pub(crate) fn source_with_offset(
+    t: OpenTrack,
+    out_offset: usize,
+    references: &[Option<Inband>],
+) -> Source {
+    let outputs: Vec<usize> = (out_offset..out_offset + t.selected.len()).collect();
+    Source::new(
+        t.at,
+        t.input,
+        &t.selected,
+        t.all_audio,
+        &outputs,
+        references,
+    )
+}
+
 /// HLS 一组打开的各轨换成读包的输入（见 [`sources`]），各自读到每路流的第一个包（见 [`Source::prime`]）。
 pub(crate) fn primed(
     opened: Vec<OpenTrack>,
