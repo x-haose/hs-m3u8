@@ -159,12 +159,13 @@ pub(crate) async fn record(
         .await?;
     count_stored(&stored, ctx.progress);
     let now = Instant::now();
-    // 按轨号：音视频轨为 true，字幕轨为 false
+    // 按轨号：音视频轨为 true，字幕轨为 false；仅下字幕直播时所有字幕轨共同决定结束条件
+    let subtitle_only = dir.record().subtitle_only;
     let media: Vec<bool> = dir
         .record()
         .streams()
         .iter()
-        .map(|s| *s != Streams::Subtitles)
+        .map(|s| subtitle_only || *s != Streams::Subtitles)
         .collect();
     let phase = initial_phase(&stored, dir, media.clone())?;
     continue_numbering(&mut tracks, &stored).await;

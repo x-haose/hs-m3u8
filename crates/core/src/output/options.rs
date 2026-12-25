@@ -80,6 +80,14 @@ pub struct MergedFile {
     pub container: Container,
 }
 
+/// 仅下字幕时的输出目标：只下载字幕轨，不下载任何视频或音频分片。
+/// 选中 1 条字幕时直接写到 `path`；选中多条字幕时按 `<主名>.<语言>[.forced][.<n>].<扩展名>` 写到同目录。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubtitleFiles {
+    pub path: PathBuf,
+    pub format: SubtitleFileFormat,
+}
+
 /// 输出什么。各路径与任务目录须以文件名结尾，不能相同或互相包含（按字面比较，不跟随符号链接），所在目录不存在时在任务
 /// 开头与写出前创建；相对路径按开始任务时的当前目录补全，之后改变当前目录不影响任务；补全后最后一段变了（Windows
 /// 去掉结尾的点与空格）时报参数错误。
@@ -94,20 +102,29 @@ pub enum Target {
         file: MergedFile,
         hls: PathBuf,
     },
+    /// 仅下载字幕文件（`.srt` 或 `.vtt`），不下载视频与音频分片
+    Subtitles(SubtitleFiles),
 }
 
 impl Target {
     pub fn file(&self) -> Option<&MergedFile> {
         match self {
             Target::File(file) | Target::Both { file, .. } => Some(file),
-            Target::Hls(_) => None,
+            Target::Hls(_) | Target::Subtitles(_) => None,
         }
     }
 
     pub fn hls(&self) -> Option<&Path> {
         match self {
             Target::Hls(path) | Target::Both { hls: path, .. } => Some(path),
-            Target::File(_) => None,
+            Target::File(_) | Target::Subtitles(_) => None,
+        }
+    }
+
+    pub fn subtitles(&self) -> Option<&SubtitleFiles> {
+        match self {
+            Target::Subtitles(subtitles) => Some(subtitles),
+            Target::File(_) | Target::Hls(_) | Target::Both { .. } => None,
         }
     }
 
@@ -116,6 +133,7 @@ impl Target {
         match self {
             Target::File(file) | Target::Both { file, .. } => (&file.path, file.path.file_stem()),
             Target::Hls(path) => (path, path.file_name()),
+            Target::Subtitles(subtitles) => (&subtitles.path, subtitles.path.file_stem()),
         }
     }
 }
@@ -141,7 +159,10 @@ impl OutputOptions {
     /// 校验并补全为绝对路径（见 [`resolve`]）；只输出本地 HLS 而要另存字幕文件时报参数错误。另存的字幕文件要知道选了
     /// 哪些字幕才定得下，见 [`ResolvedOutput::with_subtitle_files`]。
     pub(crate) fn resolve(&self) -> Result<ResolvedOutput, Error> {
-        if self.subtitles.files.is_some() && self.target.file().is_none() {
+        if self.subtitles.files.is_some()
+            && self.target.file().is_none()
+            && self.target.subtitles().is_none()
+        {
             return Err(Error::InvalidInput(
                 "另存字幕文件要有合并文件：字幕的时间按合并文件对齐".to_owned(),
             ));
@@ -155,13 +176,41 @@ impl OutputOptions {
         if let Some(hls) = self.target.hls() {
             targets.push((OutputKind::Hls, hls));
         }
-        resolve(
+        let subtitles_only = if let Some(sub) = self.target.subtitles() {
+            if sub
+                .path
+                .as_os_str()
+                .to_string_lossy()
+                .ends_with(std::path::is_separator)
+            {
+                return Err(Error::InvalidInput(format!(
+                    "输出的是文件，路径不能以路径分隔符结尾：{}",
+                    sub.path.display()
+                )));
+            }
+            let abs = absolute_path(&sub.path)?;
+            if abs.to_str().is_none() {
+                return Err(Error::InvalidInput(format!(
+                    "输出路径须为 UTF-8：{}",
+                    sub.path.display()
+                )));
+            }
+            Some(SubtitleFiles {
+                path: abs,
+                format: sub.format,
+            })
+        } else {
+            None
+        };
+        let mut resolved = resolve(
             work_dir,
             &targets,
             self.overwrite,
             self.keep_work_dir,
             Some(self.subtitles.clone()),
-        )
+        )?;
+        resolved.subtitles_only = subtitles_only;
+        Ok(resolved)
     }
 }
 
@@ -290,6 +339,7 @@ fn resolve(
         overwrite,
         keep_work_dir,
         subtitles,
+        subtitles_only: None,
     })
 }
 
@@ -303,6 +353,8 @@ pub(crate) struct ResolvedOutput {
     pub keep_work_dir: bool,
     /// 选了字幕时怎样输出；文件任务为 None
     pub subtitles: Option<SubtitleOutput>,
+    /// 仅下字幕时的目标路径与格式（[`Target::Subtitles`]）
+    pub subtitles_only: Option<SubtitleFiles>,
 }
 
 impl ResolvedOutput {
@@ -318,10 +370,11 @@ impl ResolvedOutput {
         })
     }
 
-    /// 字幕要进得了输出：封进合并文件、另存为文件或有本地 HLS 输出，否则报参数错误。开始任务时偏好选了字幕即调用（选轨
-    /// 之前，不论来源有没有字幕），只合并时任务目录里录到了字幕分片才调用。
+    /// 字幕要进得了输出：封进合并文件、另存为文件、仅下字幕或有本地 HLS 输出，否则报参数错误。开始任务时偏好选了字幕
+    /// 即调用（选轨之前，不论来源有没有字幕），只合并时任务目录里录到了字幕分片才调用。
     pub(crate) fn require_subtitle_use(&self) -> Result<(), Error> {
-        let used = self.get(OutputKind::Hls).is_some()
+        let used = self.subtitles_only.is_some()
+            || self.get(OutputKind::Hls).is_some()
             || self
                 .subtitles
                 .as_ref()
@@ -334,14 +387,22 @@ impl ResolvedOutput {
         ))
     }
 
-    /// 只要音频时不能输出本地 HLS：它照搬来源的分片，去不掉混在里面的视频。
+    /// 只要音频时不能输出本地 HLS 或仅下字幕：只能输出合并文件。
     pub(crate) fn require_no_hls(&self) -> Result<(), Error> {
-        if self.get(OutputKind::Hls).is_none() {
+        if self.get(OutputKind::Hls).is_none() && self.subtitles_only.is_none() {
             return Ok(());
         }
         Err(Error::InvalidInput(
-            "只要音频时不能输出本地 HLS，只能输出合并文件".to_owned(),
+            "只要音频时不能输出本地 HLS 或仅下字幕，只能输出合并文件".to_owned(),
         ))
+    }
+
+    /// 另存字幕或仅下字幕时的写出格式。
+    pub(crate) fn subtitle_file_format(&self) -> Option<SubtitleFileFormat> {
+        self.subtitles_only
+            .as_ref()
+            .map(|s| s.format)
+            .or_else(|| self.subtitles.as_ref().and_then(|s| s.files))
     }
 
     /// 各另存的字幕文件，按字幕的轨号。
@@ -351,45 +412,66 @@ impl ResolvedOutput {
             .filter(|o| matches!(o.kind(), OutputKind::Subtitles(_)))
     }
 
-    /// 加上各另存的字幕文件（见 [`SubtitleOutput::files`]）：`subtitles` 为所选各字幕的语言与是否强制，按轨号。不另存或
-    /// 没选字幕时原样返回。新加的路径与已有的同样校验（见 [`resolve`]）。
+    /// 加上各另存的字幕文件（见 [`SubtitleOutput::files`] 与 [`Target::Subtitles`]）：`subtitles` 为所选各字幕的语言与
+    /// 是否强制，按轨号。不另存或没选字幕时原样返回。新加的路径与已有的同样校验（见 [`resolve`]）。
     pub(crate) fn with_subtitle_files(
         &self,
         subtitles: &[(Option<&str>, bool)],
     ) -> Result<ResolvedOutput, Error> {
-        let format = self.subtitles.as_ref().and_then(|s| s.files);
-        let (Some(format), Some((merged, _))) = (format, self.merged()) else {
-            return Ok(self.clone());
-        };
         if subtitles.is_empty() {
             return Ok(self.clone());
         }
-        let target = merged.target();
-        let stem = target
-            .file_stem()
-            .expect("合并文件的路径以文件名结尾")
-            .to_string_lossy()
-            .into_owned();
-        let names = subtitle_file_names(&stem, subtitles, format.extension());
-        let paths: Vec<PathBuf> = names
-            .iter()
-            .map(|name| target.with_file_name(name))
-            .collect();
+        let (paths, keep_subtitles_only) = if let Some(sub_only) = &self.subtitles_only {
+            let paths = if subtitles.len() == 1 {
+                vec![sub_only.path.clone()]
+            } else {
+                let stem = sub_only
+                    .path
+                    .file_stem()
+                    .expect("字幕输出路径以文件名结尾")
+                    .to_string_lossy()
+                    .into_owned();
+                subtitle_file_names(&stem, subtitles, sub_only.format.extension())
+                    .into_iter()
+                    .map(|name| sub_only.path.with_file_name(name))
+                    .collect()
+            };
+            (paths, Some(sub_only.clone()))
+        } else {
+            let format = self.subtitles.as_ref().and_then(|s| s.files);
+            let (Some(format), Some((merged, _))) = (format, self.merged()) else {
+                return Ok(self.clone());
+            };
+            let target = merged.target();
+            let stem = target
+                .file_stem()
+                .expect("合并文件的路径以文件名结尾")
+                .to_string_lossy()
+                .into_owned();
+            let paths: Vec<PathBuf> = subtitle_file_names(&stem, subtitles, format.extension())
+                .into_iter()
+                .map(|name| target.with_file_name(name))
+                .collect();
+            (paths, None)
+        };
         let mut targets: Vec<(OutputKind, &Path)> = self
             .outputs
             .iter()
+            .filter(|o| !matches!(o.kind(), OutputKind::Subtitles(_)))
             .map(|o| (o.kind(), o.target()))
             .collect();
         for (n, path) in paths.iter().enumerate() {
             targets.push((OutputKind::Subtitles(n), path));
         }
-        resolve(
+        let mut resolved = resolve(
             self.work_dir.clone(),
             &targets,
             self.overwrite,
             self.keep_work_dir,
             self.subtitles.clone(),
-        )
+        )?;
+        resolved.subtitles_only = keep_subtitles_only;
+        Ok(resolved)
     }
 }
 

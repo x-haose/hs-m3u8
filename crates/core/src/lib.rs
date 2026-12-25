@@ -60,6 +60,7 @@ mod rules;
 mod scratch;
 mod selection;
 mod subtitles;
+mod supplement;
 mod verify;
 mod vod;
 mod volume;
@@ -90,7 +91,8 @@ pub use info::{
     SubtitleSupport, TrackInfo, VariantInfo,
 };
 pub use output::{
-    FileOutputOptions, MergedFile, OutputOptions, SubtitleFileFormat, SubtitleOutput, Target,
+    FileOutputOptions, MergedFile, OutputOptions, SubtitleFileFormat, SubtitleFiles,
+    SubtitleOutput, Target,
 };
 pub use probe::Probe;
 pub use proxy::{Bypass, ProxySource, SystemProxy, system_proxy};
@@ -102,10 +104,11 @@ pub use report::{
     VodSegmentManifest, VodTrackManifest, Writing,
 };
 pub use request::{
-    Body, Call, HttpOptions, JobRequest, KeyOverride, LiveOptions, LiveStart, Method, Proxy,
-    RetryPolicy, Source, Timeouts, check_option_header,
+    Body, Call, ExistingFile, HttpOptions, JobRequest, KeyOverride, LiveOptions, LiveStart, Method,
+    Proxy, RetryPolicy, Source, SupplementRequest, Timeouts, check_option_header,
 };
 pub use rules::{Compare, Condition, Role, Take, TrackRule, TrackRules};
+pub use supplement::file_sha256;
 pub use tokio_util::sync::CancellationToken;
 pub use url::Url;
 
@@ -113,8 +116,10 @@ pub use url::Url;
 pub mod remux {
     pub use hs_m3u8_remux::fmp4::Problem as Fmp4Problem;
     pub use hs_m3u8_remux::{
-        Codec, Container, Error, FfmpegError, FileInput, MediaReport, Origin, Shape, StreamKind,
-        StreamReport, Streams, Unsupported, UnusedStream, WriteProgress,
+        Codec, Container, Error, ExternalAudio, ExternalInputs, ExternalSubtitle, FfmpegError,
+        FileInput, FileStreamsInfo, Label, MediaReport, MergeSubtitles, Merged, Origin, Shape,
+        StreamKind, StreamReport, Streams, SubtitleCues, SubtitleMode, Unsupported, UnusedStream,
+        WriteProgress, align_subtitles, merge_files_with_subtitles, probe_file_streams,
     };
 }
 
@@ -398,6 +403,60 @@ impl Engine {
         let mut job = Job::new(task, cancel, Some(stop), speed, progress);
         job.control.info = Some(info);
         Ok(job)
+    }
+
+    /// 对已完成的本地成品文件按轨补下字幕与/或独立音轨，或混入本地外部音轨与字幕。
+    /// 绝不请求视频媒体播放列表与视频分片（视频数据网络请求严格为 0 字节）；核对 `base.expected_sha256` 不符时
+    /// 立即返回 [`Error::BaseFileMismatch`] 拒绝复用；失败或取消时原成品文件完好无损。
+    pub fn supplement_file(&self, request: SupplementRequest) -> Result<Job, Error> {
+        self.start_supplement(request, None)
+    }
+
+    /// 同 [`Engine::supplement_file`]，来源清单为本地文件，地址规则同 [`Engine::probe_local`]。
+    pub fn supplement_file_local(
+        &self,
+        mut request: SupplementRequest,
+        base: Option<Url>,
+    ) -> Result<Job, Error> {
+        let local = match request.source.as_mut() {
+            Some(source) => Some(local::Manifest::new(source, base)?),
+            None => None,
+        };
+        self.start_supplement(request, local)
+    }
+
+    fn start_supplement(
+        &self,
+        request: SupplementRequest,
+        local: Option<local::Manifest>,
+    ) -> Result<Job, Error> {
+        let output = request.validate(local.is_some())?;
+        let (progress_tx, progress) = watch::channel(Progress::default());
+        let speed = SpeedLimit::new(request.speed_limit);
+        let http = match &request.source {
+            Some(source) => {
+                let mut http = Http::new(
+                    source,
+                    self.requests.clone(),
+                    SpeedLimits::new(self.speed.clone(), speed.clone()),
+                    Some(Arc::new(ProgressObserver::new(progress_tx.clone()))),
+                    Deadline::Request,
+                    Redirects::Follow,
+                )?;
+                http.local = local;
+                Some(http)
+            }
+            None => None,
+        };
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(supplement::run(
+            request,
+            output,
+            http,
+            cancel.clone(),
+            progress_tx,
+        ));
+        Ok(Job::new(task, cancel, None, speed, progress))
     }
 
     /// 不联网，只把任务目录中已录到的直播分片写成输出；用于中断后不再续录、或来源已取不到的录制。与 [`Engine::start`]

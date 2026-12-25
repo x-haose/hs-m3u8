@@ -235,8 +235,15 @@ impl AudioStreams {
         self,
         selection: Option<&SelectionRecord>,
         audio_only: bool,
+        subtitle_only: bool,
     ) -> Vec<Streams> {
-        let mut streams = track_streams(selection, audio_only);
+        if subtitle_only {
+            return match selection {
+                Some(s) => s.subtitles.iter().map(|_| Streams::Subtitles).collect(),
+                None => vec![Streams::Subtitles],
+            };
+        }
+        let mut streams = track_streams(selection, audio_only, false);
         for track in &mut streams {
             let video = *track == Streams::All;
             if !video && *track != Streams::Audio {
@@ -274,8 +281,18 @@ impl AudioStreams {
 
 /// 下载轨的布局，独立于轨内的音频选择。第 0 条轨为变体，用混着的音频时取音视频、否则只取视频。其后各条
 /// 独立音频只取音频，各条字幕为字幕轨。来源本身是媒体播放列表时 `selection` 为 None，只有一条轨，全取。`audio_only`（见
-/// [`crate::JobRequest::audio_only`]）时变体只取混着的音频，不用它时没有变体这条轨。
-pub(crate) fn track_streams(selection: Option<&SelectionRecord>, audio_only: bool) -> Vec<Streams> {
+/// [`crate::JobRequest::audio_only`]）时变体只取混着的音频，不用它时没有变体这条轨。`subtitle_only` 时只有字幕轨。
+pub(crate) fn track_streams(
+    selection: Option<&SelectionRecord>,
+    audio_only: bool,
+    subtitle_only: bool,
+) -> Vec<Streams> {
+    if subtitle_only {
+        return match selection {
+            Some(s) => s.subtitles.iter().map(|_| Streams::Subtitles).collect(),
+            None => vec![Streams::Subtitles],
+        };
+    }
     let muxed_audio = selection.is_none_or(|s| s.muxed_audio);
     let variant = match (muxed_audio, audio_only) {
         (true, false) => Some(Streams::All),

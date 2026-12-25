@@ -69,6 +69,8 @@ const DATA_FILE: &str = "data";
 #[derive(Debug, Clone)]
 pub(crate) struct Layout {
     root: PathBuf,
+    /// 各逻辑轨在 `tracks/<slot>/` 下对应的目录编号；空时恒等映射 `0..`
+    slots: Vec<usize>,
 }
 
 /// 目录中一个已完成的分片。
@@ -122,7 +124,32 @@ impl Layout {
     }
 
     fn track(&self, track: usize) -> PathBuf {
-        self.root.join(TRACKS_DIR).join(track.to_string())
+        let slot = self.slots.get(track).copied().unwrap_or(track);
+        self.root.join(TRACKS_DIR).join(slot.to_string())
+    }
+
+    /// 列出第 `track` 条轨所在槽位目录里已完成的全部 init 段指纹及文件长度。
+    pub(crate) fn existing_inits(&self, track: usize) -> Result<Vec<(Fingerprint, u64)>, Error> {
+        let dir = self.track(track);
+        if !exists(&dir)? {
+            return Ok(Vec::new());
+        }
+        Ok(list(&dir, parse_init_name)?
+            .into_iter()
+            .map(|(fp, _, len)| (fp, len))
+            .collect())
+    }
+
+    /// 列出第 `track` 条轨所在槽位目录里已完成的全部片名。
+    pub(crate) fn existing_segments(&self, track: usize) -> Result<Vec<SegmentName>, Error> {
+        let dir = self.track(track);
+        if !exists(&dir)? {
+            return Ok(Vec::new());
+        }
+        Ok(list(&dir, parse_segment_name)?
+            .into_iter()
+            .map(|(name, _, _)| name)
+            .collect())
     }
 }
 
@@ -136,6 +163,8 @@ pub(crate) struct WorkDir {
     pending: Option<Pending>,
     /// `pending` 已核对上、已改记（见 [`WorkDir::adopt_record`]）
     adopted: AtomicBool,
+    /// 按轨增量补下时，哪些逻辑轨复用原有已完成分片与 init 段（同源时可零流量跳过 init 与 recheck）
+    reused_tracks: Vec<bool>,
     /// 直播尾部没录到的字幕轨（会话, 轨号），升序、不重复，与生效的记录一起写在 `job.json` 里；录制中随时改记（见
     /// [`WorkDir::set_tail`]）。录制中经共享引用改记，所以用锁
     tails: Mutex<Vec<(u32, usize)>>,
@@ -191,6 +220,11 @@ impl WorkDir {
 
     pub(crate) fn layout(&self) -> &Layout {
         &self.layout
+    }
+
+    /// 第 `track` 条轨是否为按轨增量补下复用的既有轨道。
+    pub(crate) fn is_reused_track(&self, track: usize) -> bool {
+        self.reused_tracks.get(track).copied().unwrap_or(false)
     }
 
     /// 生效的记录，即 `job.json` 里的：有须核对的差别（见 [`WorkDir::source_change`]）而还没改记时为目录里原有的，合并
@@ -305,17 +339,19 @@ fn scan(layout: &Layout, tracks: usize) -> Result<Stored, Error> {
         segments: vec![Vec::new(); tracks],
         init_bytes: vec![0; tracks],
     };
-    for (track, dir) in track_dirs(&layout.root)? {
-        let Some(segments) = stored.segments.get_mut(track) else {
+    let slot_dirs: Vec<(usize, PathBuf)> = track_dirs(&layout.root)?;
+    for track in 0..tracks {
+        let slot = layout.slots.get(track).copied().unwrap_or(track);
+        let Some((_, dir)) = slot_dirs.iter().find(|(s, _)| *s == slot) else {
             continue;
         };
-        let mut files: Vec<SegmentFile> = list(&dir, parse_segment_name)?
+        let mut files: Vec<SegmentFile> = list(dir, parse_segment_name)?
             .into_iter()
             .map(|(name, path, len)| SegmentFile { name, path, len })
             .collect();
         files.sort_by_key(|f| (f.name.session, f.name.sequence));
-        *segments = files;
-        for (_, _, len) in list(&dir, parse_init_name)? {
+        stored.segments[track] = files;
+        for (_, _, len) in list(dir, parse_init_name)? {
             stored.init_bytes[track] += len;
         }
     }
@@ -348,6 +384,7 @@ fn read_saved(root: &Path) -> Result<Option<Saved>, Error> {
     };
     let layout = Layout {
         root: root.to_path_buf(),
+        slots: record.track_slots.clone(),
     };
     let stored = scan(&layout, record.streams().len())?;
     let tracks: Vec<TrackSaved> = track_kinds(&record.streams())
@@ -411,7 +448,6 @@ fn open(
     let lock = lock_or_create(&root, lock)?;
     // 记录与当前请求对不上、或还没有已完成的内容时要清空目录：清空前先确认 tracks 不是别人的东西
     track_dirs(&root)?;
-    let layout = Layout { root: root.clone() };
     let conflict = |problem| Error::WorkDir {
         path: root.clone(),
         problem,
@@ -423,8 +459,15 @@ fn open(
         Some(Recorded::Hls {
             record: recorded,
             tails,
+        }) if check == SelectionCheck::Append => {
+            let (slots, reused) = recorded.append_plan(&record).map_err(conflict)?;
+            Some((*recorded.clone(), tails.clone(), Some((slots, reused))))
+        }
+        Some(Recorded::Hls {
+            record: recorded,
+            tails,
         }) => match recorded.conflict(&record, check) {
-            None => Some((*recorded.clone(), tails.clone())),
+            None => Some((*recorded.clone(), tails.clone(), None)),
             Some(problem) => return Err(conflict(problem)),
         },
         Some(Recorded::File(_)) => {
@@ -435,14 +478,44 @@ fn open(
         }
     };
     // 沿用目录时尾部照原有的（它描述已录到的内容），新建或清空时没有
-    let (record, pending, tails) = match previous {
+    let (record, pending, tails, slots, reused_tracks) = match previous {
         None => {
             clear_content(&root, recorded.as_ref())?;
+            let mut record = record;
+            record.normalize_slots();
             write_atomic(&job_path, &encode_hls(&record, &[]))?;
-            (record, None, Vec::new())
+            let slots = record.track_slots.clone();
+            (record, None, Vec::new(), slots, Vec::new())
         }
-        Some((previous, tails)) => {
-            let record = record.keeping_attributes_of(&previous);
+        Some((previous, tails, Some((new_slots, reused)))) => {
+            let mut updated = record;
+            updated.track_slots = new_slots.clone();
+            updated.normalize_slots();
+            let url_changed = previous.url_digest != updated.url_digest;
+            if url_changed {
+                let change = SourceChange {
+                    url: true,
+                    tracks: reused.iter().map(|&r| !r).collect(),
+                };
+                (
+                    previous,
+                    Some(Pending {
+                        record: updated,
+                        change,
+                    }),
+                    tails,
+                    new_slots,
+                    reused,
+                )
+            } else {
+                write_atomic(&job_path, &encode_hls(&updated, &tails))?;
+                (updated, None, tails, new_slots, reused)
+            }
+        }
+        Some((previous, tails, None)) => {
+            let mut record = record.keeping_attributes_of(&previous);
+            record.track_slots = previous.track_slots.clone();
+            let slots = record.track_slots.clone();
             let change = SourceChange {
                 url: previous.url_digest != record.url_digest,
                 tracks: previous.changed_tracks(&record),
@@ -450,20 +523,28 @@ fn open(
             let reselect_audio =
                 matches!(record.kind, RecordKind::Live) && previous.streams() != record.streams();
             if change.url || change.tracks.contains(&true) || reselect_audio {
-                (previous, Some(Pending { record, change }), tails)
+                (
+                    previous,
+                    Some(Pending { record, change }),
+                    tails,
+                    slots,
+                    Vec::new(),
+                )
             } else {
                 if previous != record {
                     write_atomic(&job_path, &encode_hls(&record, &tails))?;
                 }
-                (record, None, tails)
+                (record, None, tails, slots, Vec::new())
             }
         }
     };
+    let layout = Layout { root, slots };
     Ok(WorkDir {
         layout,
         record,
         pending,
         adopted: AtomicBool::new(false),
+        reused_tracks,
         tails: Mutex::new(tails),
         lock,
     })
@@ -1120,7 +1201,11 @@ mod tests {
             url_digest: "u".into(),
             selection: None,
             audio_only: false,
+            subtitle_only: false,
             audio_streams: crate::selection::AudioStreams::First,
+            clip: None,
+            track_slots: Vec::new(),
+            track_digests: Vec::new(),
             kind: RecordKind::Live,
         };
         let job = encode_hls(&record, &[]);

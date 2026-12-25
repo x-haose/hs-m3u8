@@ -14,7 +14,7 @@ use crate::info::Selected;
 use crate::live::{self, Context, Outcome};
 use crate::output::{self, Content, ResolvedOutput};
 use crate::request::JobRequest;
-use crate::resolve::{self, Resolved, SubtitleScope};
+use crate::resolve::{self, ResolveMode, Resolved, SubtitleScope};
 use crate::selection::track_kinds;
 use crate::vod::{self, Plan};
 use crate::workdir::{
@@ -68,6 +68,7 @@ pub(crate) async fn run(
         Some(Recorded::File(_)) | None => None,
     };
     if !request.reselect
+        && !request.append
         && let Some(problem) = recorded
             .as_ref()
             .and_then(|r| r.preference_conflict(&preference))
@@ -82,13 +83,20 @@ pub(crate) async fn run(
         .is_some_and(|r| matches!(r.kind, RecordKind::Live));
     let selection = recorded
         .as_ref()
-        .filter(|_| !request.reselect)
+        .filter(|_| !request.reselect && !request.append)
         .and_then(|r| r.selection.as_ref());
+    let mode = if task.output.subtitles_only.is_some() {
+        ResolveMode::SubtitleOnly
+    } else {
+        ResolveMode::Normal {
+            audio_only: request.audio_only,
+        }
+    };
     let resolved = resolve::resolve(
         &task.http,
         &request.source,
         selection,
-        request.audio_only,
+        mode,
         SubtitleScope::Selected,
         &task.cancel,
     )
@@ -146,19 +154,27 @@ pub(crate) async fn prepare(output: &ResolvedOutput) -> Result<Option<Lock>, Err
     Ok(lock)
 }
 
-/// 按任务目录记录的选轨加上另存的字幕文件（见 [`ResolvedOutput::with_subtitle_files`]），并在下载之前核对它们（见
-/// [`output::check_more`]）。
+/// 按任务目录记录的选轨（及可选导入的外部字幕）加上另存的字幕文件（见
+/// [`ResolvedOutput::with_subtitle_files`]），并在下载之前核对它们（见 [`output::check_more`]）。
 async fn with_subtitle_files(
     output: &ResolvedOutput,
     dir: &WorkDir,
+    external_subtitles: &[crate::remux::ExternalSubtitle],
 ) -> Result<ResolvedOutput, Error> {
-    let subtitles: Vec<(Option<&str>, bool)> = dir
+    let mut subtitles: Vec<(Option<&str>, bool)> = dir
         .record()
         .selection
         .iter()
         .flat_map(|s| &s.subtitles)
         .map(|s| (s.language.as_deref(), s.forced))
         .collect();
+    if subtitles.is_empty() && dir.record().subtitle_only {
+        // 单层媒体清单仅下字幕时无 selection，固定产出一个字幕文件
+        subtitles.push((None, false));
+    }
+    for ext in external_subtitles {
+        subtitles.push((ext.label.language.as_deref(), ext.label.forced));
+    }
     let extended = output.with_subtitle_files(&subtitles)?;
     let checked = extended.clone();
     blocking(move || output::check_more(&checked)).await??;
@@ -185,7 +201,11 @@ async fn run_live(
         url_digest: url_digest(&task.request.source.url),
         selection: resolved.selection_record(),
         audio_only: resolved.audio_only,
+        subtitle_only: resolved.subtitle_only,
         audio_streams: resolved.audio_streams,
+        clip: None,
+        track_slots: Vec::new(),
+        track_digests: Vec::new(),
         kind: RecordKind::Live,
     };
     let dir = WorkDir::open(
@@ -195,7 +215,7 @@ async fn run_live(
         task.selection_check(),
     )
     .await?;
-    task.output = with_subtitle_files(&task.output, &dir).await?;
+    task.output = with_subtitle_files(&task.output, &dir, &task.request.external_subtitles).await?;
     let mut fetcher = task.fetcher(&dir, Permit::Live);
     let ctx = Context {
         http: task.http.clone(),
@@ -251,7 +271,9 @@ async fn run_live(
     let streams = dir.record().streams();
     let mut stored = dir.scan(streams.len()).await?;
     let missing = fetcher.observed.exclude(&mut stored, &task.progress);
-    let input = merge_live(&dir, &stored, streams, Some(recording), missing)?;
+    let mut input = merge_live(&dir, &stored, streams, Some(recording), missing)?;
+    input.external_audio = task.request.external_audio.clone();
+    input.external_subtitles = task.request.external_subtitles.clone();
     task.finish(dir, input).await
 }
 
@@ -270,14 +292,19 @@ async fn run_vod(
         let clip = clip.map(|clip| (clip, lead_in));
         Plan::new(tracks.clone(), &streams, custom_key, clip)
     };
+    let initial_plan = planner(0)?;
     let record = HlsRecord {
         preference_digest,
         url_digest: url_digest(&task.request.source.url),
         selection,
         audio_only: resolved.audio_only,
+        subtitle_only: resolved.subtitle_only,
         audio_streams: resolved.audio_streams,
+        clip,
+        track_slots: Vec::new(),
+        track_digests: initial_plan.track_digests(),
         kind: RecordKind::Vod {
-            plan_digest: planner(0)?.digest(),
+            plan_digest: initial_plan.digest(),
         },
     };
     let dir = WorkDir::open(
@@ -287,7 +314,7 @@ async fn run_vod(
         task.selection_check(),
     )
     .await?;
-    task.output = with_subtitle_files(&task.output, &dir).await?;
+    task.output = with_subtitle_files(&task.output, &dir, &task.request.external_subtitles).await?;
     let mut fetcher = task.fetcher(&dir, Permit::Vod);
     let kinds = track_kinds(&streams);
     let merge = task
@@ -331,6 +358,8 @@ async fn run_vod(
         missed: plan.missed(),
         live: None,
         clip: plan.clip().cloned(),
+        external_audio: task.request.external_audio.clone(),
+        external_subtitles: task.request.external_subtitles.clone(),
     };
     task.finish(dir, input).await
 }
@@ -376,7 +405,7 @@ pub(crate) async fn merge_recorded(
     if recorded_subtitles {
         output.require_subtitle_use()?;
     }
-    let output = with_subtitle_files(&output, &dir).await?;
+    let output = with_subtitle_files(&output, &dir, &[]).await?;
     let kinds = track_kinds(&streams);
     progress.send_modify(|p| p.set_tracks(&kinds));
     live::count_stored(&stored, &progress);
@@ -502,13 +531,17 @@ fn merge_live(
         selection: dir.record().selection.clone(),
         live: Some(report),
         clip: None,
+        external_audio: Vec::new(),
+        external_subtitles: Vec::new(),
     })
 }
 
 impl Task {
-    /// 打开任务目录时怎样比较所选的轨：重新选轨时只要求轨道结构相同。
+    /// 打开任务目录时怎样比较所选的轨：增量补下时按轨匹配复用，重新选轨时只要求轨道结构相同。
     fn selection_check(&self) -> SelectionCheck {
-        if self.request.reselect {
+        if self.request.append {
+            SelectionCheck::Append
+        } else if self.request.reselect {
             SelectionCheck::SameLayout
         } else {
             SelectionCheck::SameTracks

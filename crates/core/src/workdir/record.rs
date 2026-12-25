@@ -25,13 +25,14 @@ use crate::{JobType, WorkDirProblem};
 /// 音频 0 或 1 条、没有字幕、没有音频时用变体里混着的、标志都为假），任务目录里轨道按变体、各音频、各字幕排；17 加了
 /// `audio_only`（16 及以前的读作假），其余与 16 相同；18 的字幕轨可以有 init 段，分片存成 WebVTT（17 及以前只有来源就是
 /// WebVTT 的，没有 init 段），其余与 17 相同；19 的音视频任务记录轨内音频选择（18 及以前合并时只取第一路）。
-/// 20 的选轨摘要包含高级规则，未设置时沿用原编码。
+/// 20 的选轨摘要包含高级规则，未设置时沿用原编码；21 加了仅下字幕（`subtitle_only`）、点播裁切范围（`clip`）、
+/// 轨道槽位映射（`track_slots`）与单轨分片摘要（`track_digests`），用于仅下字幕与按轨增量补下（20 及以前读作假/空）。
 ///
 /// 兼容约定（outputs.json 同）：此后各版本的库读得了 1.0 起各发布版本写的任务目录（[`OLDEST_JOB_FORMAT_VERSION`] 起），
 /// 按记录的格式版本解释其中的内容；下游已发布的程序按提交号依赖 core 时，那个提交写的格式也算已发布（14 即是）。格式
 /// 版本比本库写的新，或比它旧（1.0 之前开发中的版本写的）时报 [`WorkDirProblem::UnsupportedVersion`]。各已发布版本的
 /// 样本在 tests/fixtures/workdir 下，发布后不再改动。
-pub(super) const JOB_FORMAT_VERSION: u32 = 20;
+pub(super) const JOB_FORMAT_VERSION: u32 = 21;
 
 /// 读得了的最旧的 job.json 格式版本：1.0 写的。
 const OLDEST_JOB_FORMAT_VERSION: u32 = 13;
@@ -50,6 +51,9 @@ const AUDIO_ONLY_JOB_FORMAT_VERSION: u32 = 17;
 
 /// 加了轨内音频选择的 job.json 格式版本。
 const AUDIO_STREAMS_JOB_FORMAT_VERSION: u32 = 19;
+
+/// 加了仅下字幕、点播裁切与按轨增量补下字段的 job.json 格式版本。
+const APPEND_JOB_FORMAT_VERSION: u32 = 21;
 
 /// job.json 里记录的任务。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,7 +103,15 @@ pub(crate) struct HlsRecord {
     pub selection: Option<SelectionRecord>,
     /// 见 [`crate::JobRequest::audio_only`]
     pub audio_only: bool,
+    /// 见 [`crate::Target::Subtitles`]
+    pub subtitle_only: bool,
     pub audio_streams: AudioStreams,
+    /// 点播裁切范围；None 表示整片
+    pub clip: Option<crate::Clip>,
+    /// 各轨在任务目录 `tracks/<slot>/` 下的槽位编号；空时默认恒等 `0..tracks.len()`
+    pub track_slots: Vec<usize>,
+    /// 点播各轨独立的分片摘要（按轨号），用于按轨增量补下时逐轨核对是否仍是同一内容
+    pub track_digests: Vec<String>,
     pub kind: RecordKind,
 }
 
@@ -111,6 +123,9 @@ pub(crate) enum SelectionCheck {
     /// 只要求轨道结构（各轨的取流方式）相同：按这次的偏好重新选轨（见 [`crate::JobRequest::reselect`]），身份不同的轨核
     /// 对过内容才改记
     SameLayout,
+    /// 按轨增量补下（见 [`crate::JobRequest::append`]）：允许在同源、同变体、同裁切范围的点播任务目录上追加新独立音轨
+    /// 或新字幕轨，复用已落盘轨道的槽位与分片
+    Append,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,7 +149,109 @@ impl HlsRecord {
     /// 各轨的取流方式，由选轨决定。
     pub(crate) fn streams(&self) -> Vec<Streams> {
         self.audio_streams
-            .streams(self.selection.as_ref(), self.audio_only)
+            .streams(self.selection.as_ref(), self.audio_only, self.subtitle_only)
+    }
+
+    /// 第 `track` 条轨在 `tracks/` 下对应的目录槽位编号。
+    pub(crate) fn slot_of(&self, track: usize) -> usize {
+        self.track_slots.get(track).copied().unwrap_or(track)
+    }
+
+    /// 规范化槽位映射：当每个轨的槽位都是恒等映射 `0..len` 时清空以便序列化省略。
+    pub(crate) fn normalize_slots(&mut self) {
+        let len = self.streams().len();
+        if self.track_slots.len() == len
+            && self
+                .track_slots
+                .iter()
+                .enumerate()
+                .all(|(i, &slot)| slot == i)
+        {
+            self.track_slots.clear();
+        }
+    }
+
+    /// 按轨增量补下时，核对能否在 `self` 基础上补轨，并计算 `current` 各轨的新槽位映射与哪些轨复用已有分片。
+    pub(super) fn append_plan(
+        &self,
+        current: &HlsRecord,
+    ) -> Result<(Vec<usize>, Vec<bool>), WorkDirProblem> {
+        let (recorded, current_type) = (self.job_type(), current.job_type());
+        if recorded != current_type {
+            return Err(WorkDirProblem::KindMismatch {
+                recorded,
+                current: current_type,
+            });
+        }
+        if !matches!(self.kind, RecordKind::Vod { .. }) {
+            return Err(WorkDirProblem::TracksMismatch);
+        }
+        if self.audio_only != current.audio_only || self.subtitle_only != current.subtitle_only {
+            return Err(WorkDirProblem::TracksMismatch);
+        }
+        if self.clip != current.clip {
+            return Err(WorkDirProblem::PlanChanged);
+        }
+        let (Some(prev_sel), Some(cur_sel)) = (&self.selection, &current.selection) else {
+            return Err(WorkDirProblem::TracksMismatch);
+        };
+        if !prev_sel.variant.same_as(&cur_sel.variant)
+            || prev_sel.muxed_audio != cur_sel.muxed_audio
+        {
+            return Err(WorkDirProblem::TracksMismatch);
+        }
+        let prev_chosen = self.chosen();
+        let cur_chosen = current.chosen();
+        let prev_streams = self.streams();
+        let cur_streams = current.streams();
+        let prev_kinds = crate::selection::track_kinds(&prev_streams);
+        let cur_kinds = crate::selection::track_kinds(&cur_streams);
+        let mut used_prev = vec![false; prev_chosen.len()];
+        let mut next_slot = (0..prev_chosen.len())
+            .map(|j| self.slot_of(j))
+            .max()
+            .map_or(0, |m| m + 1);
+        let mut new_slots = Vec::with_capacity(cur_chosen.len());
+        let mut reused = Vec::with_capacity(cur_chosen.len());
+
+        for (i, cur) in cur_chosen.iter().enumerate() {
+            let mut matched = None;
+            for (j, prev) in prev_chosen.iter().enumerate() {
+                if used_prev[j] || prev_kinds.get(j) != cur_kinds.get(i) {
+                    continue;
+                }
+                let same_id = match (prev, cur) {
+                    (Chosen::Source, Chosen::Source) => true,
+                    (Chosen::Variant(a), Chosen::Variant(b)) => a.same_as(b),
+                    (Chosen::Rendition(a), Chosen::Rendition(b)) => a.same_as(b),
+                    _ => false,
+                };
+                if !same_id {
+                    continue;
+                }
+                if let (Some(a), Some(b)) =
+                    (self.track_digests.get(j), current.track_digests.get(i))
+                    && a != b
+                {
+                    return Err(WorkDirProblem::PlanChanged);
+                }
+                matched = Some(j);
+                break;
+            }
+            if let Some(j) = matched {
+                used_prev[j] = true;
+                new_slots.push(self.slot_of(j));
+                reused.push(true);
+            } else {
+                new_slots.push(next_slot);
+                next_slot += 1;
+                reused.push(false);
+            }
+        }
+        if !reused.contains(&true) {
+            return Err(WorkDirProblem::TracksMismatch);
+        }
+        Ok((new_slots, reused))
     }
 
     pub(crate) fn job_type(&self) -> JobType {
@@ -156,6 +273,9 @@ impl HlsRecord {
         let Some(selection) = &self.selection else {
             return vec![Chosen::Source];
         };
+        if self.subtitle_only {
+            return selection.subtitles.iter().map(Chosen::Rendition).collect();
+        }
         selection
             .has_variant_track(self.audio_only)
             .then_some(Chosen::Variant(&selection.variant))
@@ -218,7 +338,13 @@ impl HlsRecord {
                 current: current_type,
             });
         }
-        let layout = |record: &Self| track_streams(record.selection.as_ref(), record.audio_only);
+        let layout = |record: &Self| {
+            track_streams(
+                record.selection.as_ref(),
+                record.audio_only,
+                record.subtitle_only,
+            )
+        };
         let same_tracks = layout(self) == layout(current)
             && (check == SelectionCheck::SameLayout
                 || !self.changed_tracks(current).contains(&true));
@@ -364,7 +490,19 @@ enum JobFile {
         /// 格式版本 17 起；为假时不写
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         audio_only: bool,
+        /// 格式版本 21 起；为假时不写
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        subtitle_only: bool,
         audio_streams: Option<AudioStreams>,
+        /// 格式版本 21 起；整片时不写
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clip: Option<ClipFile>,
+        /// 格式版本 21 起；恒等映射时不写
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        track_slots: Vec<usize>,
+        /// 格式版本 21 起；空时不写
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        track_digests: Vec<String>,
         plan_digest: String,
     },
     Live {
@@ -375,6 +513,9 @@ enum JobFile {
         /// 格式版本 17 起；为假时不写
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         audio_only: bool,
+        /// 格式版本 21 起；为假时不写
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        subtitle_only: bool,
         audio_streams: Option<AudioStreams>,
         /// 格式版本 16 起；没有时为空，空时不写
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -391,6 +532,35 @@ enum JobFile {
         #[serde(default)]
         identity_digest: Option<String>,
     },
+}
+
+/// [`crate::Clip`] 在 job.json 中的写法（微秒）。
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClipFile {
+    start_us: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    end_us: Option<u64>,
+}
+
+impl From<crate::Clip> for ClipFile {
+    fn from(clip: crate::Clip) -> Self {
+        ClipFile {
+            start_us: u64::try_from(clip.start.as_micros()).unwrap_or(u64::MAX),
+            end_us: clip
+                .end
+                .map(|d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX)),
+        }
+    }
+}
+
+impl From<ClipFile> for crate::Clip {
+    fn from(file: ClipFile) -> Self {
+        crate::Clip {
+            start: std::time::Duration::from_micros(file.start_us),
+            end: file.end_us.map(std::time::Duration::from_micros),
+        }
+    }
 }
 
 /// 尾部没录到的一条字幕轨在 job.json 中的写法（见 [`RecordKind::Live`]）。
@@ -527,15 +697,21 @@ pub(super) fn encode_hls(record: &HlsRecord, tails: &[(u32, usize)]) -> Vec<u8> 
         .selection
         .as_ref()
         .map(|s| AnySelectionFile::Current(SelectionFile::from(s)));
-    let file = match &record.kind {
+    let mut normalized = record.clone();
+    normalized.normalize_slots();
+    let file = match &normalized.kind {
         RecordKind::Vod { .. } if !tails.is_empty() => panic!("点播没有直播尾部"),
         RecordKind::Vod { plan_digest } => JobFile::Vod {
             format_version,
             preference_digest,
             url_digest,
             selection,
-            audio_only: record.audio_only,
-            audio_streams: Some(record.audio_streams),
+            audio_only: normalized.audio_only,
+            subtitle_only: normalized.subtitle_only,
+            audio_streams: Some(normalized.audio_streams),
+            clip: normalized.clip.map(ClipFile::from),
+            track_slots: normalized.track_slots,
+            track_digests: normalized.track_digests,
             plan_digest: plan_digest.clone(),
         },
         RecordKind::Live => JobFile::Live {
@@ -543,8 +719,9 @@ pub(super) fn encode_hls(record: &HlsRecord, tails: &[(u32, usize)]) -> Vec<u8> 
             preference_digest,
             url_digest,
             selection,
-            audio_only: record.audio_only,
-            audio_streams: Some(record.audio_streams),
+            audio_only: normalized.audio_only,
+            subtitle_only: normalized.subtitle_only,
+            audio_streams: Some(normalized.audio_streams),
             unrecorded_tails: tails
                 .iter()
                 .map(|&(session, track)| TailFile { session, track })
@@ -575,90 +752,121 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Recorded, WorkDirProblem> {
         OLDEST_JOB_FORMAT_VERSION,
         JOB_FORMAT_VERSION,
     )?;
-    let (preference_digest, url_digest, selection, audio_only, audio_streams, kind, tails) =
-        match serde_json::from_slice(bytes).map_err(unreadable)? {
-            JobFile::Vod {
+    let (
+        preference_digest,
+        url_digest,
+        selection,
+        audio_only,
+        subtitle_only,
+        audio_streams,
+        clip,
+        track_slots,
+        track_digests,
+        kind,
+        tails,
+    ) = match serde_json::from_slice(bytes).map_err(unreadable)? {
+        JobFile::Vod {
+            preference_digest,
+            url_digest,
+            selection,
+            audio_only,
+            subtitle_only,
+            audio_streams,
+            clip,
+            track_slots,
+            track_digests,
+            plan_digest,
+            ..
+        } => (
+            preference_digest,
+            url_digest,
+            selection,
+            audio_only,
+            subtitle_only,
+            audio_streams,
+            clip.map(Into::into),
+            track_slots,
+            track_digests,
+            RecordKind::Vod { plan_digest },
+            Vec::new(),
+        ),
+        JobFile::Live {
+            unrecorded_tails, ..
+        } if version < TRACKS_JOB_FORMAT_VERSION && !unrecorded_tails.is_empty() => {
+            return Err(WorkDirProblem::Corrupt(format!(
+                "job.json 是格式版本 {version}，那时还没有字幕轨"
+            )));
+        }
+        JobFile::Live {
+            preference_digest,
+            url_digest,
+            selection,
+            audio_only,
+            subtitle_only,
+            audio_streams,
+            unrecorded_tails,
+            ..
+        } => {
+            let tails: Vec<(u32, usize)> = unrecorded_tails
+                .iter()
+                .map(|t| (t.session, t.track))
+                .collect();
+            if !tails.is_sorted_by(|a, b| a < b) {
+                return Err(WorkDirProblem::Corrupt(
+                    "job.json 的 unrecorded_tails 没有按会话、轨号排列或有重复".to_owned(),
+                ));
+            }
+            (
                 preference_digest,
                 url_digest,
                 selection,
                 audio_only,
+                subtitle_only,
                 audio_streams,
-                plan_digest,
-                ..
-            } => (
-                preference_digest,
-                url_digest,
-                selection,
-                audio_only,
-                audio_streams,
-                RecordKind::Vod { plan_digest },
+                None,
                 Vec::new(),
-            ),
-            JobFile::Live {
-                unrecorded_tails, ..
-            } if version < TRACKS_JOB_FORMAT_VERSION && !unrecorded_tails.is_empty() => {
-                return Err(WorkDirProblem::Corrupt(format!(
-                    "job.json 是格式版本 {version}，那时还没有字幕轨"
-                )));
-            }
-            JobFile::Live {
-                preference_digest,
-                url_digest,
-                selection,
-                audio_only,
-                audio_streams,
-                unrecorded_tails,
-                ..
-            } => {
-                let tails: Vec<(u32, usize)> = unrecorded_tails
-                    .iter()
-                    .map(|t| (t.session, t.track))
-                    .collect();
-                if !tails.is_sorted_by(|a, b| a < b) {
-                    return Err(WorkDirProblem::Corrupt(
-                        "job.json 的 unrecorded_tails 没有按会话、轨号排列或有重复".to_owned(),
-                    ));
-                }
-                (
-                    preference_digest,
-                    url_digest,
-                    selection,
-                    audio_only,
-                    audio_streams,
-                    RecordKind::Live,
-                    tails,
-                )
-            }
-            JobFile::File { .. } if version < FILE_JOB_FORMAT_VERSION => {
-                return Err(WorkDirProblem::Corrupt(format!(
-                    "job.json 是格式版本 {version}，那时还没有文件任务"
-                )));
-            }
-            JobFile::File {
-                identity_digest: Some(_),
-                ..
-            } if version < IDENTITY_JOB_FORMAT_VERSION => {
-                return Err(WorkDirProblem::Corrupt(format!(
-                    "job.json 是格式版本 {version}，那时文件任务还不记内容身份"
-                )));
-            }
-            JobFile::File {
+                Vec::new(),
+                RecordKind::Live,
+                tails,
+            )
+        }
+        JobFile::File { .. } if version < FILE_JOB_FORMAT_VERSION => {
+            return Err(WorkDirProblem::Corrupt(format!(
+                "job.json 是格式版本 {version}，那时还没有文件任务"
+            )));
+        }
+        JobFile::File {
+            identity_digest: Some(_),
+            ..
+        } if version < IDENTITY_JOB_FORMAT_VERSION => {
+            return Err(WorkDirProblem::Corrupt(format!(
+                "job.json 是格式版本 {version}，那时文件任务还不记内容身份"
+            )));
+        }
+        JobFile::File {
+            url_digest,
+            length,
+            etag,
+            last_modified,
+            identity_digest,
+            ..
+        } => {
+            return Ok(Recorded::File(FileRecord {
                 url_digest,
                 length,
                 etag,
                 last_modified,
                 identity_digest,
-                ..
-            } => {
-                return Ok(Recorded::File(FileRecord {
-                    url_digest,
-                    length,
-                    etag,
-                    last_modified,
-                    identity_digest,
-                }));
-            }
-        };
+            }));
+        }
+    };
+    if (subtitle_only || clip.is_some() || !track_slots.is_empty() || !track_digests.is_empty())
+        && version < APPEND_JOB_FORMAT_VERSION
+    {
+        return Err(WorkDirProblem::Corrupt(format!(
+            "job.json 是格式版本 {version}，那时还没有仅下字幕与按轨补下字段"
+        )));
+    }
     let selection = match selection {
         None => None,
         Some(AnySelectionFile::Current(file)) if version >= TRACKS_JOB_FORMAT_VERSION => {
@@ -692,30 +900,41 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Recorded, WorkDirProblem> {
         url_digest,
         selection,
         audio_only,
+        subtitle_only,
         audio_streams,
+        clip,
+        track_slots,
+        track_digests,
         kind,
     };
-    let invalid_audio = match record.audio_streams {
-        AudioStreams::Off => {
-            record.audio_only
-                || record
-                    .selection
-                    .as_ref()
-                    .is_some_and(|s| s.muxed_audio || !s.audio.is_empty())
-        }
-        AudioStreams::Index(_) => record
-            .selection
-            .as_ref()
-            .is_some_and(|s| !s.muxed_audio || !s.audio.is_empty()),
-        AudioStreams::First | AudioStreams::All => false,
-    };
-    let invalid_selection = record.selection.as_ref().is_some_and(|s| {
-        (audio_only && !s.muxed_audio && s.audio.is_empty())
-            || (!s.embedded_audio.is_empty()
-                && (version < AUDIO_STREAMS_JOB_FORMAT_VERSION
-                    || !s.muxed_audio
-                    || matches!(audio_streams, AudioStreams::Index(_))))
-    });
+    if record.audio_only && record.subtitle_only {
+        return Err(WorkDirProblem::Corrupt(
+            "job.json 不能同时标记只要音频与仅下字幕".to_owned(),
+        ));
+    }
+    let invalid_audio = !record.subtitle_only
+        && match record.audio_streams {
+            AudioStreams::Off => {
+                record.audio_only
+                    || record
+                        .selection
+                        .as_ref()
+                        .is_some_and(|s| s.muxed_audio || !s.audio.is_empty())
+            }
+            AudioStreams::Index(_) => record
+                .selection
+                .as_ref()
+                .is_some_and(|s| !s.muxed_audio || !s.audio.is_empty()),
+            AudioStreams::First | AudioStreams::All => false,
+        };
+    let invalid_selection = !record.subtitle_only
+        && record.selection.as_ref().is_some_and(|s| {
+            (audio_only && !s.muxed_audio && s.audio.is_empty())
+                || (!s.embedded_audio.is_empty()
+                    && (version < AUDIO_STREAMS_JOB_FORMAT_VERSION
+                        || !s.muxed_audio
+                        || matches!(audio_streams, AudioStreams::Index(_))))
+        });
     if invalid_audio || invalid_selection {
         return Err(WorkDirProblem::Corrupt(
             "job.json 的音频选择与下载轨道不符".to_owned(),
@@ -1013,7 +1232,11 @@ mod tests {
             url_digest: "cd".into(),
             selection: Some(selection(variant_key(), stable_audio_key())),
             audio_only: false,
+            subtitle_only: false,
             audio_streams: AudioStreams::First,
+            clip: None,
+            track_slots: Vec::new(),
+            track_digests: Vec::new(),
             kind: RecordKind::Live,
         };
         let hls = |record: &HlsRecord, tails: &[(u32, usize)]| Recorded::Hls {
@@ -1032,7 +1255,7 @@ mod tests {
         let bytes = encode_hls(&live, &[]);
         assert_eq!(
             String::from_utf8(bytes.clone()).unwrap(),
-            r#"{"kind":"live","format_version":20,"preference_digest":"ab","url_digest":"cd","selection":{"variant":{"key":{"attributes":{"bandwidth":2000,"resolution":[1280,720],"codecs":["avc1.640020","mp4a.40.2"],"audio_group":"aud","occurrence":1}},"bandwidth":2000,"resolution":[1280,720],"codecs":["avc1.640020"]},"muxed_audio":false,"audio":[{"key":{"stable":{"id":"Audio-37262","occurrence":0}},"name":"Eng\n\"lish\"","language":"en","default":true,"forced":false}],"subtitles":[{"key":{"stable":{"id":"sub-zh","occurrence":0}},"name":null,"language":"zh-Hans","default":false,"forced":true}]},"audio_streams":"first"}"#
+            r#"{"kind":"live","format_version":21,"preference_digest":"ab","url_digest":"cd","selection":{"variant":{"key":{"attributes":{"bandwidth":2000,"resolution":[1280,720],"codecs":["avc1.640020","mp4a.40.2"],"audio_group":"aud","occurrence":1}},"bandwidth":2000,"resolution":[1280,720],"codecs":["avc1.640020"]},"muxed_audio":false,"audio":[{"key":{"stable":{"id":"Audio-37262","occurrence":0}},"name":"Eng\n\"lish\"","language":"en","default":true,"forced":false}],"subtitles":[{"key":{"stable":{"id":"sub-zh","occurrence":0}},"name":null,"language":"zh-Hans","default":false,"forced":true}]},"audio_streams":"first"}"#
         );
         assert_eq!(decode(&bytes), Ok(hls(&live, &[])));
         // 尾部没录到的字幕轨有才写
@@ -1052,7 +1275,11 @@ mod tests {
             url_digest: "cd".into(),
             selection: None,
             audio_only: true,
+            subtitle_only: false,
             audio_streams: AudioStreams::Index(1),
+            clip: None,
+            track_slots: Vec::new(),
+            track_digests: Vec::new(),
             kind: RecordKind::Vod {
                 plan_digest: "ef".into(),
             },
@@ -1068,7 +1295,7 @@ mod tests {
         let bytes = encode_file(&file);
         assert_eq!(
             String::from_utf8(bytes.clone()).unwrap(),
-            r#"{"kind":"file","format_version":20,"url_digest":"cd","length":1099511627776,"etag":"\"x\"","last_modified":null,"identity_digest":"ef"}"#
+            r#"{"kind":"file","format_version":21,"url_digest":"cd","length":1099511627776,"etag":"\"x\"","last_modified":null,"identity_digest":"ef"}"#
         );
         assert_eq!(decode(&bytes), Ok(Recorded::File(file)));
         // 14 的文件任务记录没有内容身份
@@ -1102,13 +1329,13 @@ mod tests {
         assert_eq!(separate.audio.len(), 1);
         assert_eq!(separate.audio[0].language.as_deref(), Some("en"));
 
-        for found in [12, 21] {
+        for found in [12, 22] {
             assert_eq!(
                 decode(format!(r#"{{"kind":"vod","format_version":{found}}}"#).as_bytes()),
                 Err(WorkDirProblem::UnsupportedVersion {
                     file: "job.json",
                     found,
-                    supported: 20
+                    supported: 21
                 })
             );
         }
@@ -1151,7 +1378,11 @@ mod tests {
             url_digest: "u".into(),
             selection: Some(selection(variant_key(), audio_key())),
             audio_only: false,
+            subtitle_only: false,
             audio_streams: AudioStreams::First,
+            clip: None,
+            track_slots: Vec::new(),
+            track_digests: Vec::new(),
             kind: RecordKind::Live,
         };
         let other = HlsRecord {
