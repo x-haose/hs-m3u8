@@ -239,6 +239,7 @@ fn classify(e: &Error, event: &mut Value) -> (&'static str, u8) {
         Error::NoSpace { .. } => ("no_space", 1),
         Error::Io { .. } | Error::VolumeUnavailable { .. } => ("io", 1),
         Error::Remux(_) => ("remux", 1),
+        Error::BaseFileMismatch { .. } => ("base_file_mismatch", 2),
         Error::ResponseTooLarge { .. } => ("response_too_large", 1),
         Error::KeyLength { .. } => ("key_length", 1),
         Error::HttpClientInit(_) | Error::SystemProxy(_) => ("network_setup", 1),

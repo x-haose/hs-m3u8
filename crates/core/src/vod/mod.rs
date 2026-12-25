@@ -72,7 +72,7 @@ pub(crate) async fn download(
         // 进度只算最后定下的计划
         let scratch = watch::Sender::new(progress.borrow().clone());
         for lead_in in 1.. {
-            let inits = store_inits(&direct, &plan, layout, &mut stored, &scratch, cancel).await?;
+            let inits = store_inits(&direct, &plan, dir, &mut stored, &scratch, cancel).await?;
             let names = names(&plan, &inits);
             fetcher.observed.load(dir, names.clone(), cancel).await?;
             // 往前多取的分片下载之前，也要核对过已完成的
@@ -104,7 +104,7 @@ pub(crate) async fn download(
             });
         }
     });
-    let inits = store_inits(&direct, &plan, layout, &mut stored, progress, cancel).await?;
+    let inits = store_inits(&direct, &plan, dir, &mut stored, progress, cancel).await?;
     plan.check_inits(&inits)?;
     let names = names(&plan, &inits);
     let _ = manifest.set(Arc::new(build_manifest(&names, track_kinds)));
@@ -254,7 +254,47 @@ async fn verify_completed(
         !missing
     });
     let (tracks, changed) = (plan.tracks.len(), dir.source_change().is_some());
-    let Some(picked) = blocking(move || to_verify(groups, tracks, changed || damaged)).await??
+    // 按轨增量补下且来源未变时，仅对计划分片已全部在盘（且非符号链接）的复用轨道跳过重新联网核对
+    // （保证完整视频零请求，而中断半完成的复用轨道仍须核对以防同地址内容变更被混拼）
+    let reused_flags: Vec<bool> = (0..tracks).map(|t| dir.is_reused_track(t)).collect();
+    let reused_paths: Vec<Vec<std::path::PathBuf>> = if !changed && !damaged {
+        (0..tracks)
+            .map(|t| {
+                if reused_flags[t] {
+                    names[t].iter().map(|n| layout.segment(t, n)).collect()
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let Some(picked) = blocking(move || -> Result<Option<Vec<Group>>, Error> {
+        let groups = if !changed && !damaged {
+            let mut complete_reused = vec![false; tracks];
+            for t in 0..tracks {
+                if reused_flags[t] {
+                    let mut all_ok = true;
+                    for path in &reused_paths[t] {
+                        if workdir::completed_len(path)?.is_none() {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                    complete_reused[t] = all_ok;
+                }
+            }
+            groups
+                .into_iter()
+                .filter(|g| !complete_reused[g.track])
+                .collect()
+        } else {
+            groups
+        };
+        to_verify(groups, tracks, changed || damaged)
+    })
+    .await??
     else {
         return Ok(false);
     };
@@ -418,17 +458,46 @@ async fn fetch(
 #[derive(Default)]
 struct StoredInits(Vec<((usize, InitSection), Fingerprint, u64)>);
 
-/// 拉取并存入各轨的 init 段（`stored` 里有的不再拉取），返回 `inits[t][i]`：第 t 条轨 `inits[i]` 的内容指纹。
+/// 拉取并存入各轨的 init 段（`stored` 里有的不再拉取；按轨增量补下复用的既有轨道若盘上已存全部分片与对应 init 段，
+/// 直接沿用本地 init 指纹而不发网络请求），返回 `inits[t][i]`：第 t 条轨 `inits[i]` 的内容指纹。
 async fn store_inits(
     direct: &Direct,
     plan: &Plan,
-    layout: &Layout,
+    dir: &WorkDir,
     stored: &mut StoredInits,
     progress: &watch::Sender<Progress>,
     cancel: &CancellationToken,
 ) -> Result<Vec<Vec<Fingerprint>>, Error> {
+    let layout = dir.layout();
     let mut all = Vec::with_capacity(plan.tracks.len());
     for (track, t) in plan.tracks.iter().enumerate() {
+        let reused_local =
+            if dir.source_change().is_none() && dir.is_reused_track(track) && !t.inits.is_empty() {
+                let l = layout.clone();
+                let segs = t.segments.clone();
+                let inits_len = t.inits.len();
+                let init_indices: Vec<Option<usize>> =
+                    segs.iter().map(|s| t.init_index(s)).collect();
+                blocking(move || resolve_reused_inits(&l, track, &segs, &init_indices, inits_len))
+                    .await??
+            } else {
+                None
+            };
+        if let Some(resolved) = reused_local {
+            let mut fingerprints = Vec::with_capacity(t.inits.len());
+            for (init, (fingerprint, len)) in t.inits.iter().zip(resolved) {
+                let key = (track, init.clone());
+                if !stored.0.iter().any(|(k, ..)| *k == key) {
+                    stored.0.push((key, fingerprint, len));
+                }
+                if !fingerprints.contains(&fingerprint) {
+                    progress.send_modify(|p| p.add_bytes(track, len));
+                }
+                fingerprints.push(fingerprint);
+            }
+            all.push(fingerprints);
+            continue;
+        }
         let mut fingerprints: Vec<Fingerprint> = Vec::with_capacity(t.inits.len());
         for init in &t.inits {
             let key = (track, init.clone());
@@ -453,6 +522,48 @@ async fn store_inits(
         all.push(fingerprints);
     }
     Ok(all)
+}
+
+/// 尝试从盘上已落盘的分片名与 init 文件直接还原复用轨道的 init 指纹：全部所需 init 都能唯一匹配且对应 init 文件在盘
+/// 时返回 `Some`，否则回退联网拉取。
+fn resolve_reused_inits(
+    layout: &Layout,
+    track: usize,
+    segments: &[Segment],
+    init_indices: &[Option<usize>],
+    inits_len: usize,
+) -> Result<Option<Vec<(Fingerprint, u64)>>, Error> {
+    let existing_inits = layout.existing_inits(track)?;
+    let existing_segs = layout.existing_segments(track)?;
+    let mut found: Vec<Option<(Fingerprint, u64)>> = vec![None; inits_len];
+    for (seg, init_idx) in segments.iter().zip(init_indices) {
+        let Some(idx) = *init_idx else { continue };
+        let seg_id = Fingerprint::of_segment(&seg.uri, seg.byte_range);
+        let mut matched_fps = existing_segs.iter().filter(|n| {
+            n.session == 0
+                && n.sequence == seg.sequence
+                && n.discontinuity == seg.discontinuity
+                && n.duration_us == seg.duration_us
+                && n.id == seg_id
+        });
+        let Some(first_seg) = matched_fps.next() else {
+            continue;
+        };
+        let Some(fp) = first_seg.init else { continue };
+        if matched_fps.any(|other| other.init != Some(fp)) {
+            return Ok(None);
+        }
+        let Some(&(_, len)) = existing_inits.iter().find(|(f, _)| *f == fp) else {
+            continue;
+        };
+        if let Some((prev, _)) = found[idx]
+            && prev != fp
+        {
+            return Ok(None);
+        }
+        found[idx] = Some((fp, len));
+    }
+    Ok(found.into_iter().collect())
 }
 
 /// 各轨各分片在任务目录中的名字；会话恒为 0。

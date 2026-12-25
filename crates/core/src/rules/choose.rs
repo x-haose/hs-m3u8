@@ -678,6 +678,8 @@ impl TrackRules {
         previous: Option<&Selection>,
         pref: &Preference,
         context: &SelectionContext,
+        allow_video: bool,
+        allow_audio: bool,
     ) -> Result<Vec<Url>, SelectError> {
         let (fixed, audio_fixed) = match previous {
             Some(s) => (Some(s.variant_index), None),
@@ -686,7 +688,9 @@ impl TrackRules {
                 (explicit, explicit)
             }
         };
-        let audio = context.audio_rule(self, audio_fixed);
+        let audio = allow_audio
+            .then(|| context.audio_rule(self, audio_fixed))
+            .flatten();
         let mut urls = vec![];
         let mut seen = HashSet::new();
         for (i, v) in m.variants.iter().enumerate() {
@@ -699,7 +703,7 @@ impl TrackRules {
                 continue;
             }
             let mut candidates = vec![];
-            if self.video.as_ref().is_some_and(TrackRule::needs_duration) {
+            if allow_video && self.video.as_ref().is_some_and(TrackRule::needs_duration) {
                 candidates.push(&v.uri);
             }
             let mut viable = true;
@@ -724,7 +728,11 @@ impl TrackRules {
                     {
                         any = true;
                         if rule.needs_duration() {
-                            candidates.push(r.uri.as_ref().unwrap_or(&v.uri));
+                            if let Some(uri) = r.uri.as_ref() {
+                                candidates.push(uri);
+                            } else if allow_video {
+                                candidates.push(&v.uri);
+                            }
                         } else {
                             break;
                         }

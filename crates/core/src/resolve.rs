@@ -44,7 +44,23 @@ pub(crate) struct Resolved {
     pub master: Option<Chosen>,
     /// 见 [`crate::JobRequest::audio_only`]
     pub audio_only: bool,
+    /// 见 [`crate::Target::Subtitles`]
+    pub subtitle_only: bool,
     pub audio_streams: AudioStreams,
+}
+
+/// 解析模式：普通下载、仅下字幕或给已有成品补轨（均保证不拉取不需要的视频媒体播放列表）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResolveMode {
+    Normal {
+        audio_only: bool,
+    },
+    SubtitleOnly,
+    /// 给已有成品补轨：绝不拉取变体视频轨；按需拉取选中的独立音轨与字幕轨
+    Supplement {
+        audio: bool,
+        subtitles: bool,
+    },
 }
 
 /// 主播放列表与其中所选的轨。
@@ -68,8 +84,11 @@ impl Resolved {
         self.master.as_ref().map(|m| m.record.clone())
     }
 
-    /// 有任一条音视频轨的播放列表没有 EXT-X-ENDLIST 即为直播；字幕播放列表写没写不算。
+    /// 有任一条音视频轨的播放列表没有 EXT-X-ENDLIST 即为直播；仅下字幕时看各字幕轨；其余情形字幕播放列表写没写不算。
     pub(crate) fn is_live(&self) -> bool {
+        if self.subtitle_only {
+            return self.tracks.iter().any(|t| !t.playlist.ended);
+        }
         self.tracks
             .iter()
             .zip(self.streams())
@@ -78,8 +97,11 @@ impl Resolved {
 
     /// 各轨的取流方式。
     pub(crate) fn streams(&self) -> Vec<Streams> {
-        self.audio_streams
-            .streams(self.master.as_ref().map(|m| &m.record), self.audio_only)
+        self.audio_streams.streams(
+            self.master.as_ref().map(|m| &m.record),
+            self.audio_only,
+            self.subtitle_only,
+        )
     }
 }
 
@@ -147,12 +169,12 @@ pub(crate) async fn list_tracks(
 }
 
 /// 拉取来源并选轨。`recorded` 为任务目录记录的选轨：有记录时按它找回同一条轨，不按偏好重新选，记录原样沿用；
-/// 主播放列表里找不到它时为 `Ok(None)`。`audio_only` 见 [`crate::JobRequest::audio_only`]。
+/// 主播放列表里找不到它时为 `Ok(None)`。`mode` 决定拉取哪些轨。
 pub(crate) async fn resolve(
     http: &Http,
     source: &Source,
     recorded: Option<&SelectionRecord>,
-    audio_only: bool,
+    mode: ResolveMode,
     scope: SubtitleScope,
     cancel: &CancellationToken,
 ) -> Result<Option<Resolved>, Error> {
@@ -165,7 +187,7 @@ pub(crate) async fn resolve(
         cancel,
     )
     .await?;
-    resolve_playlist(http, source, first, recorded, audio_only, scope, cancel).await
+    resolve_playlist(http, source, first, recorded, mode, scope, cancel).await
 }
 
 /// 同 [`resolve`]，来源的播放列表已拉到并解析为 `first`。
@@ -180,7 +202,7 @@ pub(crate) async fn resolve_playlist(
     source: &Source,
     first: Manifest,
     recorded: Option<&SelectionRecord>,
-    audio_only: bool,
+    mode: ResolveMode,
     scope: SubtitleScope,
     cancel: &CancellationToken,
 ) -> Result<Option<Resolved>, Error> {
@@ -192,8 +214,20 @@ pub(crate) async fn resolve_playlist(
         cache: HashMap::new(),
         cancel,
     };
+    let (want_variant, want_audio, want_subtitles, base_audio_only, subtitle_only) = match mode {
+        ResolveMode::Normal { audio_only } => (true, true, true, audio_only, false),
+        ResolveMode::SubtitleOnly => (false, false, true, false, true),
+        ResolveMode::Supplement { audio, subtitles } => {
+            (false, audio, subtitles, audio, !audio && subtitles)
+        }
+    };
     let (master, mut dash) = match first {
         Manifest::Hls(Playlist::Media(playlist)) => {
+            if matches!(mode, ResolveMode::Supplement { .. }) {
+                return Err(Error::InvalidInput(
+                    "对已有成品补轨需要包含独立音轨或字幕轨的主播放列表或 DASH 清单".into(),
+                ));
+            }
             source.rules.single(&playlist)?;
             if recorded.is_none()
                 && matches!(source.preference.variant, hls::VariantChoice::Matching(_))
@@ -207,7 +241,8 @@ pub(crate) async fn resolve_playlist(
                     dash: None,
                 }],
                 master: None,
-                audio_only,
+                audio_only: base_audio_only,
+                subtitle_only,
                 audio_streams,
             }));
         }
@@ -221,7 +256,7 @@ pub(crate) async fn resolve_playlist(
         }
     };
     let mut context = SelectionContext::new(dash.as_ref(), &source.rules);
-    let audio_only = audio_only || context.audio_variants;
+    let audio_only = !subtitle_only && (base_audio_only || context.audio_variants);
     let previous = match recorded {
         Some(record) => match record.find(&master, audio_only) {
             Some(s) => Some(s),
@@ -230,11 +265,14 @@ pub(crate) async fn resolve_playlist(
         None => None,
     };
     if source.rules.needs_duration() {
-        for url in
-            source
-                .rules
-                .duration_urls(&master, previous.as_ref(), &source.preference, &context)?
-        {
+        for url in source.rules.duration_urls(
+            &master,
+            previous.as_ref(),
+            &source.preference,
+            &context,
+            want_variant,
+            want_audio,
+        )? {
             let us = if let Some(p) = dash.as_mut() {
                 match source.rules.align(p, &[&url]) {
                     Ok(()) => (),
@@ -270,6 +308,19 @@ pub(crate) async fn resolve_playlist(
             &context,
         )?,
     };
+    if !want_audio {
+        selection.audio.clear();
+        selection.muxed_audio = false;
+        selection.embedded_audio.clear();
+    }
+    if !want_subtitles {
+        selection.subtitles.clear();
+    }
+    if matches!(mode, ResolveMode::Supplement { .. }) {
+        // 补轨模式绝不拉取变体视频流，也不使用混在视频里的音频
+        selection.muxed_audio = false;
+        selection.embedded_audio.clear();
+    }
     let periods = dash.iter().flat_map(Presentation::periods).collect();
     if let Some(mut p) = dash {
         source.rules.align_selection(&mut p, &selection)?;
@@ -279,7 +330,8 @@ pub(crate) async fn resolve_playlist(
     let explicit =
         strict || recorded.is_some() || matches!(source.preference.subtitles, Renditions::These(_));
     let mut tracks = Vec::new();
-    let variant = (!audio_only || selection.muxed_audio).then_some(&selection.variant.uri);
+    let variant =
+        (want_variant && (!audio_only || selection.muxed_audio)).then_some(&selection.variant.uri);
     for url in variant
         .into_iter()
         .chain(selection.audio.iter().map(|a| &a.uri))
@@ -316,6 +368,9 @@ pub(crate) async fn resolve_playlist(
         subtitle_support.push((subtitle.index, support));
     }
     selection.subtitles.retain(|s| kept.contains(&s.index));
+    if subtitle_only && selection.subtitles.is_empty() {
+        return Err(Error::InvalidInput("来源中没有可用的字幕轨".into()));
+    }
     // 多条轨道同时匹配时，后续 Period 需要分配互不重复的 Representation。
     if context.dash && source.rules.needs_duration() {
         for track in &tracks {
@@ -340,6 +395,7 @@ pub(crate) async fn resolve_playlist(
             skipped_subtitles,
         }),
         audio_only,
+        subtitle_only,
         audio_streams,
     }))
 }

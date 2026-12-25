@@ -11,15 +11,17 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use hs_m3u8_remux::{
-    Cancel, Container, Control, DiscontinuityGroup, Merged, Segment, Streams, SubtitleCues,
-    SubtitleMode, Track, TrackSegments, WriteProgress,
+    Cancel, Container, Control, DiscontinuityGroup, ExternalAudio, ExternalInputs,
+    ExternalSubtitle, Merged, Segment, Streams, SubtitleCues, SubtitleMode, Track, TrackSegments,
+    WriteProgress,
 };
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 pub(crate) use self::commit::recover_recorded;
 pub use self::options::{
-    FileOutputOptions, MergedFile, OutputOptions, SubtitleFileFormat, SubtitleOutput, Target,
+    FileOutputOptions, MergedFile, OutputOptions, SubtitleFileFormat, SubtitleFiles,
+    SubtitleOutput, Target,
 };
 pub(crate) use self::options::{ResolvedOutput, absolute_path};
 
@@ -46,6 +48,10 @@ pub(crate) struct Content {
     pub live: Option<LiveReport>,
     /// 只要一段时
     pub clip: Option<Clipping>,
+    /// 合并时导入的外部音轨
+    pub external_audio: Vec<ExternalAudio>,
+    /// 合并时导入的外部文本字幕
+    pub external_subtitles: Vec<ExternalSubtitle>,
 }
 
 /// 一组里一条轨的内容。
@@ -262,7 +268,7 @@ pub(crate) async fn install_file(
 /// 取消时再查一次各输出（写出期间输出路径可能已被别人占用，按这次的结果换），换上（见 [`commit`]）。任一步失败都撤回，
 /// 等于没有写过；取消时以 [`Error::Cancelled`] 撤回。返回 `stage` 的结果与收尾没删掉的东西。要读写文件系统，在阻塞线程
 /// 池中调用；换上的几步改名不中断。
-fn commit_outputs<T>(
+pub(crate) fn commit_outputs<T>(
     options: &ResolvedOutput,
     cancel: &CancellationToken,
     stage: impl FnOnce() -> Result<T, Error>,
@@ -334,11 +340,11 @@ fn write_files(
         let selection = content.selection.as_ref();
         hls::check_content(&content.streams, &content.groups, selection)?;
     }
-    let (merged, leftovers) = commit_outputs(options, cancel, || {
+    let (staged, leftovers) = commit_outputs(options, cancel, || {
         write_temps(content, options, cancel, advance)
     })?;
-    let (merged, subtitles) = match (options.merged(), merged) {
-        (Some((file, container)), Some(merged)) => {
+    let (merged, subtitles) = match (options.merged(), staged) {
+        (Some((file, container)), StagedOutput::Merged(merged)) => {
             let subtitle_files = options
                 .subtitle_files()
                 .zip(&merged.subtitles)
@@ -355,18 +361,32 @@ fn write_files(
             };
             (Some(output), subtitle_files)
         }
-        (None, None) => (None, Vec::new()),
-        (file, merged) => unreachable!(
-            "有合并文件才合并：输出里有 {}，写出了 {}",
-            file.is_some(),
-            merged.is_some()
-        ),
+        (None, StagedOutput::SubtitlesOnly(cues_list)) => {
+            let subtitle_files = options
+                .subtitle_files()
+                .zip(&cues_list)
+                .map(|(file, cues)| SubtitleFile {
+                    path: file.target().to_path_buf(),
+                    cues: cues.cues.len(),
+                    discarded_cues: cues.discarded_cues,
+                })
+                .collect();
+            (None, subtitle_files)
+        }
+        (None, StagedOutput::None) => (None, Vec::new()),
+        (file, _) => unreachable!("输出配置与写出结果不匹配：merged={}", file.is_some()),
     };
     Ok(Written {
         merged,
         subtitle_files: subtitles,
         leftovers,
     })
+}
+
+enum StagedOutput {
+    Merged(Merged),
+    SubtitlesOnly(Vec<SubtitleCues>),
+    None,
 }
 
 /// 写出的结果，见 [`Output`] 的同名字段。
@@ -382,15 +402,36 @@ fn write_temps(
     options: &ResolvedOutput,
     cancel: &CancellationToken,
     advance: &Advance,
-) -> Result<Option<Merged>, Error> {
-    let merged = match options.merged() {
+) -> Result<StagedOutput, Error> {
+    if options.subtitles_only.is_some() {
+        let groups: Vec<Vec<TrackSegments>> = content
+            .groups
+            .iter()
+            .map(|g| g.iter().map(track_segments).collect())
+            .collect();
+        let track_starts_us: Vec<i64> = content.clip.as_ref().map_or_else(
+            || vec![0; content.streams.len()],
+            |c| {
+                c.track_source_starts_us()
+                    .iter()
+                    .map(|&us| i64::try_from(us).unwrap_or(i64::MAX))
+                    .collect()
+            },
+        );
+        let clip = content.clip.as_ref().map(Clipping::clip);
+        let aligned = hs_m3u8_remux::align_subtitles_from(&groups, &track_starts_us, clip)
+            .map_err(|e| remux_error(e, &options.work_dir))?;
+        write_subtitle_files(options, &aligned)?;
+        return Ok(StagedOutput::SubtitlesOnly(aligned));
+    }
+    let staged = match options.merged() {
         Some((merged, container)) => {
             let written =
                 write_merged(merged.temp(), container, content, options, cancel, advance)?;
             write_subtitle_files(options, &written.subtitles)?;
-            Some(written)
+            StagedOutput::Merged(written)
         }
-        None => None,
+        None => StagedOutput::None,
     };
     if let Some(hls) = options.get(OutputKind::Hls) {
         hls::stage(
@@ -403,7 +444,7 @@ fn write_temps(
             &|files| advance.hls(files),
         )?;
     }
-    Ok(merged)
+    Ok(staged)
 }
 
 /// 合并为 `container` 写到 `temp`，字幕按 `options.subtitles` 封进去与否，写完输入文件报给 `advance`（见
@@ -445,15 +486,25 @@ fn write_merged(
         Some(s) if s.files.is_some() => SubtitleMode::CuesOnly,
         _ => SubtitleMode::Omit,
     };
-    let mut merged = hs_m3u8_remux::remux(&tracks, &groups, temp, container, mode, &control)
-        .map_err(|e| match (e, clipping) {
-            (hs_m3u8_remux::Error::ClipBeyondEnd { duration }, Some(clipping)) => {
-                Error::ClipBeyondEnd {
-                    duration: clipping.source_time(duration),
-                }
+    let timeline_offset_us = clipping.map_or(0, |c| {
+        i64::try_from(c.source_start_us()).unwrap_or(i64::MAX)
+    });
+    let external = ExternalInputs {
+        audio: &content.external_audio,
+        subtitles: &content.external_subtitles,
+        timeline_offset_us,
+    };
+    let mut merged = hs_m3u8_remux::remux_with_external(
+        &tracks, &groups, external, temp, container, mode, &control,
+    )
+    .map_err(|e| match (e, clipping) {
+        (hs_m3u8_remux::Error::ClipBeyondEnd { duration }, Some(clipping)) => {
+            Error::ClipBeyondEnd {
+                duration: clipping.source_time(duration),
             }
-            (e, _) => remux_error(e, &options.work_dir),
-        })?;
+        }
+        (e, _) => remux_error(e, &options.work_dir),
+    })?;
     // 报告里的起止换到播放列表时间线上
     if let (Some(clip), Some(clipping)) = (&mut merged.report.clip, clipping) {
         clip.start = clipping.source_time(clip.start);
@@ -463,8 +514,11 @@ fn write_merged(
 }
 
 /// 把对齐后的字幕（按字幕的轨号，见 [`Merged::subtitles`]）写到各另存的字幕文件的临时名。
-fn write_subtitle_files(options: &ResolvedOutput, subtitles: &[SubtitleCues]) -> Result<(), Error> {
-    let Some(format) = options.subtitles.as_ref().and_then(|s| s.files) else {
+pub(crate) fn write_subtitle_files(
+    options: &ResolvedOutput,
+    subtitles: &[SubtitleCues],
+) -> Result<(), Error> {
+    let Some(format) = options.subtitle_file_format() else {
         return Ok(());
     };
     let files: Vec<&PendingOutput> = options.subtitle_files().collect();
@@ -521,7 +575,7 @@ pub(crate) fn decodable_at(
 /// fMP4 与解析不了的字幕分片为任务目录损坏（下载时都核对过，即目录里的文件被改动过），认不出的与写本地 HLS 时相同（见
 /// [`unrecognized_segment`]）；读分片、写出、关闭或回读输出时文件出错为 [`Error::Io`]（如盘满），取消为
 /// [`Error::Cancelled`]；其余为 [`Error::Remux`]。
-fn remux_error(error: hs_m3u8_remux::Error, work_dir: &Path) -> Error {
+pub(crate) fn remux_error(error: hs_m3u8_remux::Error, work_dir: &Path) -> Error {
     match error {
         hs_m3u8_remux::Error::Io {
             action,
@@ -544,10 +598,26 @@ fn remux_error(error: hs_m3u8_remux::Error, work_dir: &Path) -> Error {
         hs_m3u8_remux::Error::Unsupported(unsupported) => {
             Error::Unsupported(crate::Unsupported::Merge(unsupported))
         }
-        hs_m3u8_remux::Error::Unrecognized(path) => unrecognized_segment(work_dir, &path),
-        error @ (hs_m3u8_remux::Error::Fmp4 { .. }
-        | hs_m3u8_remux::Error::Fmp4OpenEnded { .. }
-        | hs_m3u8_remux::Error::Subtitle { .. }) => Error::WorkDir {
+        hs_m3u8_remux::Error::Unrecognized(path) => {
+            if path.starts_with(work_dir) {
+                unrecognized_segment(work_dir, &path)
+            } else {
+                Error::Remux(Box::new(hs_m3u8_remux::Error::Unrecognized(path)))
+            }
+        }
+        ref error @ (hs_m3u8_remux::Error::Fmp4 { ref path, .. }
+        | hs_m3u8_remux::Error::Fmp4OpenEnded { ref path, .. })
+            if path.starts_with(work_dir) =>
+        {
+            Error::WorkDir {
+                path: work_dir.to_path_buf(),
+                problem: WorkDirProblem::Corrupt(error.to_string()),
+            }
+        }
+        error @ hs_m3u8_remux::Error::Subtitle {
+            at: hs_m3u8_remux::Origin::Track { .. },
+            ..
+        } => Error::WorkDir {
             path: work_dir.to_path_buf(),
             problem: WorkDirProblem::Corrupt(error.to_string()),
         },
@@ -561,7 +631,7 @@ fn remux_group(tracks: &[GroupTrack]) -> DiscontinuityGroup {
     }
 }
 
-fn track_segments(track: &GroupTrack) -> TrackSegments {
+pub(crate) fn track_segments(track: &GroupTrack) -> TrackSegments {
     TrackSegments {
         init: track.init.clone(),
         segments: track

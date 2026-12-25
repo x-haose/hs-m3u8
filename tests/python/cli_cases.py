@@ -483,3 +483,119 @@ def test_pipe_never_prompts(tmp_path: Path) -> None:
     result = subprocess.run([CLI, source], input=b"q\n", capture_output=True, timeout=5, check=True, cwd=tmp_path)
     assert json.loads(result.stdout)["type"] == "result"
     assert not set(b"\r\x1b").intersection(result.stderr)
+
+
+def _serve_subtitled_master(server: Server) -> str:
+    serve(server)
+    server.put(
+        "zh.m3u8",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\nzh0.vtt\n#EXTINF:4,\nzh1.vtt\n#EXTINF:4,\nzh2.vtt\n#EXT-X-ENDLIST\n",
+    )
+    server.put("zh0.vtt", "WEBVTT\n\n00:00:00.500 --> 00:00:02.000\n早\n\n00:00:02.500 --> 00:00:04.500\n跨起点\n")
+    server.put("zh1.vtt", "WEBVTT\n\n00:00:04.600 --> 00:00:06.200\n区间内\n\n00:00:06.500 --> 00:00:08.500\n跨终点\n")
+    server.put("zh2.vtt", "WEBVTT\n\n00:00:09.000 --> 00:00:10.500\n晚\n")
+    server.put(
+        "master.m3u8",
+        "#EXTM3U\n"
+        '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="s",NAME="简体",LANGUAGE="zh-Hans",DEFAULT=YES,URI="zh.m3u8"\n'
+        '#EXT-X-STREAM-INF:BANDWIDTH=500000,SUBTITLES="s"\nlist.m3u8\n',
+    )
+    return server.url("master.m3u8")
+
+
+def test_subtitles_only_and_supplement_cli(server: Server, tmp_path: Path) -> None:
+    url = _serve_subtitled_master(server)
+
+    # 1. 仅下字幕（-o *.srt 自动触发且带 --clip）：视频播放列表与分片严格 0 请求
+    srt_out = tmp_path / "only.srt"
+    sub_res = run("download", url, "--subtitles", "all", "--clip", "3:7", "-o", srt_out)
+    assert sub_res["merged"] is None
+    assert server.hits("list.m3u8") == 0
+    assert server.hits("seg0.ts") == 0
+    srt_text = srt_out.read_text(encoding="utf-8")
+    assert "跨起点" in srt_text
+    assert "区间内" in srt_text
+    assert "早" not in srt_text
+
+    # 2. 先下视频成品（3.5s..7s 非关键帧起点），再 --base + --base-sha256 零视频流量补字幕
+    base_mkv = tmp_path / "clip.mkv"
+    base_res = run("download", url, "--subtitles", "none", "--clip", "3.5:7", "-o", base_mkv)
+    clip_report = base_res["merged"]["clip"]
+    assert clip_report is not None
+    base_frames = frames(base_mkv)
+    base_sha = subprocess.run(
+        [sys.executable, "-c", "import hs_m3u8, sys; print(hs_m3u8.file_sha256(sys.argv[1]).hex())", str(base_mkv)],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    before_list_hits = server.hits("list.m3u8")
+    before_seg_hits = sum(server.hits(f"seg{i}.ts") for i in range(6))
+
+    # 2a. 篡改摘要时退出码 2 且 kind == base_file_mismatch
+    mismatch = run(
+        "download",
+        url,
+        "--base",
+        base_mkv,
+        "--base-sha256",
+        "00" * 32,
+        "--subtitles",
+        "all",
+        "-o",
+        tmp_path / "should_not_exist.mkv",
+        code=2,
+    )
+    assert mismatch["kind"] == "base_file_mismatch"
+    assert not (tmp_path / "should_not_exist.mkv").exists()
+
+    # 2b. 正确摘要原地补轨 + 外部 SRT 字幕：视频请求增量为 0，画面逐帧一致
+    ext_srt = tmp_path / "ext.srt"
+    ext_srt.write_text("1\n00:00:04,000 --> 00:00:06,000\nExtLine\n", encoding="utf-8")
+    sup_res = run(
+        "download",
+        url,
+        "--base",
+        base_mkv,
+        "--base-sha256",
+        base_sha,
+        "--clip",
+        f"{clip_report['start']}:{clip_report['end']}",
+        "--subtitles",
+        "all",
+        "--external-subtitle",
+        f"{ext_srt},lang=en",
+        "--overwrite",
+        "-o",
+        base_mkv,
+    )
+    assert [s["kind"] for s in sup_res["merged"]["streams"]] == ["video", "audio", "subtitle", "subtitle"]
+    assert server.hits("list.m3u8") == before_list_hits
+    assert sum(server.hits(f"seg{i}.ts") for i in range(6)) == before_seg_hits
+    assert frames(base_mkv) == base_frames
+    assert b"ExtLine" in decode(base_mkv, "-map", "0:s:1", "-f", "srt")
+
+
+def test_append_and_local_supplement_cli_guards(server: Server, tmp_path: Path) -> None:
+    url = _serve_subtitled_master(server)
+
+    # 1. 任务目录 --append 增量补轨：复用视频分片，0 新增视频请求
+    work = tmp_path / "app.hsdl"
+    first_mkv = tmp_path / "a1.mkv"
+    run("download", url, "--subtitles", "none", "--work-dir", work, "--keep-work-dir", "-o", first_mkv)
+    seg_hits_after_first = sum(server.hits(f"seg{i}.ts") for i in range(6))
+    app_res = run("download", url, "--subtitles", "all", "--work-dir", work, "--append", "-o", tmp_path / "a2.mkv")
+    assert [s["kind"] for s in app_res["merged"]["streams"]] == ["video", "audio", "subtitle"]
+    assert sum(server.hits(f"seg{i}.ts") for i in range(6)) == seg_hits_after_first
+
+    # 2. 省略子命令的纯本地补轨 + 含逗号路径转义 + --base/--template 互斥校验
+    comma_srt = tmp_path / "Movie, Part 1.srt"
+    comma_srt.write_text("1\n00:00:00,200 --> 00:00:01,500\nCommaPath\n", encoding="utf-8")
+    escaped = str(comma_srt).replace(",", r"\,")
+    local_out = tmp_path / "local_comma.mkv"
+    run("--base", first_mkv, "--external-subtitle", f"{escaped},lang=en", "-o", local_out)
+    assert b"CommaPath" in decode(local_out, "-map", "0:s:0", "-f", "srt")
+    assert (
+        run("--base", first_mkv, "--template", tmp_path / "{language}.mkv", "--overwrite", url, code=2)["kind"]
+        == "invalid_input"
+    )

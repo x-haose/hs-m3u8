@@ -12,7 +12,7 @@ use pyo3::types::{PyBytes, PyTuple};
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 
 use super::{OutputOptions, Source};
-use crate::convert::{Positive, Span};
+use crate::convert::{Positive, PyPath, Seq, Span};
 use crate::error::{invalid_input, to_pyerr};
 use crate::record::{field_names, record, reduce};
 
@@ -214,6 +214,421 @@ impl From<core::Clip> for Clip {
     }
 }
 
+record! {
+    @custom_new
+    /// 导入的本地外部音轨文件。
+    pub struct ExternalAudio {
+        /// 本地音频文件路径
+        pub path: PyPath,
+        /// 语言标签（如 `"zh"`、`"en"`）；None 时沿用文件自带语言
+        pub language: Option<String>,
+        /// 轨道名称；None 时默认使用语言标签
+        pub name: Option<String>,
+        /// 是否标记为默认音轨
+        pub default: bool,
+    }
+}
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl ExternalAudio {
+    /// 各参数即同名属性。
+    #[new]
+    #[pyo3(signature = (path, *, language = None, name = None, default = false))]
+    fn new(path: PyPath, language: Option<String>, name: Option<String>, default: bool) -> Self {
+        ExternalAudio {
+            path,
+            language,
+            name,
+            default,
+        }
+    }
+}
+
+impl ExternalAudio {
+    pub(crate) fn to_core(&self) -> core::remux::ExternalAudio {
+        core::remux::ExternalAudio {
+            path: self.path.0.clone(),
+            streams: core::remux::Streams::AllAudio { video: false },
+            label: core::remux::Label {
+                language: self.language.clone(),
+                name: self.name.clone(),
+                default: self.default,
+                forced: false,
+            },
+        }
+    }
+}
+
+record! {
+    @custom_new
+    /// 导入的本地外部文本字幕文件（WebVTT、SRT 或 TTML）。
+    pub struct ExternalSubtitle {
+        /// 本地字幕文件路径
+        pub path: PyPath,
+        /// 语言标签（如 `"zh-Hans"`、`"en"`）
+        pub language: Option<String>,
+        /// 轨道名称
+        pub name: Option<String>,
+        /// 是否标记为默认字幕
+        pub default: bool,
+        /// 是否标记为强制字幕
+        pub forced: bool,
+        /// 时间偏移，毫秒（正值延后，负值提前）
+        pub offset_ms: i64,
+    }
+}
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl ExternalSubtitle {
+    /// 各参数即同名属性；`offset_ms` 默认 0，换算为微秒溢出时抛 `InvalidInputError`。
+    #[new]
+    #[pyo3(signature = (path, *, language = None, name = None, default = false, forced = false, offset_ms = 0))]
+    fn new(
+        py: Python<'_>,
+        path: PyPath,
+        language: Option<String>,
+        name: Option<String>,
+        default: bool,
+        forced: bool,
+        offset_ms: i64,
+    ) -> PyResult<Self> {
+        if offset_ms.checked_mul(1000).is_none() {
+            return Err(invalid_input(py, "offset_ms 超出有效微秒范围".to_owned()));
+        }
+        Ok(ExternalSubtitle {
+            path,
+            language,
+            name,
+            default,
+            forced,
+            offset_ms,
+        })
+    }
+}
+
+impl ExternalSubtitle {
+    pub(crate) fn to_core(&self) -> core::remux::ExternalSubtitle {
+        core::remux::ExternalSubtitle {
+            path: self.path.0.clone(),
+            label: core::remux::Label {
+                language: self.language.clone(),
+                name: self.name.clone(),
+                default: self.default,
+                forced: self.forced,
+            },
+            offset_us: self
+                .offset_ms
+                .checked_mul(1000)
+                .expect("ExternalSubtitle::new 已校验 offset_ms 不溢出"),
+        }
+    }
+}
+
+/// 已完成的本地成品文件，用于按轨补下而不重新下载视频。
+#[gen_stub_pyclass]
+#[pyclass(module = "hs_m3u8._native", frozen, eq, hash, from_py_object)]
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct ExistingFile {
+    path: PyPath,
+    expected_sha256: Option<[u8; 32]>,
+    clip: Option<Clip>,
+    keep_subtitles: bool,
+}
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl ExistingFile {
+    /// `expected_sha256` 须为 32 字节（可由 `file_sha256` 计算），否则抛 `InvalidInputError`。
+    #[new]
+    #[pyo3(signature = (path, *, expected_sha256 = None, clip = None, keep_subtitles = true))]
+    fn new(
+        py: Python<'_>,
+        path: PyPath,
+        expected_sha256: Option<&Bound<'_, PyBytes>>,
+        clip: Option<Clip>,
+        keep_subtitles: bool,
+    ) -> PyResult<Self> {
+        let expected_sha256 = expected_sha256
+            .map(|b| {
+                <[u8; 32]>::try_from(b.as_bytes()).map_err(|_| {
+                    invalid_input(
+                        py,
+                        format!(
+                            "expected_sha256 应为 32 字节，实际 {} 字节",
+                            b.as_bytes().len()
+                        ),
+                    )
+                })
+            })
+            .transpose()?;
+        Ok(ExistingFile {
+            path,
+            expected_sha256,
+            clip,
+            keep_subtitles,
+        })
+    }
+
+    /// 已有成品文件的本地路径
+    #[getter]
+    fn path(&self) -> PyPath {
+        self.path.clone()
+    }
+
+    /// 预期的 32 字节 SHA-256 摘要；不符时抛 `BaseFileMismatchError`，None 不校验
+    #[getter]
+    fn expected_sha256<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyBytes>> {
+        self.expected_sha256.map(|b| PyBytes::new(py, &b))
+    }
+
+    /// 生成该成品时使用的裁切范围；None 表示整片
+    #[getter]
+    fn clip(&self) -> Option<Clip> {
+        self.clip.clone()
+    }
+
+    /// 是否保留原成品内的文本字幕流（SubRip / mov_text）
+    #[getter]
+    fn keep_subtitles(&self) -> bool {
+        self.keep_subtitles
+    }
+
+    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
+        let path = self.path.clone().into_pyobject(py)?.repr()?;
+        let sha = if self.expected_sha256.is_some() {
+            "..."
+        } else {
+            "None"
+        };
+        let clip = self.clip.clone().into_pyobject(py)?.repr()?;
+        let keep = if self.keep_subtitles { "True" } else { "False" };
+        Ok(format!(
+            "ExistingFile(path={path}, expected_sha256={sha}, clip={clip}, keep_subtitles={keep})"
+        ))
+    }
+
+    #[gen_stub(skip)]
+    fn __reduce__<'py>(
+        slf: &Bound<'py, Self>,
+    ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyTuple>)> {
+        reduce(
+            slf.as_any(),
+            field_names!(ExistingFile {
+                path,
+                expected_sha256,
+                clip,
+                keep_subtitles,
+            }),
+        )
+    }
+}
+
+impl ExistingFile {
+    fn to_core(&self) -> core::ExistingFile {
+        core::ExistingFile {
+            path: self.path.0.clone(),
+            expected_sha256: self.expected_sha256,
+            clip: self.clip.as_ref().map(|c| core::Clip {
+                start: c.start,
+                end: c.end,
+            }),
+            keep_subtitles: self.keep_subtitles,
+        }
+    }
+}
+
+/// 对已有成品文件补下字幕与/或独立音轨，或混入本地外部轨道的请求（视频流量严格 0 字节）。
+#[gen_stub_pyclass]
+#[pyclass(module = "hs_m3u8._native", frozen, eq, hash, get_all)]
+pub struct SupplementRequest {
+    /// 已有成品文件与校验/时间线信息
+    pub base: ExistingFile,
+    /// 输出到哪里与任务目录设置
+    pub output: OutputOptions,
+    /// 要补下远端字幕或独立音轨的来源；只混入本地外部轨道时为 None
+    pub source: Option<Py<Source>>,
+    /// 自定义解密 key；None 时按播放列表取 key
+    pub key: Option<KeyOverride>,
+    /// 本任务同时下载的分片数，至少 1，默认 16
+    pub concurrency: Positive<NonZeroUsize>,
+    /// 本任务的下载速度上限，字节每秒，至少 1；None 不限
+    pub speed_limit: Option<Positive<NonZeroU64>>,
+    /// 额外导入的本地外部音轨
+    pub external_audio: Seq<ExternalAudio>,
+    /// 额外导入的本地外部文本字幕
+    pub external_subtitles: Seq<ExternalSubtitle>,
+}
+
+impl PartialEq for SupplementRequest {
+    fn eq(&self, other: &Self) -> bool {
+        self.base == other.base
+            && self.output == other.output
+            && self.source.as_ref().map(Py::get) == other.source.as_ref().map(Py::get)
+            && self.key == other.key
+            && self.concurrency == other.concurrency
+            && self.speed_limit == other.speed_limit
+            && self.external_audio == other.external_audio
+            && self.external_subtitles == other.external_subtitles
+    }
+}
+
+impl Eq for SupplementRequest {}
+
+impl Hash for SupplementRequest {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.base.hash(state);
+        self.output.hash(state);
+        self.source.as_ref().map(Py::get).hash(state);
+        self.key.hash(state);
+        self.concurrency.hash(state);
+        self.speed_limit.hash(state);
+        self.external_audio.hash(state);
+        self.external_subtitles.hash(state);
+    }
+}
+
+pyo3_stub_gen::inventory::submit! {
+    pyo3_stub_gen::derive::gen_methods_from_python! {
+        r#"
+        import builtins
+        import typing
+
+        class SupplementRequest:
+            def __new__(
+                cls,
+                base: ExistingFile,
+                output: OutputOptions,
+                *,
+                source: typing.Optional[Source] = None,
+                key: typing.Optional[KeyOverride] = None,
+                concurrency: builtins.int = ...,
+                speed_limit: typing.Optional[builtins.int] = None,
+                external_audio: typing.Sequence[ExternalAudio] = ...,
+                external_subtitles: typing.Sequence[ExternalSubtitle] = ...,
+            ) -> SupplementRequest:
+                """对已有成品文件补轨或混入外部轨道；`concurrency` 默认 16。"""
+        "#
+    }
+}
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl SupplementRequest {
+    #[new]
+    #[gen_stub(skip)]
+    #[pyo3(signature = (
+        base,
+        output,
+        *,
+        source = None,
+        key = None,
+        concurrency = Positive(core::JobRequest::DEFAULT_CONCURRENCY),
+        speed_limit = None,
+        external_audio = Seq::default(),
+        external_subtitles = Seq::default(),
+    ))]
+    fn new(
+        base: ExistingFile,
+        output: OutputOptions,
+        source: Option<Py<Source>>,
+        key: Option<KeyOverride>,
+        concurrency: Positive<NonZeroUsize>,
+        speed_limit: Option<Positive<NonZeroU64>>,
+        external_audio: Seq<ExternalAudio>,
+        external_subtitles: Seq<ExternalSubtitle>,
+    ) -> Self {
+        SupplementRequest {
+            base,
+            output,
+            source,
+            key,
+            concurrency,
+            speed_limit,
+            external_audio,
+            external_subtitles,
+        }
+    }
+
+    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
+        let base = Bound::new(py, self.base.clone())?.repr()?;
+        let output = Bound::new(py, self.output.clone())?.repr()?;
+        let source = match &self.source {
+            Some(s) => s.bind(py).repr()?.to_string(),
+            None => "None".to_owned(),
+        };
+        let key = self.key.clone().into_pyobject(py)?.repr()?;
+        let speed_limit = self.speed_limit.into_pyobject(py)?.repr()?;
+        let external_audio = self.external_audio.clone().into_pyobject(py)?.repr()?;
+        let external_subtitles = self.external_subtitles.clone().into_pyobject(py)?.repr()?;
+        Ok(format!(
+            "SupplementRequest(base={base}, output={output}, source={source}, key={key}, \
+             concurrency={}, speed_limit={speed_limit}, external_audio={external_audio}, \
+             external_subtitles={external_subtitles})",
+            self.concurrency.0
+        ))
+    }
+
+    #[gen_stub(skip)]
+    fn __reduce__<'py>(
+        slf: &Bound<'py, Self>,
+    ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyTuple>)> {
+        reduce(
+            slf.as_any(),
+            field_names!(SupplementRequest {
+                base,
+                output,
+                source,
+                key,
+                concurrency,
+                speed_limit,
+                external_audio,
+                external_subtitles,
+            }),
+        )
+    }
+
+    #[gen_stub(skip)]
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        if let Some(source) = &self.source {
+            visit.call(source)?;
+        }
+        Ok(())
+    }
+}
+
+impl SupplementRequest {
+    pub(crate) fn to_core(&self, py: Python<'_>) -> PyResult<core::SupplementRequest> {
+        let source = self
+            .source
+            .as_ref()
+            .map(|s| s.get().to_core(py))
+            .transpose()?;
+        let mut req =
+            core::SupplementRequest::new(self.base.to_core(), source, self.output.to_core());
+        req.key = self.key.as_ref().map(|k| core::KeyOverride {
+            key: k.key,
+            iv: k.iv,
+        });
+        req.concurrency = self.concurrency.0;
+        req.speed_limit = self.speed_limit.map(|l| l.0);
+        req.external_audio = self
+            .external_audio
+            .0
+            .iter()
+            .map(ExternalAudio::to_core)
+            .collect();
+        req.external_subtitles = self
+            .external_subtitles
+            .0
+            .iter()
+            .map(ExternalSubtitle::to_core)
+            .collect();
+        Ok(req)
+    }
+}
+
 /// 一个下载任务的配置。按值比较（见 `Source`）。
 #[gen_stub_pyclass]
 #[pyclass(module = "hs_m3u8._native", frozen, eq, hash, get_all)]
@@ -249,6 +664,12 @@ pub struct JobRequest {
     /// 直接改记。轨道结构（有无独立音频）与记录的不同仍报 `WorkDirProblem.TracksMismatch`，点播的分片与记录的不一致仍报
     /// `WorkDirProblem.PlanChanged`
     pub reselect: bool,
+    /// 合并时额外导入的本地外部音轨
+    pub external_audio: Seq<ExternalAudio>,
+    /// 合并时额外导入的本地外部文本字幕
+    pub external_subtitles: Seq<ExternalSubtitle>,
+    /// 按轨增量补下：复用已有同源点播任务目录中已落盘的轨道并只下载新增轨道
+    pub append: bool,
 }
 
 impl PartialEq for JobRequest {
@@ -262,6 +683,9 @@ impl PartialEq for JobRequest {
             && self.clip == other.clip
             && self.audio_only == other.audio_only
             && self.reselect == other.reselect
+            && self.external_audio == other.external_audio
+            && self.external_subtitles == other.external_subtitles
+            && self.append == other.append
     }
 }
 
@@ -278,6 +702,9 @@ impl Hash for JobRequest {
         self.clip.hash(state);
         self.audio_only.hash(state);
         self.reselect.hash(state);
+        self.external_audio.hash(state);
+        self.external_subtitles.hash(state);
+        self.append.hash(state);
     }
 }
 
@@ -301,6 +728,9 @@ pyo3_stub_gen::inventory::submit! {
                 speed_limit: typing.Optional[builtins.int] = None,
                 clip: typing.Optional[Clip] = None,
                 audio_only: builtins.bool = False,
+                external_audio: typing.Sequence[ExternalAudio] = ...,
+                external_subtitles: typing.Sequence[ExternalSubtitle] = ...,
+                append: builtins.bool = False,
             ) -> JobRequest:
                 """`concurrency` 默认 16，它与 `speed_limit` 小于 1 时抛 `InvalidInputError`；`live` 默认 `LiveOptions()`。"""
         "#
@@ -323,6 +753,9 @@ impl JobRequest {
         speed_limit = None,
         clip = None,
         audio_only = false,
+        external_audio = Seq::default(),
+        external_subtitles = Seq::default(),
+        append = false,
     ))]
     fn new(
         source: Py<Source>,
@@ -334,6 +767,9 @@ impl JobRequest {
         speed_limit: Option<Positive<NonZeroU64>>,
         clip: Option<Clip>,
         audio_only: bool,
+        external_audio: Seq<ExternalAudio>,
+        external_subtitles: Seq<ExternalSubtitle>,
+        append: bool,
     ) -> Self {
         JobRequest {
             source,
@@ -345,6 +781,9 @@ impl JobRequest {
             clip,
             audio_only,
             reselect,
+            external_audio,
+            external_subtitles,
+            append,
         }
     }
 
@@ -355,13 +794,17 @@ impl JobRequest {
         let live = self.live.clone().into_pyobject(py)?.repr()?;
         let speed_limit = self.speed_limit.into_pyobject(py)?.repr()?;
         let clip = self.clip.clone().into_pyobject(py)?.repr()?;
+        let external_audio = self.external_audio.clone().into_pyobject(py)?.repr()?;
+        let external_subtitles = self.external_subtitles.clone().into_pyobject(py)?.repr()?;
         let flag = |value| if value { "True" } else { "False" };
         Ok(format!(
             "JobRequest(source={source}, output={output}, key={key}, concurrency={}, live={live}, \
-             speed_limit={speed_limit}, clip={clip}, audio_only={}, reselect={})",
+             speed_limit={speed_limit}, clip={clip}, audio_only={}, reselect={}, \
+             external_audio={external_audio}, external_subtitles={external_subtitles}, append={})",
             self.concurrency.0,
             flag(self.audio_only),
             flag(self.reselect),
+            flag(self.append),
         ))
     }
 
@@ -381,6 +824,9 @@ impl JobRequest {
                 clip,
                 audio_only,
                 reselect,
+                external_audio,
+                external_subtitles,
+                append,
             }),
         )
     }
@@ -410,6 +856,19 @@ impl JobRequest {
         });
         request.audio_only = self.audio_only;
         request.reselect = self.reselect;
+        request.external_audio = self
+            .external_audio
+            .0
+            .iter()
+            .map(ExternalAudio::to_core)
+            .collect();
+        request.external_subtitles = self
+            .external_subtitles
+            .0
+            .iter()
+            .map(ExternalSubtitle::to_core)
+            .collect();
+        request.append = self.append;
         Ok(request)
     }
 }

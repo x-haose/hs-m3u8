@@ -14,6 +14,7 @@ mod rules;
 mod samples;
 mod server;
 mod speed;
+mod supplement;
 mod vod;
 
 use std::num::{NonZeroU32, NonZeroUsize};

@@ -40,6 +40,11 @@ pub(crate) fn merge_plan(
         .filter(|(_, s)| **s != Streams::Subtitles)
         .map(|(g, _)| g)
         .collect();
+    let media: Vec<&ByGroup<'_>> = if media.is_empty() {
+        by_group.iter().collect()
+    } else {
+        media
+    };
     let common: BTreeSet<GroupKey> = media
         .first()
         .map(|first| {
@@ -86,6 +91,11 @@ fn unmergeable(
         .filter(|(_, s)| **s != Streams::Subtitles)
         .map(|(g, _)| g)
         .collect();
+    let media: Vec<&ByGroup<'_>> = if media.is_empty() {
+        by_group.iter().collect()
+    } else {
+        media
+    };
     let mut missed = Vec::new();
     for (track, groups) in by_group.iter().enumerate() {
         for (key, files) in groups {

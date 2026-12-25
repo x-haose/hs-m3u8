@@ -10,11 +10,11 @@ use pyo3::{PyClass, PyClassInitializer, PyTraverseError, PyVisit};
 
 use super::reason::{Malformed, SegmentRef, SourceUnsupported};
 use super::{
-    FileError, HlsUnsupportedError, HookError, HsM3u8Error, HttpClientInitError, HttpError,
-    IncompleteError, IntegrityError, InvalidInputError, JobCancelledError, KeyLengthError,
-    LiveNotEnabledError, LiveStalledError, Mp4UnsupportedError, NotMediaPlaylistError,
-    NothingRecordedError, OutputExistsError, OutputOccupiedError, Parent, PlaylistError,
-    RemuxError, RequestError, ResponseTooLargeError, SelectError, SourceError,
+    BaseFileMismatchError, FileError, HlsUnsupportedError, HookError, HsM3u8Error,
+    HttpClientInitError, HttpError, IncompleteError, IntegrityError, InvalidInputError,
+    JobCancelledError, KeyLengthError, LiveNotEnabledError, LiveStalledError, Mp4UnsupportedError,
+    NotMediaPlaylistError, NothingRecordedError, OutputExistsError, OutputOccupiedError, Parent,
+    PlaylistError, RemuxError, RequestError, ResponseTooLargeError, SelectError, SourceError,
     SourceUnsupportedError, SystemProxyError, VolumeUnavailableError, WorkDirError,
 };
 use crate::convert::{Address, PyPath, Seq};
@@ -234,6 +234,10 @@ fn exception(
         E::SystemProxy(_) => instance(py, HsM3u8Error::chain(base, SystemProxyError {}))?,
         E::HttpClientInit(_) => instance(py, HsM3u8Error::chain(base, HttpClientInitError {}))?,
         E::Remux(_) => instance(py, HsM3u8Error::chain(base, RemuxError {}))?,
+        E::BaseFileMismatch { path } => instance(
+            py,
+            RequestError::chain(base, BaseFileMismatchError { path: path.into() }),
+        )?,
         E::WorkDir { path, problem } => instance(
             py,
             HsM3u8Error::chain(

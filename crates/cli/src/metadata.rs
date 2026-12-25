@@ -47,7 +47,8 @@ fn physical(path: &Path) -> Result<PathBuf> {
 fn check(path: &Path, out: &OutputOptions) -> Result<()> {
     let work = out.resolved_work_dir()?;
     let file = out.target.file().map(|f| f.path.as_path());
-    for other in [Some(work.as_path()), file, out.target.hls()]
+    let subtitles = out.target.subtitles().map(|s| s.path.as_path());
+    for other in [Some(work.as_path()), file, out.target.hls(), subtitles]
         .into_iter()
         .flatten()
     {
@@ -56,12 +57,11 @@ fn check(path: &Path, out: &OutputOptions) -> Result<()> {
             return Err(invalid("元数据路径与任务目录或输出冲突"));
         }
     }
-    if out.subtitles.files.is_some()
-        && let Some(file) = file
-    {
-        let file = physical(file)?;
-        if file.parent() == path.parent()
-            && let Some(stem) = file.file_stem()
+    let sub_stem_source = subtitles.or_else(|| out.subtitles.files.and(file));
+    if let Some(base) = sub_stem_source {
+        let base = physical(base)?;
+        if base.parent() == path.parent()
+            && let Some(stem) = base.file_stem()
             && path.file_name().is_some_and(|name| {
                 name.to_string_lossy()
                     .starts_with(&format!("{}.", stem.to_string_lossy()))

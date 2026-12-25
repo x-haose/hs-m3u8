@@ -222,6 +222,148 @@ pub struct JobRequest {
     pub expected_resolution: Option<hls::Resolution>,
     /// 要求只选这些独立音轨，核对组、身份、语言和顺序。None 不检查，不改变每个输入内的取流方式。
     pub expected_audio: Option<Vec<crate::AudioInfo>>,
+    /// 合并时额外导入的本地音轨文件（只能输出合并文件时使用）
+    pub external_audio: Vec<crate::remux::ExternalAudio>,
+    /// 合并时额外导入的本地文本字幕文件（WebVTT / SRT / TTML，只能输出合并文件时使用）
+    pub external_subtitles: Vec<crate::remux::ExternalSubtitle>,
+    /// 按轨增量补下：允许在已有同源、同变体、同裁切范围的点播任务目录上追加新独立音轨或新字幕轨，复用已落盘完整轨道
+    /// 而不重新下载其分片与 init 段。
+    pub append: bool,
+}
+
+/// 已完成的本地成品文件，用于按轨补下而不重新下载视频（见 [`SupplementRequest`]）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExistingFile {
+    /// 本地成品路径（MP4 或 Matroska）
+    pub path: std::path::PathBuf,
+    /// 期望的文件 SHA-256 摘要（32 字节）；提供时在联网前核对，不符即报 [`Error::BaseFileMismatch`] 拒绝复用
+    pub expected_sha256: Option<[u8; 32]>,
+    /// 该成品对应的播放列表裁切区间（如当初 [`crate::remux::MediaReport::clip`] 报告的实际起止），用于按同一时间线裁切
+    /// 新补的字幕与音轨
+    pub clip: Option<Clip>,
+    /// 是否保留成品中原有的内置文本字幕流（SubRip / mov_text）
+    pub keep_subtitles: bool,
+}
+
+impl ExistingFile {
+    pub fn new(path: std::path::PathBuf) -> Self {
+        ExistingFile {
+            path,
+            expected_sha256: None,
+            clip: None,
+            keep_subtitles: true,
+        }
+    }
+}
+
+/// 对已有成品文件补下字幕与/或独立音轨，或混入本地外部轨道的请求：绝不请求视频媒体播放列表与视频分片（视频流量严格 0 字节）。
+#[derive(Clone)]
+pub struct SupplementRequest {
+    pub base: ExistingFile,
+    /// 远程或本地清单来源（从中只下载所选字幕与独立音轨；纯离线混入本地外部轨道时可为 None）
+    pub source: Option<Source>,
+    pub output: OutputOptions,
+    /// 自定义 key；None 时按播放列表取 key
+    pub key: Option<KeyOverride>,
+    /// 本任务同时下载的分片数
+    pub concurrency: NonZeroUsize,
+    /// 本任务的下载速度上限，字节每秒；None 不限
+    pub speed_limit: Option<NonZeroU64>,
+    /// 同时混入的本地外部音轨
+    pub external_audio: Vec<crate::remux::ExternalAudio>,
+    /// 同时混入的本地外部字幕
+    pub external_subtitles: Vec<crate::remux::ExternalSubtitle>,
+}
+
+impl SupplementRequest {
+    pub fn new(base: ExistingFile, source: Option<Source>, output: OutputOptions) -> Self {
+        SupplementRequest {
+            base,
+            source,
+            output,
+            key: None,
+            concurrency: JobRequest::DEFAULT_CONCURRENCY,
+            speed_limit: None,
+            external_audio: Vec::new(),
+            external_subtitles: Vec::new(),
+        }
+    }
+
+    pub(crate) fn validate(&self, local: bool) -> Result<ResolvedOutput, Error> {
+        if self.base.path.as_os_str().is_empty() {
+            return Err(Error::InvalidInput("已有成品路径为空".into()));
+        }
+        if self.base.clip.is_some_and(|clip| clip.is_empty()) {
+            return Err(Error::InvalidInput(
+                "已有成品的裁切区间终点不晚于起点".into(),
+            ));
+        }
+        if let Some(source) = &self.source {
+            source.validate_playlist(local)?;
+            if source.rules.video.is_some() {
+                return Err(Error::InvalidInput(
+                    "对已有成品补轨不支持设置视频选轨规则（video_rule）".into(),
+                ));
+            }
+            if source.preference.audio == hls::Renditions::None
+                && source.rules.audio.is_none()
+                && source.preference.subtitles == hls::Renditions::None
+                && source.rules.subtitles.is_none()
+                && self.external_audio.is_empty()
+                && self.external_subtitles.is_empty()
+            {
+                return Err(Error::InvalidInput(
+                    "按轨补下至少需要选择要补的音频、字幕或本地外部轨道".into(),
+                ));
+            }
+        } else if self.external_audio.is_empty() && self.external_subtitles.is_empty() {
+            return Err(Error::InvalidInput(
+                "未提供来源清单时至少需要一条本地外部音轨或外部字幕".into(),
+            ));
+        }
+        check_external_audio(&self.external_audio)?;
+        for ext in &self.external_subtitles {
+            if ext.path.as_os_str().is_empty() {
+                return Err(Error::InvalidInput("外部字幕路径为空".into()));
+            }
+        }
+        let output = self.output.resolve()?;
+        if output.merged().is_none() || output.get(crate::workdir::OutputKind::Hls).is_some() {
+            return Err(Error::InvalidInput(
+                "对已有成品补轨只能输出单个合并文件（MP4 或 MKV）".into(),
+            ));
+        }
+        let has_subtitles = self.base.keep_subtitles
+            || !self.external_subtitles.is_empty()
+            || self.source.as_ref().is_some_and(|s| {
+                s.rules.subtitles.is_some() || s.preference.subtitles != hls::Renditions::None
+            });
+        if has_subtitles {
+            output.require_subtitle_use()?;
+        }
+        Ok(output)
+    }
+}
+
+fn check_external_audio(audio: &[crate::remux::ExternalAudio]) -> Result<(), Error> {
+    for ext in audio {
+        if ext.path.as_os_str().is_empty() {
+            return Err(Error::InvalidInput("外部音轨路径为空".into()));
+        }
+        let pure_audio = matches!(
+            ext.streams,
+            crate::remux::Streams::Audio
+                | crate::remux::Streams::AllAudio { video: false }
+                | crate::remux::Streams::AudioIndex { video: false, .. }
+                | crate::remux::Streams::DeclaredAudio { video: false, .. }
+        );
+        if !pure_audio {
+            return Err(Error::InvalidInput(
+                "外部音轨只能选择纯音频流，不能包含视频或字幕".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// 自定义 key：加密的分片与 init 段一律用它解密，不请求播放列表里的 key 地址，也不经过 [`crate::Hooks::on_key`]。用于
@@ -253,6 +395,9 @@ impl JobRequest {
             reselect: false,
             expected_resolution: None,
             expected_audio: None,
+            external_audio: Vec::new(),
+            external_subtitles: Vec::new(),
+            append: false,
         }
     }
 
@@ -301,6 +446,42 @@ impl JobRequest {
                     "只要音频，选轨偏好却不要音频".to_owned(),
                 ));
             }
+        }
+        if output.subtitles_only.is_some() {
+            if self.audio_only {
+                return Err(Error::InvalidInput("仅下字幕不能与只要音频同时开启".into()));
+            }
+            if self.source.rules.video.is_some() || self.source.rules.audio.is_some() {
+                return Err(Error::InvalidInput(
+                    "仅下字幕不支持设置视频或音频选轨规则".into(),
+                ));
+            }
+            if !self.external_audio.is_empty() || !self.external_subtitles.is_empty() {
+                return Err(Error::InvalidInput(
+                    "仅下字幕不支持导入外部音轨或外部字幕".into(),
+                ));
+            }
+        }
+        if !self.external_audio.is_empty() || !self.external_subtitles.is_empty() {
+            if output.merged().is_none() {
+                return Err(Error::InvalidInput(
+                    "导入外部音轨或外部字幕需要指定合并文件输出".into(),
+                ));
+            }
+            check_external_audio(&self.external_audio)?;
+            for ext in &self.external_subtitles {
+                if ext.path.as_os_str().is_empty() {
+                    return Err(Error::InvalidInput("外部字幕路径为空".into()));
+                }
+            }
+            if !self.external_subtitles.is_empty() {
+                output.require_subtitle_use()?;
+            }
+        }
+        if self.append && self.reselect {
+            return Err(Error::InvalidInput(
+                "按轨增量补下（append）不能与 reselect 同时开启".into(),
+            ));
         }
         if self.source.rules.subtitles.is_some()
             || self.source.preference.subtitles != hls::Renditions::None

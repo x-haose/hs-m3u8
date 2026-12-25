@@ -10,7 +10,10 @@ mod source;
 use pyo3::prelude::*;
 
 pub(crate) use self::http::{HttpOptions, Proxy, RetryPolicy, Timeouts};
-pub(crate) use self::job::{Clip, JobRequest, KeyOverride, LiveOptions};
+pub(crate) use self::job::{
+    Clip, ExistingFile, ExternalAudio, ExternalSubtitle, JobRequest, KeyOverride, LiveOptions,
+    SupplementRequest,
+};
 pub(crate) use self::output::{
     Container, OutputOptions, SubtitleFileFormat, SubtitleOutput, Target, Unsettled,
 };
@@ -43,6 +46,10 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<KeyOverride>()?;
     module.add_class::<LiveOptions>()?;
     module.add_class::<Clip>()?;
+    module.add_class::<ExternalAudio>()?;
+    module.add_class::<ExternalSubtitle>()?;
+    module.add_class::<ExistingFile>()?;
+    module.add_class::<SupplementRequest>()?;
     module.add_class::<JobRequest>()?;
     module.add_class::<Unsettled>()?;
     Ok(())

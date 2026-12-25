@@ -63,12 +63,15 @@ use crate::{
 const JOB_FILE: &str = "job.json";
 const LOCK_FILE: &str = "lock";
 const TRACKS_DIR: &str = "tracks";
+pub(crate) const SUPPLEMENT_DIR: &str = "supplement";
 const DATA_FILE: &str = "data";
 
 /// 任务目录中各文件的路径。
 #[derive(Debug, Clone)]
 pub(crate) struct Layout {
     root: PathBuf,
+    /// 各逻辑轨在 `tracks/<slot>/` 下对应的目录编号；空时恒等映射 `0..`
+    slots: Vec<usize>,
 }
 
 /// 目录中一个已完成的分片。
@@ -122,7 +125,32 @@ impl Layout {
     }
 
     fn track(&self, track: usize) -> PathBuf {
-        self.root.join(TRACKS_DIR).join(track.to_string())
+        let slot = self.slots.get(track).copied().unwrap_or(track);
+        self.root.join(TRACKS_DIR).join(slot.to_string())
+    }
+
+    /// 列出第 `track` 条轨所在槽位目录里已完成的全部 init 段指纹及文件长度。
+    pub(crate) fn existing_inits(&self, track: usize) -> Result<Vec<(Fingerprint, u64)>, Error> {
+        let dir = self.track(track);
+        if !exists(&dir)? {
+            return Ok(Vec::new());
+        }
+        Ok(list(&dir, parse_init_name)?
+            .into_iter()
+            .map(|(fp, _, len)| (fp, len))
+            .collect())
+    }
+
+    /// 列出第 `track` 条轨所在槽位目录里已完成的全部片名。
+    pub(crate) fn existing_segments(&self, track: usize) -> Result<Vec<SegmentName>, Error> {
+        let dir = self.track(track);
+        if !exists(&dir)? {
+            return Ok(Vec::new());
+        }
+        Ok(list(&dir, parse_segment_name)?
+            .into_iter()
+            .map(|(name, _, _)| name)
+            .collect())
     }
 }
 
@@ -136,6 +164,8 @@ pub(crate) struct WorkDir {
     pending: Option<Pending>,
     /// `pending` 已核对上、已改记（见 [`WorkDir::adopt_record`]）
     adopted: AtomicBool,
+    /// 按轨增量补下时，哪些逻辑轨复用原有已完成分片与 init 段（同源时可零流量跳过 init 与 recheck）
+    reused_tracks: Vec<bool>,
     /// 直播尾部没录到的字幕轨（会话, 轨号），升序、不重复，与生效的记录一起写在 `job.json` 里；录制中随时改记（见
     /// [`WorkDir::set_tail`]）。录制中经共享引用改记，所以用锁
     tails: Mutex<Vec<(u32, usize)>>,
@@ -158,15 +188,20 @@ pub(crate) struct SourceChange {
 }
 
 impl WorkDir {
-    /// 任务目录已存在时加锁，不存在时为 None、什么也不建；检查同 [`WorkDir::open`]（没有 `job.json` 时须为空）。
-    /// 任务开头用它挡住同时使用这个目录的任务，再收拾上次写输出留下的东西；锁随后交给 [`WorkDir::open`]。
+    /// 任务目录已存在时加锁，不存在时为 None、什么也不建；检查同 [`WorkDir::open`]（没有 `job.json` 且没有本库输出
+    /// 提交记录 `outputs.json` 时须为空）。
+    /// 任务开头用它挡住同时使用这个目录的任务，再收拾上次写输出留下的东西；锁随后交给 [`WorkDir::open`] 或
+    /// [`LocalWorkDir::open`]。
     pub(crate) async fn lock_existing(root: PathBuf) -> Result<Option<Lock>, Error> {
         blocking(move || {
             if !exists(&root)? {
                 return Ok(None);
             }
-            if !exists(&root.join(JOB_FILE))? {
-                ensure_empty(&root)?;
+            let has_job = exists(&root.join(JOB_FILE))?;
+            let has_outputs =
+                entries::kind_of(&root.join(outputs::OUTPUTS_FILE))?.is_some_and(|k| k.is_file());
+            if !has_job && !has_outputs {
+                ensure_empty_local_supplement(&root)?;
             }
             acquire(&root).map(Some)
         })
@@ -193,12 +228,26 @@ impl WorkDir {
         &self.layout
     }
 
+    /// 第 `track` 条轨是否为按轨增量补下复用的既有轨道。
+    pub(crate) fn is_reused_track(&self, track: usize) -> bool {
+        self.reused_tracks.get(track).copied().unwrap_or(false)
+    }
+
     /// 生效的记录，即 `job.json` 里的：有须核对的差别（见 [`WorkDir::source_change`]）而还没改记时为目录里原有的，合并
     /// 与写出输出照它描述已有的内容；否则为打开时给的（同一条轨沿用原有的属性）。
     pub(crate) fn record(&self) -> &HlsRecord {
         match &self.pending {
             Some(pending) if self.adopted.load(Ordering::Relaxed) => &pending.record,
             _ => &self.record,
+        }
+    }
+
+    /// 本次运行最终目标记录：有待核对的 `pending` 时返回目标新记录，否则同 [`WorkDir::record`]。
+    /// 用于在下载前按本次目标选轨注册另存字幕输出路径，避免换源补轨追加字幕时输出路径数与实际字幕轨数不匹配。
+    pub(crate) fn target_record(&self) -> &HlsRecord {
+        match &self.pending {
+            Some(pending) => &pending.record,
+            None => &self.record,
         }
     }
 
@@ -279,6 +328,86 @@ impl WorkDir {
     }
 }
 
+/// 纯本地补轨使用的受锁临时工作目录：拒绝借用已有 `job.json` 的任务目录或非空用户目录，
+/// 仅在白名单 `supplement/` 子目录与 `outputs.json` 中落盘，退出时沿用 [`WorkDir::remove`] 的安全清理顺序。
+pub(crate) struct LocalWorkDir {
+    root: PathBuf,
+    lock: Lock,
+}
+
+impl LocalWorkDir {
+    pub(crate) async fn open(root: PathBuf, lock: Option<Lock>) -> Result<LocalWorkDir, Error> {
+        blocking(move || {
+            let lock = match lock {
+                Some(lock) => {
+                    if exists(&root.join(JOB_FILE))? {
+                        return Err(Error::WorkDir {
+                            path: root,
+                            problem: WorkDirProblem::NotEmpty,
+                        });
+                    }
+                    ensure_empty_local_supplement(&root)?;
+                    lock
+                }
+                None => {
+                    fs::create_dir_all(&root).map_err(io_error("创建", &root))?;
+                    if exists(&root.join(JOB_FILE))? {
+                        return Err(Error::WorkDir {
+                            path: root,
+                            problem: WorkDirProblem::NotEmpty,
+                        });
+                    }
+                    ensure_empty_local_supplement(&root)?;
+                    acquire(&root)?
+                }
+            };
+            Ok(LocalWorkDir { root, lock })
+        })
+        .await?
+    }
+
+    pub(crate) async fn remove(self) -> Option<Leftover> {
+        remove_all(self.root, self.lock).await
+    }
+}
+
+/// 校验纯本地补轨工作目录不含非本库文件（允许锁文件、`.part`、残留 `outputs.json` 与仅含白名单临时文件的 `supplement/`）。
+fn ensure_empty_local_supplement(root: &Path) -> Result<(), Error> {
+    let not_empty = || Error::WorkDir {
+        path: root.to_path_buf(),
+        problem: WorkDirProblem::NotEmpty,
+    };
+    for entry in entries::list(root)? {
+        if entry.is_system_file() {
+            continue;
+        }
+        let name = entry.name.to_string_lossy();
+        let partial = name.ends_with(".part") && entry.kind.is_file();
+        let outputs = name == outputs::OUTPUTS_FILE && entry.kind.is_file();
+        let sup_dir = name == SUPPLEMENT_DIR && entry.kind.is_dir();
+        if sup_dir {
+            for sub in entries::list(&entry.path)? {
+                if sub.is_system_file() {
+                    continue;
+                }
+                let ours = sub.kind.is_file()
+                    && sub
+                        .name
+                        .to_str()
+                        .is_some_and(removal::is_supplement_temp_name);
+                if !ours {
+                    return Err(not_empty());
+                }
+            }
+            continue;
+        }
+        if name != LOCK_FILE && !partial && !outputs {
+            return Err(not_empty());
+        }
+    }
+    Ok(())
+}
+
 /// 持着 `lock` 删除整个任务目录 `root`，不中途停下（见 [`WorkDir::remove`]）。
 async fn remove_all(root: PathBuf, lock: Lock) -> Option<Leftover> {
     remove_steps(root, lock, None)
@@ -305,17 +434,19 @@ fn scan(layout: &Layout, tracks: usize) -> Result<Stored, Error> {
         segments: vec![Vec::new(); tracks],
         init_bytes: vec![0; tracks],
     };
-    for (track, dir) in track_dirs(&layout.root)? {
-        let Some(segments) = stored.segments.get_mut(track) else {
+    let slot_dirs: Vec<(usize, PathBuf)> = track_dirs(&layout.root)?;
+    for track in 0..tracks {
+        let slot = layout.slots.get(track).copied().unwrap_or(track);
+        let Some((_, dir)) = slot_dirs.iter().find(|(s, _)| *s == slot) else {
             continue;
         };
-        let mut files: Vec<SegmentFile> = list(&dir, parse_segment_name)?
+        let mut files: Vec<SegmentFile> = list(dir, parse_segment_name)?
             .into_iter()
             .map(|(name, path, len)| SegmentFile { name, path, len })
             .collect();
         files.sort_by_key(|f| (f.name.session, f.name.sequence));
-        *segments = files;
-        for (_, _, len) in list(&dir, parse_init_name)? {
+        stored.segments[track] = files;
+        for (_, _, len) in list(dir, parse_init_name)? {
             stored.init_bytes[track] += len;
         }
     }
@@ -348,6 +479,7 @@ fn read_saved(root: &Path) -> Result<Option<Saved>, Error> {
     };
     let layout = Layout {
         root: root.to_path_buf(),
+        slots: record.track_slots.clone(),
     };
     let stored = scan(&layout, record.streams().len())?;
     let tracks: Vec<TrackSaved> = track_kinds(&record.streams())
@@ -410,8 +542,7 @@ fn open(
     let job_path = root.join(JOB_FILE);
     let lock = lock_or_create(&root, lock)?;
     // 记录与当前请求对不上、或还没有已完成的内容时要清空目录：清空前先确认 tracks 不是别人的东西
-    track_dirs(&root)?;
-    let layout = Layout { root: root.clone() };
+    let existing_disk_slots: Vec<usize> = track_dirs(&root)?.into_iter().map(|(s, _)| s).collect();
     let conflict = |problem| Error::WorkDir {
         path: root.clone(),
         problem,
@@ -423,8 +554,17 @@ fn open(
         Some(Recorded::Hls {
             record: recorded,
             tails,
+        }) if check == SelectionCheck::Append => {
+            let (slots, reused) = recorded
+                .append_plan(&record, &existing_disk_slots)
+                .map_err(conflict)?;
+            Some((*recorded.clone(), tails.clone(), Some((slots, reused))))
+        }
+        Some(Recorded::Hls {
+            record: recorded,
+            tails,
         }) => match recorded.conflict(&record, check) {
-            None => Some((*recorded.clone(), tails.clone())),
+            None => Some((*recorded.clone(), tails.clone(), None)),
             Some(problem) => return Err(conflict(problem)),
         },
         Some(Recorded::File(_)) => {
@@ -435,14 +575,44 @@ fn open(
         }
     };
     // 沿用目录时尾部照原有的（它描述已录到的内容），新建或清空时没有
-    let (record, pending, tails) = match previous {
+    let (record, pending, tails, slots, reused_tracks) = match previous {
         None => {
             clear_content(&root, recorded.as_ref())?;
+            let mut record = record;
+            record.normalize_slots();
             write_atomic(&job_path, &encode_hls(&record, &[]))?;
-            (record, None, Vec::new())
+            let slots = record.track_slots.clone();
+            (record, None, Vec::new(), slots, Vec::new())
         }
-        Some((previous, tails)) => {
-            let record = record.keeping_attributes_of(&previous);
+        Some((previous, tails, Some((new_slots, reused)))) => {
+            let mut updated = record;
+            updated.track_slots = new_slots.clone();
+            updated.normalize_slots();
+            let url_changed = previous.url_digest != updated.url_digest;
+            if url_changed {
+                let change = SourceChange {
+                    url: true,
+                    tracks: reused.iter().map(|&r| !r).collect(),
+                };
+                (
+                    previous,
+                    Some(Pending {
+                        record: updated,
+                        change,
+                    }),
+                    tails,
+                    new_slots,
+                    reused,
+                )
+            } else {
+                write_atomic(&job_path, &encode_hls(&updated, &tails))?;
+                (updated, None, tails, new_slots, reused)
+            }
+        }
+        Some((previous, tails, None)) => {
+            let mut record = record.keeping_attributes_of(&previous);
+            record.track_slots = previous.track_slots.clone();
+            let slots = record.track_slots.clone();
             let change = SourceChange {
                 url: previous.url_digest != record.url_digest,
                 tracks: previous.changed_tracks(&record),
@@ -450,20 +620,28 @@ fn open(
             let reselect_audio =
                 matches!(record.kind, RecordKind::Live) && previous.streams() != record.streams();
             if change.url || change.tracks.contains(&true) || reselect_audio {
-                (previous, Some(Pending { record, change }), tails)
+                (
+                    previous,
+                    Some(Pending { record, change }),
+                    tails,
+                    slots,
+                    Vec::new(),
+                )
             } else {
                 if previous != record {
                     write_atomic(&job_path, &encode_hls(&record, &tails))?;
                 }
-                (record, None, tails)
+                (record, None, tails, slots, Vec::new())
             }
         }
     };
+    let layout = Layout { root, slots };
     Ok(WorkDir {
         layout,
         record,
         pending,
         adopted: AtomicBool::new(false),
+        reused_tracks,
         tails: Mutex::new(tails),
         lock,
     })
@@ -1120,7 +1298,11 @@ mod tests {
             url_digest: "u".into(),
             selection: None,
             audio_only: false,
+            subtitle_only: false,
             audio_streams: crate::selection::AudioStreams::First,
+            clip: None,
+            track_slots: Vec::new(),
+            track_digests: Vec::new(),
             kind: RecordKind::Live,
         };
         let job = encode_hls(&record, &[]);

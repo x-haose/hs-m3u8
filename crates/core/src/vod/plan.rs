@@ -105,10 +105,12 @@ pub(crate) struct Plan {
     pub groups: Vec<Vec<Range<usize>>>,
     /// 各可合并组在统一播放时间线上的基准起点（微秒），按第一条音视频轨前序各组总时长累计
     group_starts_us: Vec<u64>,
-    /// 音视频轨的轨号
+    /// 音视频轨的轨号（仅下字幕时为空）
     media: Vec<usize>,
     /// 见 [`Plan::digest`]
     digest: String,
+    /// 各轨独立的分片身份摘要（见 [`Plan::track_digests`]）
+    track_digests: Vec<String>,
     /// 只要一段时
     clip: Option<Clipping>,
 }
@@ -119,11 +121,28 @@ pub(crate) struct Clipping {
     clip: Clip,
     /// 可合并的各组里第一条音视频轨下载的部分在播放列表时间线上的起止，微秒；输出里首尾相接
     spans: Vec<Range<u64>>,
+    /// 各轨在首个可合并组里实际保留的首片在原播放列表时间线上的起点（微秒），与计划轨号一一对应
+    track_starts_us: Vec<u64>,
     /// 开头还可以往前多取一个分片：前面还有相接的
     extendable: bool,
 }
 
 impl Clipping {
+    /// 原始请求的播放列表时间线裁切范围。
+    pub(crate) fn clip(&self) -> Clip {
+        self.clip
+    }
+
+    /// 实际下载的首个可合并组在原播放列表时间线上的起点（微秒）。
+    pub(crate) fn source_start_us(&self) -> u64 {
+        self.spans.first().map_or(0, |s| s.start)
+    }
+
+    /// 各轨在首个可合并组里实际保留的首片在原播放列表时间线上的起点（微秒）。
+    pub(crate) fn track_source_starts_us(&self) -> &[u64] {
+        &self.track_starts_us
+    }
+
     /// 输出（不裁时）时间线上的这一段。
     pub(crate) fn wanted(&self) -> Clip {
         let place = |time: Duration| {
@@ -184,44 +203,65 @@ impl Plan {
         clip: Option<(Clip, usize)>,
     ) -> Result<Self, Error> {
         assert_eq!(tracks.len(), streams.len(), "每条轨一种取流方式");
-        let digest = digest(
-            &tracks
-                .iter()
-                .map(|t| &t.playlist.segments[..])
-                .collect::<Vec<_>>(),
-            clip.map(|(clip, _)| clip),
-        );
+        let seg_slices: Vec<&[Segment]> = tracks.iter().map(|t| &t.playlist.segments[..]).collect();
+        let digest = digest(&seg_slices, clip.map(|(clip, _)| clip));
+        let track_digests: Vec<String> = seg_slices
+            .iter()
+            .map(|segs| track_digest(segs, clip.map(|(clip, _)| clip)))
+            .collect();
         let is_media = |track: usize| streams[track] != Streams::Subtitles;
         let media: Vec<usize> = (0..tracks.len()).filter(|&t| is_media(t)).collect();
-        if let Some(&t) = media
-            .iter()
-            .find(|&&t| tracks[t].playlist.segments.is_empty())
-        {
-            return Err(Error::Unsupported(Unsupported::EmptyPlaylist(Box::new(
-                tracks[t].url.clone(),
-            ))));
-        }
+        let anchor: Vec<usize> = if media.is_empty() {
+            // 仅下字幕：取所有非空字幕轨作为时间与分组锚点（至少有一条非空）
+            let non_empty: Vec<usize> = (0..tracks.len())
+                .filter(|&t| !tracks[t].playlist.segments.is_empty())
+                .collect();
+            if non_empty.is_empty() {
+                return Err(Error::Unsupported(Unsupported::EmptyPlaylist(Box::new(
+                    tracks[0].url.clone(),
+                ))));
+            }
+            vec![non_empty[0]]
+        } else {
+            if let Some(&t) = media
+                .iter()
+                .find(|&&t| tracks[t].playlist.segments.is_empty())
+            {
+                return Err(Error::Unsupported(Unsupported::EmptyPlaylist(Box::new(
+                    tracks[t].url.clone(),
+                ))));
+            }
+            media.clone()
+        };
         let split = |tracks: &[ResolvedTrack]| -> Vec<Vec<(u64, Range<usize>)>> {
             tracks.iter().map(|t| runs(&t.playlist.segments)).collect()
         };
         let mut runs = split(&tracks);
-        check_discontinuities(&runs, &media)?;
+        check_discontinuities(&runs, &anchor)?;
         let mut clipping = None;
         if let Some((clip, lead_in)) = clip {
-            clipping = Some(keep_clip(&mut tracks, &runs, &media, clip, lead_in)?);
+            clipping = Some(keep_clip(
+                &mut tracks,
+                &runs,
+                &anchor,
+                streams,
+                clip,
+                lead_in,
+            )?);
             runs = split(&tracks);
         }
-        let media_runs: Vec<&[(u64, Range<usize>)]> = media.iter().map(|&t| &runs[t][..]).collect();
-        let media_tracks: Vec<&ResolvedTrack> = media.iter().map(|&t| &tracks[t]).collect();
-        let mergeable = mergeable(&media_tracks, &media_runs)?;
+        let anchor_runs: Vec<&[(u64, Range<usize>)]> =
+            anchor.iter().map(|&t| &runs[t][..]).collect();
+        let anchor_tracks: Vec<&ResolvedTrack> = anchor.iter().map(|&t| &tracks[t]).collect();
+        let mergeable = mergeable(&anchor_tracks, &anchor_runs)?;
         if let Some(clipping) = &mut clipping {
             let mut kept = mergeable.iter();
             let expected = "留下的各段与 mergeable 一一对应";
             clipping.spans.retain(|_| *kept.next().expect(expected));
             clipping.extendable &= mergeable[0];
         }
-        // 音视频轨的第 i 段（序号 numbers[i]）可合并时进第 groups_of[i] 个组
-        let numbers: Vec<u64> = media_runs[0].iter().map(|(d, _)| *d).collect();
+        // 锚点轨的第 i 段（序号 numbers[i]）可合并时进第 groups_of[i] 个组
+        let numbers: Vec<u64> = anchor_runs[0].iter().map(|(d, _)| *d).collect();
         let mut groups = 0;
         let groups_of: Vec<Option<usize>> = mergeable
             .iter()
@@ -240,7 +280,7 @@ impl Plan {
         let mut ranges = Vec::with_capacity(tracks.len());
         let mut primary_group_durations = Vec::new();
         for (index, (t, runs)) in tracks.iter().zip(&runs).enumerate() {
-            let (track, track_ranges, group_durations) = if is_media(index) {
+            let (track, track_ranges, group_durations) = if anchor.contains(&index) {
                 let place = |number| group_of(number).expect("音视频轨的不连续段序列相同");
                 Track::new(&t.playlist.segments, runs, groups, place)
             } else {
@@ -250,7 +290,7 @@ impl Plan {
                 Track::new(&t.playlist.segments, runs, groups, place)
             };
             resolve::require_key_uris(&t.url, &track.segments, custom_key)?;
-            if index == media[0] {
+            if index == anchor[0] {
                 primary_group_durations = group_durations;
             }
             planned.push(track);
@@ -262,13 +302,14 @@ impl Plan {
             group_starts_us.push(cursor_us);
             cursor_us = cursor_us.saturating_add(duration_us);
         }
-        // 各轨的组数相同（都按音视频轨的可合并段），转置成按组排
-        let groups = (0..ranges[media[0]].len())
+        // 各轨的组数相同（都按锚点轨的可合并段），转置成按组排
+        let groups = (0..ranges[anchor[0]].len())
             .map(|group| ranges.iter().map(|r| r[group].clone()).collect())
             .collect();
         Ok(Plan {
             media,
             digest,
+            track_digests,
             tracks: planned,
             groups,
             group_starts_us,
@@ -347,6 +388,11 @@ impl Plan {
         self.digest.clone()
     }
 
+    /// 各轨独立的分片摘要（不含轨号，用于按轨增量补下时逐轨核对是否仍是同一内容）。
+    pub(crate) fn track_digests(&self) -> Vec<String> {
+        self.track_digests.clone()
+    }
+
     /// 不下载的分片，按轨道、序号排列，相接且原因相同的合成一个区间（会话为 0）。
     pub(crate) fn missed(&self) -> Vec<Missed> {
         let mut missed: Vec<Missed> = Vec::new();
@@ -381,6 +427,7 @@ fn keep_clip(
     tracks: &mut [ResolvedTrack],
     runs: &[Vec<(u64, Range<usize>)>],
     media: &[usize],
+    streams: &[Streams],
     clip: Clip,
     lead_in: usize,
 ) -> Result<Clipping, Error> {
@@ -390,6 +437,7 @@ fn keep_clip(
     let mut spans = Vec::new();
     let mut extendable = false;
     let mut at = 0;
+    let subtitle_anchor = streams[media[0]] == Streams::Subtitles;
     for (number, run) in &runs[media[0]] {
         let begin = at;
         let segments = &tracks[media[0]].playlist.segments[run.clone()];
@@ -403,7 +451,9 @@ fn keep_clip(
         // 标了 EXT-X-GAP 的取不到，再往前的与后面的接不上
         let joined = |first: usize| first > 0 && !segments[first].gap && !segments[first - 1].gap;
         if kept.is_empty() {
-            for _ in 0..lead_in {
+            // 字幕分片常含跨片边界的 cue：仅下字幕时向前多留 1 片，避免跨起点的 cue 丢失
+            let extra = lead_in + usize::from(subtitle_anchor);
+            for _ in 0..extra {
                 first -= usize::from(joined(first));
             }
             extendable = joined(first);
@@ -419,17 +469,36 @@ fn keep_clip(
             duration: Duration::from_micros(at),
         });
     }
+    let first_kept_number = kept[0].0;
+    let mut track_starts_us = vec![spans[0].start; tracks.len()];
     for (index, (track, runs)) in tracks.iter_mut().zip(runs).enumerate() {
         let segments = std::mem::take(&mut track.playlist.segments);
         for (number, run) in runs {
             let Some((_, begin, span)) = kept.iter().find(|(n, ..)| n == number) else {
                 continue;
             };
+            let is_first_group = *number == first_kept_number;
             let run = &segments[run.clone()];
             let times = timed(run, *begin);
             let mut chosen: Vec<usize> = (0..run.len())
                 .filter(|&i| overlaps(&times[i], span))
                 .collect();
+            if streams[index] == Streams::Subtitles
+                && !subtitle_anchor
+                && is_first_group
+                && let Some(&first_idx) = chosen.first()
+                && first_idx > 0
+                && !run[first_idx - 1].gap
+            {
+                chosen.insert(0, first_idx - 1);
+            }
+            if is_first_group {
+                if let Some(&first_idx) = chosen.first() {
+                    track_starts_us[index] = times[first_idx].start;
+                } else {
+                    track_starts_us[index] = span.start;
+                }
+            }
             if chosen.is_empty() && media.contains(&index) {
                 let before = times.iter().rposition(|t| t.end <= span.start);
                 chosen.push(before.unwrap_or(0));
@@ -441,6 +510,7 @@ fn keep_clip(
     Ok(Clipping {
         clip,
         spans,
+        track_starts_us,
         extendable,
     })
 }
@@ -512,6 +582,33 @@ fn digest(tracks: &[&[Segment]], clip: Option<Clip>) -> String {
                 s.discontinuity,
             ));
         }
+    }
+    hex(&hasher.finalize())
+}
+
+/// 单条轨的分片摘要（与轨号无关），用于增量补轨时核对已落盘轨道的分片身份是否改变。
+fn track_digest(segments: &[Segment], clip: Option<Clip>) -> String {
+    let mut hasher = Sha256::new();
+    if let Some(clip) = clip {
+        let end = clip
+            .end
+            .map_or_else(|| "end".to_owned(), |end| micros(end).to_string());
+        hasher.update(format!("clip {} {end}\n", micros(clip.start)));
+    }
+    hasher.update(format!("segments {}\n", segments.len()));
+    for s in segments {
+        let init = s
+            .init
+            .as_ref()
+            .map(|i| Fingerprint::of_segment(&i.uri, i.byte_range).to_string())
+            .unwrap_or_default();
+        hasher.update(format!(
+            "{} {} {} {} {init}\n",
+            s.sequence,
+            Fingerprint::of_segment(&s.uri, s.byte_range),
+            s.duration_us,
+            s.discontinuity,
+        ));
     }
     hex(&hasher.finalize())
 }

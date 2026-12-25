@@ -6,9 +6,10 @@ use crate::chain::ffmpeg_path;
 use crate::clip::{self, check_clip};
 use crate::compare::Desc;
 use crate::ffi::Rescale;
+use crate::files::{ExternalInputs, open_external_audio, start_external};
 use crate::group::{add_unused, layout_of, open_group, primed, references_of};
 use crate::source::{Source, presented_us};
-use crate::subtitles::{self, Lane};
+use crate::subtitles::{self, GroupClip, Lane};
 use crate::timing::{MICROS, group_offset, wrap_shifts_us};
 use crate::write::Muxer;
 use crate::{
@@ -22,13 +23,34 @@ use crate::{
 ///
 /// 字幕轨（[`Streams::Subtitles`]）不经 FFmpeg 读，不参与组间的偏移；一组里可以没有字幕分片。各组的字幕按
 /// X-TIMESTAMP-MAP 对齐到这一组的画面（RFC 8216 3.5：cue 的媒体时刻为 MPEGTS + (cue − LOCAL)，没有映射时本地 0 即媒体
-/// 0，33 位回绕按本组起点展开），开始早于本组起点的从起点开始，起止换到 1 毫秒；跨分片重复的 cue 只留一条。丢掉的计入
-/// [`crate::StreamReport::discarded_cues`] 与 [`SubtitleCues::discarded_cues`]。简化：结束晚于本组画面结尾的 cue 不截短，
-/// 可能延续到下一组的开头、或把最后一组的字幕流拉得比画面长；要截时先读完一组得出结尾再生成它的字幕包。`subtitles` 定字幕
-/// 怎样进输出。
+/// 0，33 位回绕按本组起点展开），开始早于本组起点的从起点开始，起止换到 1 毫秒；跨分片重复的 cue 只留一条。未裁切时结束
+/// 晚于本组画面的 cue 保持原长，丢掉的计入 [`crate::StreamReport::discarded_cues`] 与 [`SubtitleCues::discarded_cues`]。
+/// `subtitles` 定字幕怎样进输出。
 pub fn remux(
     tracks: &[Track],
     groups: &[DiscontinuityGroup],
+    output: &Path,
+    container: Container,
+    subtitles: SubtitleMode,
+    control: &Control,
+) -> Result<Merged, Error> {
+    remux_with_external(
+        tracks,
+        groups,
+        ExternalInputs::default(),
+        output,
+        container,
+        subtitles,
+        control,
+    )
+}
+
+/// 同 [`remux`]，另支持导入本地外部音轨与外部文本字幕（与主视频共用同一裁切起点同步裁切，外部音轨排在 HLS 音视频轨之后，
+/// 外部字幕排在 HLS 字幕轨之后）。
+pub fn remux_with_external(
+    tracks: &[Track],
+    groups: &[DiscontinuityGroup],
+    external: ExternalInputs<'_>,
     output: &Path,
     container: Container,
     subtitles: SubtitleMode,
@@ -42,7 +64,9 @@ pub fn remux(
     let Some(path) = ffmpeg_path(output) else {
         return Err(Error::NonUtf8Path(output.to_path_buf()));
     };
-    let merged = write_groups(tracks, &groups, path, container, subtitles, control)?;
+    let merged = write_groups(
+        tracks, &groups, external, path, container, subtitles, control,
+    )?;
     sync(output)?;
     Ok(merged)
 }
@@ -112,50 +136,101 @@ fn judgeable<T>(result: Result<T, Error>) -> Result<Option<T>, Error> {
     }
 }
 
-/// 合并 HLS 的各组写到 `path`，写完回读核对每路流的包数。
+/// 合并 HLS 的各组（及可选的本地外部音轨与外部字幕）写到 `path`，写完回读核对每路流的包数。
 fn write_groups(
     tracks: &[Track],
     groups: &[Numbered<'_>],
+    external: ExternalInputs<'_>,
     path: &str,
     container: Container,
     mode: SubtitleMode,
     control: &Control,
 ) -> Result<Merged, Error> {
+    let external_audio = external.audio;
+    let external_subtitles = external.subtitles;
     let cancel = &control.cancel;
     let embed_subtitles = mode == SubtitleMode::Embed;
     let read_subtitles = mode != SubtitleMode::Omit;
     let streams: Vec<Streams> = tracks.iter().map(|t| t.streams.clone()).collect();
-    let first = open_group(&streams, groups[0], None, container, cancel)?;
-    let layout = layout_of(&first, tracks.len())?;
+    let hls_first = open_group(&streams, groups[0], None, container, cancel)?;
+    let mut ext_first = Vec::with_capacity(external_audio.len());
+    for (idx, ext) in external_audio.iter().enumerate() {
+        let (opened, _) = open_external_audio(ext, container, idx, cancel)?;
+        ext_first.push(opened);
+    }
+    let hls_layout = layout_of(&hls_first, tracks.len())?;
+    let total_media_tracks = tracks.len() + external_audio.len();
+    let mut combined_first = Vec::with_capacity(hls_first.len() + ext_first.len());
+    combined_first.extend(hls_first);
+    combined_first.extend(ext_first);
+    let mut combined_layout = hls_layout.clone();
+    for ext_open in &combined_first[combined_first.len() - external_audio.len()..] {
+        combined_layout.push(ext_open.selected.iter().map(|s| s.desc.clone()).collect());
+    }
     let mut unused = Vec::new();
-    add_unused(&mut unused, &first);
-    let labels: Vec<&Label> = tracks.iter().map(|t| &t.label).collect();
+    add_unused(&mut unused, &combined_first);
+    let mut labels: Vec<&Label> = tracks.iter().map(|t| &t.label).collect();
+    labels.extend(external_audio.iter().map(|e| &e.label));
     let subtitle_tracks: Vec<usize> = (0..tracks.len())
         .filter(|&t| read_subtitles && streams[t] == Streams::Subtitles)
         .collect();
-    let embedded = if embed_subtitles {
-        subtitle_tracks.len()
+    let mut subtitle_labels: Vec<Label> = if embed_subtitles {
+        subtitle_tracks
+            .iter()
+            .map(|&t| tracks[t].label.clone())
+            .chain(external_subtitles.iter().map(|s| s.label.clone()))
+            .collect()
     } else {
-        0
+        Vec::new()
     };
     let codec = subtitles::Codec::of(container);
     let mut muxer = Muxer::open(
         path,
         container,
         cancel,
-        &first,
-        &layout,
+        &combined_first,
+        &combined_layout,
         Some(&labels),
-        &subtitle_tracks[..embedded],
+        &subtitle_labels,
     )?;
-    let media_outputs: usize = layout.iter().map(Vec::len).sum();
+    subtitle_labels.clear();
+    let media_outputs: usize = combined_layout.iter().map(Vec::len).sum();
+    let hls_lane_count = subtitle_tracks.len();
     let mut lanes: Vec<Lane> = subtitle_tracks
         .iter()
         .enumerate()
         .map(|(n, &track)| Lane::new(track, embed_subtitles.then_some((media_outputs + n, codec))))
         .collect();
-    let mut sources = primed(first, &layout, &[])?;
-    let references = references_of(&sources, media_outputs);
+    if read_subtitles {
+        for (i, _) in external_subtitles.iter().enumerate() {
+            let n = hls_lane_count + i;
+            lanes.push(Lane::external(
+                Origin::Input(external_audio.len() + i),
+                embed_subtitles.then_some((media_outputs + n, codec)),
+            ));
+        }
+    }
+
+    let split_at = combined_first.len() - external_audio.len();
+    let ext_opened = combined_first.split_off(split_at);
+    let mut sources = primed(combined_first, &hls_layout, &[])?;
+    let hls_media_outputs: usize = hls_layout.iter().map(Vec::len).sum();
+    let references = references_of(&sources, hls_media_outputs);
+
+    // 打开外部音频源并按各自时间线归零
+    let mut ext_sources = Vec::with_capacity(ext_opened.len());
+    let mut out_offset = hls_media_outputs;
+    for (opened, descs) in ext_opened
+        .into_iter()
+        .zip(&combined_layout[tracks.len()..total_media_tracks])
+    {
+        let mut src = crate::group::source_with_offset(opened, out_offset, &[]);
+        start_external(&mut src)?;
+        out_offset += descs.len();
+        ext_sources.push(src);
+    }
+
+    let mut clip_start_us: i64 = 0;
     if let Some(clip) = control.clip {
         let wraps = wrap_shifts_us(&sources);
         let leading = clip::leading(&sources);
@@ -167,36 +242,71 @@ fn write_groups(
             source.prime()?;
         }
         let start_us = earliest_us(&sources, &wraps).ok_or_else(empty)?;
-        muxer.clip(clip, start_us - origin_us);
+        clip_start_us = start_us - origin_us;
+        muxer.clip(clip, clip_start_us);
+        // 外部音频按主视频在源时间线上的实际裁切起点同步裁切
+        let ext_start_us = external.timeline_offset_us.saturating_add(clip_start_us);
+        if ext_start_us > 0 {
+            let ext_clip = crate::Clip {
+                start: std::time::Duration::from_micros(u64::try_from(ext_start_us).unwrap_or(0)),
+                end: clip.end.map(|e| {
+                    let end_us = external
+                        .timeline_offset_us
+                        .saturating_add(crate::clip::micros(e));
+                    std::time::Duration::from_micros(u64::try_from(end_us).unwrap_or(0))
+                }),
+            };
+            for ext_src in &mut ext_sources {
+                let ext_origin = -ext_src.offset_us;
+                clip::start(
+                    std::slice::from_mut(ext_src),
+                    &[ext_origin],
+                    ext_clip,
+                    false,
+                )?;
+                ext_src.offset_us -= ext_start_us;
+            }
+        }
     }
+
+    if read_subtitles {
+        let ext_start_us = external.timeline_offset_us.saturating_add(clip_start_us);
+        let ext_end_us = control.clip.and_then(|c| c.end).map_or(i64::MAX, |e| {
+            external
+                .timeline_offset_us
+                .saturating_add(crate::clip::micros(e))
+        });
+        for (i, ext_sub) in external_subtitles.iter().enumerate() {
+            lanes[hls_lane_count + i].load_external(ext_sub, ext_start_us, ext_end_us)?;
+        }
+    }
+
     let (group, tracks0) = groups[0];
-    write_group(
-        &mut muxer,
-        group,
-        sources,
-        &mut lanes,
-        &tracks0.tracks,
-        &control.progress,
-    )?;
-    for &numbered in &groups[1..] {
-        let opened = open_group(&streams, numbered, Some(&layout), container, cancel)?;
+    let last_group = groups.len() == 1;
+    let mut group_ctx = GroupWriteCtx {
+        muxer: &mut muxer,
+        ext_sources: &mut ext_sources,
+        lanes: &mut lanes,
+        hls_media_outputs,
+        hls_lane_count,
+        timeline_offset_us: external.timeline_offset_us,
+        clip_start_us,
+        progress: &control.progress,
+    };
+    group_ctx.write(group, sources, last_group, &tracks0.tracks)?;
+    for (idx, &numbered) in groups[1..].iter().enumerate() {
+        let opened = open_group(&streams, numbered, Some(&hls_layout), container, cancel)?;
         add_unused(&mut unused, &opened);
-        let sources = primed(opened, &layout, &references)?;
-        write_group(
-            &mut muxer,
-            numbered.0,
-            sources,
-            &mut lanes,
-            &numbered.1.tracks,
-            &control.progress,
-        )?;
+        let sources = primed(opened, &hls_layout, &references)?;
+        let is_last = idx + 2 == groups.len();
+        group_ctx.write(numbered.0, sources, is_last, &numbered.1.tracks)?;
     }
     for lane in &lanes {
         if let Some((output, _)) = lane.output {
             muxer.set_discarded_cues(output, lane.aligned_discarded + lane.packet_discarded);
         }
     }
-    check_written(&muxer, &layout, groups[0].0)?;
+    check_written(&muxer, &combined_layout, groups[0].0)?;
     let end_us = muxer.clip_end_us();
     let report = muxer.finish_verified(path, cancel, unused)?;
     Ok(Merged {
@@ -211,46 +321,87 @@ fn write_groups(
     })
 }
 
-/// 写出一组（各输入已读到每路流的第一个包）：各输入按回绕对齐（见 [`wrap_shifts_us`]），再按全组共用的偏移平移时间戳，
-/// 字幕轨按同一偏移对齐（见 [`Lane::load_group`]），按 DTS 交错写出，写出前核对时间戳没有往前跳（见
-/// [`Source::check_jump`]）。
-fn write_group(
-    muxer: &mut Muxer,
-    group: usize,
-    mut sources: Vec<Source>,
-    lanes: &mut [Lane],
-    tracks: &[TrackSegments],
-    progress: &WriteProgress,
-) -> Result<(), Error> {
-    let wraps = wrap_shifts_us(&sources);
-    let (offset_us, reference_us) = offset_of(muxer, group, &sources, &wraps)?;
-    for (source, wrap_us) in sources.iter_mut().zip(wraps) {
-        source.offset_us = wrap_us + offset_us;
-    }
-    for lane in lanes.iter_mut() {
-        let clipped = muxer.clips_start(group);
-        lane.load_group(group, &tracks[lane.track], reference_us, offset_us, clipped)?;
-    }
-    // 全组已写出的最大 DTS，输出时间线上的微秒
-    let mut clock_us: Option<i64> = None;
-    // 各轨已报为写完的文件数（见 [`WriteProgress`]）
-    let mut written = vec![0u64; tracks.len()];
-    muxer.interleave(&mut sources, lanes, |source, packet, mapping, dts_us| {
-        source.check_jump(packet, mapping, dts_us, clock_us)?;
-        if let Some(segment) = source.segment() {
-            let track = source.at.index();
-            let done = u64::from(tracks[track].init.is_some()) + segment as u64;
-            progress.add(done.saturating_sub(written[track]));
-            written[track] = written[track].max(done);
+/// 逐组写出时的共享上下文。
+struct GroupWriteCtx<'a> {
+    muxer: &'a mut Muxer,
+    ext_sources: &'a mut Vec<Source>,
+    lanes: &'a mut [Lane],
+    hls_media_outputs: usize,
+    hls_lane_count: usize,
+    timeline_offset_us: i64,
+    clip_start_us: i64,
+    progress: &'a WriteProgress,
+}
+
+impl GroupWriteCtx<'_> {
+    /// 写出一组（各输入已读到每路流的第一个包）：各输入按回绕对齐（见 [`wrap_shifts_us`]），再按全组共用的偏移平移时间戳，
+    /// 字幕轨按同一偏移对齐（见 [`Lane::load_group`]），按 DTS 交错写出，写出前核对时间戳没有往前跳（见
+    /// [`Source::check_jump`]）。跨组外部音频与外部字幕同步按时钟交错写出，且不干扰后续 HLS 组的偏移。
+    fn write(
+        &mut self,
+        group: usize,
+        mut sources: Vec<Source>,
+        is_last_group: bool,
+        tracks: &[TrackSegments],
+    ) -> Result<(), Error> {
+        let wraps = wrap_shifts_us(&sources);
+        let (offset_us, reference_us) =
+            offset_of(self.muxer, group, &sources, &wraps, self.hls_media_outputs)?;
+        for (source, wrap_us) in sources.iter_mut().zip(wraps) {
+            source.offset_us = wrap_us + offset_us;
         }
-        clock_us = Some(clock_us.map_or(dts_us, |clock| clock.max(dts_us)));
+        let group_clip = if self.muxer.clips_start(group) {
+            GroupClip {
+                active: true,
+                timeline_offset_us: self.timeline_offset_us,
+                in_group_start_us: self.clip_start_us,
+            }
+        } else {
+            GroupClip::default()
+        };
+        for lane in self.lanes[..self.hls_lane_count].iter_mut() {
+            lane.load_group(
+                group,
+                &tracks[lane.track],
+                reference_us,
+                offset_us,
+                group_clip,
+            )?;
+        }
+        let hls_count = sources.len();
+        let mut all_sources = sources;
+        all_sources.append(self.ext_sources);
+        // 全组已写出的最大 DTS，输出时间线上的微秒
+        let mut clock_us: Option<i64> = None;
+        // 各轨已报为写完的文件数（见 [`WriteProgress`]）
+        let mut written = vec![0u64; tracks.len()];
+        let progress = self.progress;
+        self.muxer.interleave_bounded(
+            &mut all_sources,
+            if is_last_group { None } else { Some(hls_count) },
+            self.lanes,
+            self.hls_lane_count,
+            |source, packet, mapping, dts_us| {
+                if matches!(source.at, Origin::Track { .. }) {
+                    source.check_jump(packet, mapping, dts_us, clock_us)?;
+                    if let Some(segment) = source.segment() {
+                        let track = source.at.index();
+                        let done = u64::from(tracks[track].init.is_some()) + segment as u64;
+                        progress.add(done.saturating_sub(written[track]));
+                        written[track] = written[track].max(done);
+                    }
+                    clock_us = Some(clock_us.map_or(dts_us, |clock| clock.max(dts_us)));
+                }
+                Ok(())
+            },
+        )?;
+        *self.ext_sources = all_sources.split_off(hls_count);
+        for (track, done) in tracks.iter().zip(written) {
+            let files = track.segments.len() as u64 + u64::from(track.init.is_some());
+            progress.add(files - done);
+        }
         Ok(())
-    })?;
-    for (track, done) in tracks.iter().zip(written) {
-        let files = track.segments.len() as u64 + u64::from(track.init.is_some());
-        progress.add(files - done);
     }
-    Ok(())
 }
 
 /// 本组的时间偏移（见 [`group_offset`]）与全组最早的 PTS（输入时间线、已按回绕对齐，微秒），由各输出流本组的首个 DTS
@@ -263,6 +414,7 @@ fn offset_of(
     group: usize,
     sources: &[Source],
     wraps_us: &[i64],
+    hls_media_outputs: usize,
 ) -> Result<(i64, i64), Error> {
     let mut first_dts_us: Vec<Option<i64>> = vec![None; muxer.outputs()];
     for (source, &wrap_us) in sources.iter().zip(wraps_us) {
@@ -273,7 +425,10 @@ fn offset_of(
         }
     }
     let min_pts_us = earliest_us(sources, wraps_us).ok_or(Error::EmptyGroup { group })?;
-    let (ends_us, last_dts_us): (Vec<_>, Vec<_>) = muxer.written_until().into_iter().unzip();
+    let (ends_us, last_dts_us): (Vec<_>, Vec<_>) = muxer
+        .written_until(Some(hls_media_outputs))
+        .into_iter()
+        .unzip();
     let offset_us = group_offset(
         &ends_us,
         &last_dts_us,

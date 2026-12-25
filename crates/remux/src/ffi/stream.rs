@@ -71,12 +71,30 @@ impl<'a> Stream<'a> {
 
     /// 流的元数据里的语言（TS 为 PMT 的 ISO 639 描述符，MP4 为轨的语言）；没有时为 None。
     pub(crate) fn language(&self) -> Option<String> {
+        self.metadata_entry(c"language")
+    }
+
+    /// 流的元数据里的标题（Matroska 的 Name，MP4 的 handler/udta title）；没有时为 None。
+    pub(crate) fn title(&self) -> Option<String> {
+        self.metadata_entry(c"title")
+    }
+
+    /// 流标记了默认（AV_DISPOSITION_DEFAULT）。
+    pub(crate) fn is_default(&self) -> bool {
+        self.raw.disposition & sys::AV_DISPOSITION_DEFAULT != 0
+    }
+
+    /// 流标记了强制（AV_DISPOSITION_FORCED）。
+    pub(crate) fn is_forced(&self) -> bool {
+        self.raw.disposition & sys::AV_DISPOSITION_FORCED != 0
+    }
+
+    fn metadata_entry(&self, key: &CStr) -> Option<String> {
         // SAFETY: metadata 为空或归流所有的字典；av_dict_get 只读，返回的条目在字典不变期间有效，键与值为 NUL 结尾的
         // 字符串，此处复制出来。
         unsafe {
             let entry =
-                sys::av_dict_get(self.raw.metadata, c"language".as_ptr(), std::ptr::null(), 0)
-                    .as_ref()?;
+                sys::av_dict_get(self.raw.metadata, key.as_ptr(), std::ptr::null(), 0).as_ref()?;
             Some(CStr::from_ptr(entry.value).to_string_lossy().into_owned())
         }
     }

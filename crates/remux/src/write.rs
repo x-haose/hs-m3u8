@@ -77,7 +77,7 @@ struct Cut {
 
 impl Muxer {
     /// 以 `container` 的格式打开输出，按第 0 组（或各完整文件）`first`（各轨选中的流为 `layout`）建立音视频输出流，其后
-    /// 为 `subtitles` 里各轨（轨号）的字幕流，写上 `labels`（按轨号；合并完整文件时为 None，使用各流自带的语言）并写头。
+    /// 为 `subtitle_labels` 里各条字幕流的字幕流，写上 `labels`（按轨号；合并完整文件时按输入提供，None 时沿用各流自带标注）并写头。
     pub(crate) fn open(
         path: &str,
         container: Container,
@@ -85,13 +85,13 @@ impl Muxer {
         first: &[OpenTrack],
         layout: &[Vec<Desc>],
         labels: Option<&[&Label]>,
-        subtitles: &[usize],
+        subtitle_labels: &[Label],
     ) -> Result<Muxer, Error> {
         let mut file = OutputFile::open(path, container, cancel)
             .map_err(|failure| open_error(failure, path, cancel))?;
         add_streams(&mut file, container, first)?;
         let codec = subtitles::Codec::of(container);
-        for _ in subtitles {
+        for _ in subtitle_labels {
             let out = file.add_stream().map_err(Error::Mux)?;
             set_subtitle_parameters(&mut file, out, codec);
             file.set_time_base(out, SUBTITLE_TIME_BASE);
@@ -104,9 +104,9 @@ impl Muxer {
                 descs.iter().map(move |desc| {
                     let mut label = desc.label.clone();
                     if let Some(labels) = labels
+                        && let Some(declared) = labels.get(track)
                         && !audio_seen
                     {
-                        let declared = labels[track];
                         label.language = declared.language.clone().or(label.language);
                         label.name = declared.name.clone().or(label.name);
                         label.default |= declared.default;
@@ -116,16 +116,12 @@ impl Muxer {
                     label
                 })
             })
-            .chain(
-                subtitles
-                    .iter()
-                    .map(|&track| labels.expect("字幕轨必有标注")[track].clone()),
-            )
+            .chain(subtitle_labels.iter().cloned())
             .collect();
         label_streams(&mut file, container, &outputs);
         write_header(&mut file, container)?;
         let media_outputs: usize = layout.iter().map(Vec::len).sum();
-        for n in 0..subtitles.len() {
+        for n in 0..subtitle_labels.len() {
             let tb = file
                 .stream(media_outputs + n)
                 .expect("输出流已创建")
@@ -135,13 +131,14 @@ impl Muxer {
                 "链接的 FFmpeg 的 matroska 与 mov 封装器沿用字幕流设的时间基"
             );
         }
-        let shapes = layout
-            .iter()
-            .flatten()
-            .map(|desc| desc.shape)
-            .chain(subtitles.iter().map(|_| Shape::Subtitle {
-                codec: codec.name(),
-            }));
+        let shapes =
+            layout
+                .iter()
+                .flatten()
+                .map(|desc| desc.shape)
+                .chain(subtitle_labels.iter().map(|_| Shape::Subtitle {
+                    codec: codec.name(),
+                }));
         let outs: Vec<OutStream> = shapes
             .enumerate()
             .map(|(out, shape)| OutStream {
@@ -197,13 +194,21 @@ impl Muxer {
     }
 
     /// 各路输出流已写出部分的最晚结束时刻与上一个包的 DTS，输出时间线上的微秒；还没写出时、字幕流（不参与组间的偏移，
-    /// 字幕跟着画面走）为 None。
-    pub(crate) fn written_until(&self) -> Vec<(Option<i64>, Option<i64>)> {
+    /// 字幕跟着画面走）为 None。`only_first` 为 `Some(n)` 时忽略超出前 `n` 路的输出流（排除跨组外部音频流对 HLS 组间偏移的干扰）。
+    pub(crate) fn written_until(
+        &self,
+        only_first: Option<usize>,
+    ) -> Vec<(Option<i64>, Option<i64>)> {
+        let limit = only_first.unwrap_or(self.outs.len());
         self.outs
             .iter()
-            .map(|o| match o.shape.kind() {
-                StreamKind::Subtitle => (None, None),
-                _ => (o.end_us, o.last_dts_us),
+            .enumerate()
+            .map(|(idx, o)| {
+                if idx >= limit || o.shape.kind() == StreamKind::Subtitle {
+                    (None, None)
+                } else {
+                    (o.end_us, o.last_dts_us)
+                }
             })
             .collect()
     }
@@ -226,9 +231,24 @@ impl Muxer {
         &mut self,
         sources: &mut [Source],
         lanes: &mut [Lane],
+        before: impl FnMut(&mut Source, &Packet, Mapping, i64) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        self.interleave_bounded(sources, None, lanes, lanes.len(), before)
+    }
+
+    /// 同 [`Muxer::interleave`]，当 `primary_count` 为 `Some(n)` 时，只交错写出直到前 `n` 个主输入全部读完（或到终点），
+    /// 保留后续跨组外部输入的剩余包留待下一组继续交错；`primary_lanes` 之前的字幕轨在本组结束时排空，之后的外部字幕轨
+    /// 仅写出起点不晚于本组主输出最晚时刻的包，剩余留待后续组按时钟交错写出。
+    pub(crate) fn interleave_bounded(
+        &mut self,
+        sources: &mut [Source],
+        primary_count: Option<usize>,
+        lanes: &mut [Lane],
+        primary_lanes: usize,
         mut before: impl FnMut(&mut Source, &Packet, Mapping, i64) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let end_us = self.clip_end_us();
+        let primary_limit = primary_count.unwrap_or(sources.len());
         // 各输入里还没到终点的输出流：同一文件里各路流的包先后交错，都到了才停
         let mut open: Vec<usize> = sources
             .iter()
@@ -242,6 +262,43 @@ impl Muxer {
                 {
                     source.queue.push_back(item);
                 }
+            }
+            if primary_count.is_some()
+                && sources[..primary_limit]
+                    .iter()
+                    .all(|s| s.front_dts_us().is_none())
+            {
+                let primary_end_us = sources[..primary_limit]
+                    .iter()
+                    .flat_map(|s| s.map.iter().flatten().map(|m| m.output))
+                    .filter_map(|o| self.outs[o].end_us)
+                    .max()
+                    .unwrap_or(0);
+                // 本组主输入已全部读完：排空本组 HLS 字幕轨，外部字幕仅写出起点不超过本组结束时刻的包
+                while let Some((l, _)) = lanes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, lane)| lane.output.is_some())
+                    .filter_map(|(l, lane)| {
+                        let us = lane.front_us()?;
+                        (l < primary_lanes || us <= primary_end_us).then_some((l, us))
+                    })
+                    .min_by_key(|&(_, us)| us)
+                {
+                    let lane = &mut lanes[l];
+                    let mut packet = lane
+                        .queue
+                        .pop_front()
+                        .expect("front_us 只指向有待写包的通道");
+                    let (output, _) = lane.output.expect("只挑封进输出的通道");
+                    let at = lane.at();
+                    let left = (end_us - packet.start_us) / subtitles::TICK_US * subtitles::TICK_US;
+                    packet.duration_us = packet.duration_us.min(left);
+                    if packet.duration_us > 0 {
+                        self.write_subtitle(packet, output, at)?;
+                    }
+                }
+                break;
             }
             let next = sources
                 .iter()
@@ -286,7 +343,10 @@ impl Muxer {
             let (at, offset_us) = (source.at, source.offset_us);
             self.write_packet(packet, mapping, at, offset_us)?;
         }
-        self.add_dropped(sources);
+        self.add_dropped(&sources[..primary_limit]);
+        if primary_count.is_none() {
+            self.add_dropped(&sources[primary_limit..]);
+        }
         Ok(())
     }
 

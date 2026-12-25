@@ -1,5 +1,53 @@
 //! WebVTT cue 正文里的标签与字符引用（W3C WebVTT 4.2.2）换成 SRT 的写法或纯文字。
 
+/// 把纯文本转义为合法的 WebVTT `Cue.text` 写法，避免其中的 `<`、`>`、`&` 被后续标签解析吞掉。
+pub fn escape_plain_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// 把 SRT / SubRip 正文转为合法的 WebVTT `Cue.text` 写法：仅放行 `<b>`/`</b>`/`<i>`/`</i>`/`<u>`/`</u>` 样式标签，
+/// 其余字面 `<`、`>` 与 `&` 一律转义，防止 `Price < $10`、`<3` 等台词被误当标签吞掉。
+pub fn escape_srt_markup(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(['<', '>', '&']) {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        if let Some(after) = rest.strip_prefix('<') {
+            let tag = [
+                "b>", "/b>", "B>", "/B>", "i>", "/i>", "I>", "/I>", "u>", "/u>", "U>", "/U>",
+            ]
+            .iter()
+            .find(|&&t| after.starts_with(t));
+            if let Some(&matched) = tag {
+                out.push('<');
+                out.push_str(&matched.to_ascii_lowercase());
+                rest = &after[matched.len()..];
+            } else {
+                out.push_str("&lt;");
+                rest = after;
+            }
+        } else if let Some(after) = rest.strip_prefix('>') {
+            out.push_str("&gt;");
+            rest = after;
+        } else {
+            out.push_str("&amp;");
+            rest = &rest[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// 换成 SRT 正文：粗体、斜体、下划线保留为 `<b>`、`<i>`、`<u>`（SRT 播放器普遍认得），其余标签（类、说话人、语言、注音、
 /// 时间戳）去掉、保留其中的文字；字符引用换成字符。
 pub fn srt_text(text: &str) -> String {

@@ -180,6 +180,9 @@ pub enum Error {
     /// 放不进输出与读写文件出错
     #[error("合并失败：{0}")]
     Remux(Box<hs_m3u8_remux::Error>),
+    /// 已有成品文件的内容摘要与调用方给出的预期摘要不一致：同名文件已被替换或改动，拒绝复用
+    #[error("已有成品文件 {} 的内容与预期校验摘要不符，拒绝复用", .path.display())]
+    BaseFileMismatch { path: PathBuf },
     /// 写输出失败后收拾本次写出的、或任务开头收拾上次写输出留下的，没能做完：`failure` 为失败的原因（后者为
     /// [`Error::OutputOccupied`]：上次没能放回的旧输出，原处是别的东西或已没有记录），`leftovers` 为留下的东西（至少
     /// 一项）

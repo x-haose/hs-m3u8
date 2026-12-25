@@ -149,7 +149,7 @@ impl Fetcher {
         cancel: &CancellationToken,
     ) -> Self {
         let subtitles = dir
-            .record()
+            .target_record()
             .streams()
             .iter()
             .map(|s| *s == Streams::Subtitles)

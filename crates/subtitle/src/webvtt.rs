@@ -46,6 +46,8 @@ pub enum Error {
     NotUtf8,
     #[error("不是 WebVTT：第一行应以 WEBVTT 开头")]
     NotWebVtt,
+    #[error("不是 SRT 字幕")]
+    NotSrt,
     /// 只记原因，不带原文
     #[error("X-TIMESTAMP-MAP 无法解析：{0}")]
     TimestampMap(&'static str),
