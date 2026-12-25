@@ -57,11 +57,7 @@ fn check(path: &Path, out: &OutputOptions) -> Result<()> {
             return Err(invalid("元数据路径与任务目录或输出冲突"));
         }
     }
-    let sub_stem_source = if out.subtitles.files.is_some() {
-        file
-    } else {
-        subtitles
-    };
+    let sub_stem_source = subtitles.or_else(|| out.subtitles.files.and(file));
     if let Some(base) = sub_stem_source {
         let base = physical(base)?;
         if base.parent() == path.parent()

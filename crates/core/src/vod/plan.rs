@@ -469,36 +469,36 @@ fn keep_clip(
             duration: Duration::from_micros(at),
         });
     }
-    let mut track_starts_us = vec![0u64; tracks.len()];
+    let first_kept_number = kept[0].0;
+    let mut track_starts_us = vec![spans[0].start; tracks.len()];
     for (index, (track, runs)) in tracks.iter_mut().zip(runs).enumerate() {
         let segments = std::mem::take(&mut track.playlist.segments);
-        let mut first_sub_run = true;
         for (number, run) in runs {
             let Some((_, begin, span)) = kept.iter().find(|(n, ..)| n == number) else {
                 continue;
             };
+            let is_first_group = *number == first_kept_number;
             let run = &segments[run.clone()];
             let times = timed(run, *begin);
             let mut chosen: Vec<usize> = (0..run.len())
                 .filter(|&i| overlaps(&times[i], span))
                 .collect();
             if streams[index] == Streams::Subtitles
-                && !(subtitle_anchor && index == media[0])
-                && first_sub_run
+                && !subtitle_anchor
+                && is_first_group
                 && let Some(&first_idx) = chosen.first()
                 && first_idx > 0
                 && !run[first_idx - 1].gap
             {
                 chosen.insert(0, first_idx - 1);
             }
-            if first_sub_run {
+            if is_first_group {
                 if let Some(&first_idx) = chosen.first() {
                     track_starts_us[index] = times[first_idx].start;
                 } else {
                     track_starts_us[index] = span.start;
                 }
             }
-            first_sub_run = false;
             if chosen.is_empty() && media.contains(&index) {
                 let before = times.iter().rposition(|t| t.end <= span.start);
                 chosen.push(before.unwrap_or(0));

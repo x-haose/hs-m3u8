@@ -798,7 +798,7 @@ async fn supplement_and_append_edge_guards() {
     bad_source.rules =
         hs_m3u8_core::TrackRules::parse(Some("duration>=1"), None, None, None).unwrap();
     let bad_rule_req = SupplementRequest::new(
-        ExistingFile::new(base_path),
+        ExistingFile::new(base_path.clone()),
         Some(bad_source),
         OutputOptions::new(Target::File(MergedFile {
             path: dir.join("never.mkv"),
@@ -809,4 +809,67 @@ async fn supplement_and_append_edge_guards() {
         engine().supplement_file(bad_rule_req),
         Err(Error::InvalidInput(_))
     ));
+
+    // 6. 纯本地补轨在保留或遗留白名单 supplement/ 临时文件后可正常重试与清理，
+    //    但 supplement/ 内混入非白名单用户文件时必须报 NotEmpty 且保护该文件
+    let retry_work = dir.join("local_retry.hsdl");
+    let sup_dir = retry_work.join("supplement");
+    std::fs::create_dir_all(&sup_dir).unwrap();
+    std::fs::write(sup_dir.join("ext_sub_0.vtt"), "WEBVTT\n").unwrap();
+    let retry_srt = dir.join("retry.srt");
+    std::fs::write(&retry_srt, "1\n00:00:00,200 --> 00:00:01,500\n重试成功\n").unwrap();
+    let mut retry_out = OutputOptions::new(Target::File(MergedFile {
+        path: dir.join("retried.mkv"),
+        container: Container::Matroska,
+    }));
+    retry_out.work_dir = Some(retry_work.clone());
+    let mut retry_req =
+        SupplementRequest::new(ExistingFile::new(base_path.clone()), None, retry_out);
+    retry_req.external_subtitles = vec![ExternalSubtitle {
+        path: retry_srt.clone(),
+        label: Label::default(),
+        offset_us: 0,
+    }];
+    let retried = engine()
+        .supplement_file(retry_req)
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert!(retried.merged.is_some());
+    assert!(!retry_work.exists(), "重试完成后临时工作目录应被自动清理");
+
+    let dirty_work = dir.join("local_dirty.hsdl");
+    let dirty_sup = dirty_work.join("supplement");
+    std::fs::create_dir_all(&dirty_sup).unwrap();
+    let keep_me = dirty_sup.join("user_notes.txt");
+    std::fs::write(&keep_me, "keep me").unwrap();
+    let mut dirty_out = OutputOptions::new(Target::File(MergedFile {
+        path: dir.join("dirty.mkv"),
+        container: Container::Matroska,
+    }));
+    dirty_out.work_dir = Some(dirty_work);
+    let mut dirty_req = SupplementRequest::new(ExistingFile::new(base_path), None, dirty_out);
+    dirty_req.external_subtitles = vec![ExternalSubtitle {
+        path: retry_srt,
+        label: Label::default(),
+        offset_us: 0,
+    }];
+    let dirty_err = engine()
+        .supplement_file(dirty_req)
+        .unwrap()
+        .wait()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            dirty_err,
+            Error::WorkDir {
+                problem: WorkDirProblem::NotEmpty,
+                ..
+            }
+        ),
+        "{dirty_err:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&keep_me).unwrap(), "keep me");
 }

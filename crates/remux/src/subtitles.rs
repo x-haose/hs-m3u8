@@ -114,18 +114,22 @@ impl Lane {
 
     /// 读第 `group` 组这条轨的分片 `segments`（可以没有），换到输出时间线并排进队列。`reference_us` 为本组各输入里最早的
     /// 呈现时刻（输入时间线，已按回绕对齐），`offset_us` 为本组的偏移：输出时间线上本组从 `reference_us + offset_us`
-    /// 开始。`clipped` 为本组从只要的一段的开头起：之前的 cue 不计入丢掉的。
+    /// 开始。`clip_start_us` 为本组从只要的一段的开头起被裁掉的前段长度（微秒，未裁切时为 0）：大于 0 时起点前的 cue
+    /// 不计入丢掉的，且高 PTS 判定先扣除 `clip_start_us`，避免普通点播裁切误触发相对时间回退。
     pub(crate) fn load_group(
         &mut self,
         group: usize,
         segments: &TrackSegments,
         reference_us: i64,
         offset_us: i64,
-        clipped: bool,
+        clip_start_us: i64,
     ) -> Result<(), Error> {
         self.group = group;
         let at = self.at();
+        let clipped = clip_start_us > 0;
         let start_us = reference_us + offset_us;
+        let unclipped_reference_us = reference_us.saturating_sub(clip_start_us);
+        let relative_base_us = start_us.saturating_sub(clip_start_us);
         let mut parsed_segments = Vec::with_capacity(segments.segments.len());
         let mut any_map = false;
         let mut total_cues = 0usize;
@@ -161,16 +165,20 @@ impl Lane {
         }
 
         // 高 PTS 直播源的 WebVTT 常漏写 X-TIMESTAMP-MAP：若全组均无 map 且按原规则全员落在起点前，
-        // 按相对时间（分片独立从 0 计时或组内连续相对时间）对齐到 start_us。
-        if !any_map && total_cues > 0 && cues.is_empty() && reference_us >= HIGH_PTS_THRESHOLD_US {
+        // 按相对时间（分片独立从 0 计时或组内连续相对时间）对齐到未裁切前的组起点。
+        if !any_map
+            && total_cues > 0
+            && cues.is_empty()
+            && unclipped_reference_us >= HIGH_PTS_THRESHOLD_US
+        {
             let per_segment = is_per_segment_relative(&parsed_segments);
             let mut seg_offset_us: i64 = 0;
             discarded_here = 0;
             for (duration_us, parsed) in &parsed_segments {
                 let shift = if per_segment {
-                    start_us.saturating_add(seg_offset_us)
+                    relative_base_us.saturating_add(seg_offset_us)
                 } else {
-                    start_us
+                    relative_base_us
                 };
                 for cue in &parsed.cues {
                     match shift_cue(cue.clone(), shift, start_us) {
@@ -188,7 +196,7 @@ impl Lane {
             discarded_here = 0;
             let mut seg_offset_us: i64 = 0;
             for (duration_us, parsed) in &parsed_segments {
-                let shift = start_us.saturating_add(seg_offset_us);
+                let shift = relative_base_us.saturating_add(seg_offset_us);
                 for cue in &parsed.cues {
                     match shift_cue(cue.clone(), shift, start_us) {
                         Some(cue) => cues.push(cue),
@@ -404,16 +412,7 @@ pub fn align_subtitles_from(
         .map(|t| track_starts_us.get(t).copied().unwrap_or(0))
         .collect();
     for (group_index, tracks) in groups.iter().enumerate() {
-        let group_duration_us: i64 = tracks
-            .iter()
-            .map(|t| {
-                t.segments
-                    .iter()
-                    .map(|s| i64::try_from(s.duration_us).unwrap_or(i64::MAX))
-                    .fold(0i64, i64::saturating_add)
-            })
-            .max()
-            .unwrap_or(0);
+        let mut group_end_us = 0i64;
         for (track_index, segments) in tracks.iter().enumerate() {
             let at = Origin::Track {
                 group: group_index,
@@ -423,9 +422,15 @@ pub fn align_subtitles_from(
             let (reference_us, base_us) =
                 first_group_reference(segments, at, group_index == 0, cursor_us)?;
             let offset_us = base_us.saturating_sub(reference_us);
-            lanes[track_index].load_group(group_index, segments, reference_us, offset_us, false)?;
-            track_cursors[track_index] = cursor_us.saturating_add(group_duration_us);
+            lanes[track_index].load_group(group_index, segments, reference_us, offset_us, 0)?;
+            let track_dur_us = segments
+                .segments
+                .iter()
+                .map(|s| i64::try_from(s.duration_us).unwrap_or(i64::MAX))
+                .fold(0i64, i64::saturating_add);
+            group_end_us = group_end_us.max(cursor_us.saturating_add(track_dur_us));
         }
+        track_cursors.fill(group_end_us);
     }
     let mut out = Vec::with_capacity(track_count);
     for lane in lanes {
@@ -479,12 +484,12 @@ fn first_group_reference(
         return Ok((reference, timeline_start_us));
     }
     if !origins.is_empty() {
-        let all_zero_origin = origins.iter().all(|&o| o == 0);
+        let constant_origin = origins.iter().all(|&o| o == reference);
         let first_dur = segments
             .segments
             .first()
             .map_or(0, |s| i64::try_from(s.duration_us).unwrap_or(i64::MAX));
-        let looks_global = all_zero_origin
+        let looks_global = constant_origin
             && (min_start_us >= timeline_start_us
                 || max_end_us > first_dur.saturating_add(2_000_000));
         return Ok((reference, if looks_global { 0 } else { timeline_start_us }));
@@ -667,8 +672,7 @@ mod tests {
         };
         let high_pts = 36_000_000_000i64;
         let mut lane = Lane::new(1, None);
-        lane.load_group(0, &segs, high_pts, -high_pts, false)
-            .unwrap();
+        lane.load_group(0, &segs, high_pts, -high_pts, 0).unwrap();
         let got: Vec<(i64, i64, String)> = lane
             .into_cues(i64::MAX)
             .into_iter()
@@ -703,7 +707,7 @@ mod tests {
         };
         let mut lane_reset = Lane::new(1, None);
         lane_reset
-            .load_group(0, &reset_segs, high_pts, -high_pts, false)
+            .load_group(0, &reset_segs, high_pts, -high_pts, 0)
             .unwrap();
         let got_reset: Vec<(i64, i64, String)> = lane_reset
             .into_cues(i64::MAX)
@@ -739,8 +743,151 @@ mod tests {
             gaps: Vec::new(),
         };
         let mut lane_dup = Lane::new(1, None);
-        lane_dup.load_group(0, &dup_segs, 0, 0, false).unwrap();
+        lane_dup.load_group(0, &dup_segs, 0, 0, 0).unwrap();
         assert_eq!(lane_dup.into_cues(i64::MAX).len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 复核回归：普通点播 PTS=0 经 --clip 15:35 不得因 reference_us >= 10s 复活已裁掉的台词；
+    /// 固定非零 X-TIMESTAMP-MAP 的全局时间线字幕在 clip 下不重复叠加偏移；
+    /// 多组多字幕轨首片起点不同时在第 1 组严格对齐无漂移。
+    #[test]
+    fn clip_and_multi_group_subtitle_alignment_regressions() {
+        let dir = std::env::temp_dir().join("hs_m3u8_remux_clip_sub_regressions");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. 普通点播无 map：起点从 0 裁到 15s，12.5..14.5s 台词已被裁掉，不得触发高 PTS 回退而复活
+        let pre = dir.join("pre_clip.vtt");
+        std::fs::write(&pre, "WEBVTT\n\n00:12.500 --> 00:14.500\n已裁掉\n").unwrap();
+        let pre_segs = TrackSegments {
+            init: None,
+            segments: vec![crate::Segment {
+                path: pre,
+                duration_us: 5_000_000,
+            }],
+            gaps: Vec::new(),
+        };
+        let clip_start = 15_000_000i64;
+        let mut clipped_lane = Lane::new(1, None);
+        clipped_lane
+            .load_group(0, &pre_segs, clip_start, -clip_start, clip_start)
+            .unwrap();
+        assert!(
+            clipped_lane.into_cues(i64::MAX).is_empty(),
+            "普通点播裁切后不得复活起点前的台词"
+        );
+
+        // 2. 固定非零 X-TIMESTAMP-MAP（MPEGTS:126000 = 1.4s）全局时间线，在 clip 4..8s 下不重复加 4s
+        let m0 = dir.join("map_fixed.vtt");
+        std::fs::write(
+            &m0,
+            "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:126000,LOCAL:00:00:00.000\n\n\
+             00:04.500 --> 00:05.500\n精准对齐\n",
+        )
+        .unwrap();
+        let fixed_groups = vec![vec![TrackSegments {
+            init: None,
+            segments: vec![crate::Segment {
+                path: m0,
+                duration_us: 4_000_000,
+            }],
+            gaps: Vec::new(),
+        }]];
+        let aligned_fixed = align_subtitles_from(
+            &fixed_groups,
+            &[4_000_000],
+            Some(Clip {
+                start: std::time::Duration::from_secs(4),
+                end: Some(std::time::Duration::from_secs(8)),
+            }),
+        )
+        .unwrap();
+        let got_fixed: Vec<(i64, i64, String)> = aligned_fixed[0]
+            .cues
+            .iter()
+            .map(|c| (c.start_us / 1000, c.end_us / 1000, c.text.clone()))
+            .collect();
+        assert_eq!(got_fixed, [(500, 1500, "精准对齐".to_owned())]);
+
+        // 3. 多组多字幕轨：第 0 组轨 0 从 2s 起共 4s（止于 6s），轨 1 从 4s 起共 2s（也止于 6s）；
+        //    第 1 组两条轨应统一从 6s 起算，不得因轨 0 长度把轨 1 推到 8s
+        let g0_t0 = dir.join("g0_t0.vtt");
+        let g0_t1 = dir.join("g0_t1.vtt");
+        let g1_t0 = dir.join("g1_t0.vtt");
+        let g1_t1 = dir.join("g1_t1.vtt");
+        std::fs::write(&g0_t0, "WEBVTT\n\n00:04.200 --> 00:05.000\n组0轨0\n").unwrap();
+        std::fs::write(&g0_t1, "WEBVTT\n\n00:04.200 --> 00:05.000\n组0轨1\n").unwrap();
+        std::fs::write(
+            &g1_t0,
+            "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:0,LOCAL:00:00:00.000\n\n00:00.500 --> 00:01.500\n组1轨0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &g1_t1,
+            "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:0,LOCAL:00:00:00.000\n\n00:00.500 --> 00:01.500\n组1轨1\n",
+        )
+        .unwrap();
+        let multi_groups = vec![
+            vec![
+                TrackSegments {
+                    init: None,
+                    segments: vec![crate::Segment {
+                        path: g0_t0,
+                        duration_us: 4_000_000,
+                    }],
+                    gaps: Vec::new(),
+                },
+                TrackSegments {
+                    init: None,
+                    segments: vec![crate::Segment {
+                        path: g0_t1,
+                        duration_us: 2_000_000,
+                    }],
+                    gaps: Vec::new(),
+                },
+            ],
+            vec![
+                TrackSegments {
+                    init: None,
+                    segments: vec![crate::Segment {
+                        path: g1_t0,
+                        duration_us: 2_000_000,
+                    }],
+                    gaps: Vec::new(),
+                },
+                TrackSegments {
+                    init: None,
+                    segments: vec![crate::Segment {
+                        path: g1_t1,
+                        duration_us: 2_000_000,
+                    }],
+                    gaps: Vec::new(),
+                },
+            ],
+        ];
+        let aligned_multi = align_subtitles_from(
+            &multi_groups,
+            &[2_000_000, 4_000_000],
+            Some(Clip {
+                start: std::time::Duration::from_secs(4),
+                end: Some(std::time::Duration::from_secs(8)),
+            }),
+        )
+        .unwrap();
+        let times_t0: Vec<(i64, i64)> = aligned_multi[0]
+            .cues
+            .iter()
+            .map(|c| (c.start_us / 1000, c.end_us / 1000))
+            .collect();
+        let times_t1: Vec<(i64, i64)> = aligned_multi[1]
+            .cues
+            .iter()
+            .map(|c| (c.start_us / 1000, c.end_us / 1000))
+            .collect();
+        assert_eq!(times_t0, [(200, 1000), (2500, 3500)]);
+        assert_eq!(times_t1, [(200, 1000), (2500, 3500)]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

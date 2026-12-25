@@ -103,7 +103,7 @@ fn remove_supplement(dir: &Path, kept: &mut Vec<PathBuf>) -> Result<(), Error> {
     Ok(())
 }
 
-fn is_supplement_temp_name(name: &str) -> bool {
+pub(super) fn is_supplement_temp_name(name: &str) -> bool {
     let name = name.strip_suffix(".part").unwrap_or(name);
     let check = |prefix: &str, suffix: &str| {
         name.strip_prefix(prefix)

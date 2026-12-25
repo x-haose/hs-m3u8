@@ -201,7 +201,7 @@ impl WorkDir {
             let has_outputs =
                 entries::kind_of(&root.join(outputs::OUTPUTS_FILE))?.is_some_and(|k| k.is_file());
             if !has_job && !has_outputs {
-                ensure_empty(&root)?;
+                ensure_empty_local_supplement(&root)?;
             }
             acquire(&root).map(Some)
         })
@@ -371,8 +371,12 @@ impl LocalWorkDir {
     }
 }
 
-/// 校验纯本地补轨工作目录不含非本库文件（允许锁文件、`.part`、残留 `outputs.json` 与本库 `supplement/`）。
+/// 校验纯本地补轨工作目录不含非本库文件（允许锁文件、`.part`、残留 `outputs.json` 与仅含白名单临时文件的 `supplement/`）。
 fn ensure_empty_local_supplement(root: &Path) -> Result<(), Error> {
+    let not_empty = || Error::WorkDir {
+        path: root.to_path_buf(),
+        problem: WorkDirProblem::NotEmpty,
+    };
     for entry in entries::list(root)? {
         if entry.is_system_file() {
             continue;
@@ -381,11 +385,24 @@ fn ensure_empty_local_supplement(root: &Path) -> Result<(), Error> {
         let partial = name.ends_with(".part") && entry.kind.is_file();
         let outputs = name == outputs::OUTPUTS_FILE && entry.kind.is_file();
         let sup_dir = name == SUPPLEMENT_DIR && entry.kind.is_dir();
-        if name != LOCK_FILE && !partial && !outputs && !sup_dir {
-            return Err(Error::WorkDir {
-                path: root.to_path_buf(),
-                problem: WorkDirProblem::NotEmpty,
-            });
+        if sup_dir {
+            for sub in entries::list(&entry.path)? {
+                if sub.is_system_file() {
+                    continue;
+                }
+                let ours = sub.kind.is_file()
+                    && sub
+                        .name
+                        .to_str()
+                        .is_some_and(removal::is_supplement_temp_name);
+                if !ours {
+                    return Err(not_empty());
+                }
+            }
+            continue;
+        }
+        if name != LOCK_FILE && !partial && !outputs {
+            return Err(not_empty());
         }
     }
     Ok(())

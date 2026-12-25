@@ -289,6 +289,7 @@ fn write_groups(
         lanes: &mut lanes,
         hls_media_outputs,
         hls_lane_count,
+        clip_start_us,
         progress: &control.progress,
     };
     group_ctx.write(group, sources, last_group, &tracks0.tracks)?;
@@ -326,6 +327,7 @@ struct GroupWriteCtx<'a> {
     lanes: &'a mut [Lane],
     hls_media_outputs: usize,
     hls_lane_count: usize,
+    clip_start_us: i64,
     progress: &'a WriteProgress,
 }
 
@@ -346,9 +348,19 @@ impl GroupWriteCtx<'_> {
         for (source, wrap_us) in sources.iter_mut().zip(wraps) {
             source.offset_us = wrap_us + offset_us;
         }
+        let group_clip_start_us = if self.muxer.clips_start(group) {
+            self.clip_start_us
+        } else {
+            0
+        };
         for lane in self.lanes[..self.hls_lane_count].iter_mut() {
-            let clipped = self.muxer.clips_start(group);
-            lane.load_group(group, &tracks[lane.track], reference_us, offset_us, clipped)?;
+            lane.load_group(
+                group,
+                &tracks[lane.track],
+                reference_us,
+                offset_us,
+                group_clip_start_us,
+            )?;
         }
         let hls_count = sources.len();
         let mut all_sources = sources;

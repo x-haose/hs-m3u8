@@ -254,22 +254,47 @@ async fn verify_completed(
         !missing
     });
     let (tracks, changed) = (plan.tracks.len(), dir.source_change().is_some());
-    // 按轨增量补下且来源未变时，仅对计划分片已全部在盘的复用轨道跳过重新联网核对（保证完整视频零请求，
-    // 而中断半完成的复用轨道仍须核对以防同地址内容变更被混拼）
-    let groups: Vec<Group> = if !changed && !damaged {
-        let complete_reused: Vec<bool> = (0..tracks)
+    // 按轨增量补下且来源未变时，仅对计划分片已全部在盘（且非符号链接）的复用轨道跳过重新联网核对
+    // （保证完整视频零请求，而中断半完成的复用轨道仍须核对以防同地址内容变更被混拼）
+    let reused_flags: Vec<bool> = (0..tracks).map(|t| dir.is_reused_track(t)).collect();
+    let reused_paths: Vec<Vec<std::path::PathBuf>> = if !changed && !damaged {
+        (0..tracks)
             .map(|t| {
-                dir.is_reused_track(t) && names[t].iter().all(|n| layout.segment(t, n).is_file())
+                if reused_flags[t] {
+                    names[t].iter().map(|n| layout.segment(t, n)).collect()
+                } else {
+                    Vec::new()
+                }
             })
-            .collect();
-        groups
-            .into_iter()
-            .filter(|g| !complete_reused[g.track])
             .collect()
     } else {
-        groups
+        Vec::new()
     };
-    let Some(picked) = blocking(move || to_verify(groups, tracks, changed || damaged)).await??
+    let Some(picked) = blocking(move || -> Result<Option<Vec<Group>>, Error> {
+        let groups = if !changed && !damaged {
+            let mut complete_reused = vec![false; tracks];
+            for t in 0..tracks {
+                if reused_flags[t] {
+                    let mut all_ok = true;
+                    for path in &reused_paths[t] {
+                        if workdir::completed_len(path)?.is_none() {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                    complete_reused[t] = all_ok;
+                }
+            }
+            groups
+                .into_iter()
+                .filter(|g| !complete_reused[g.track])
+                .collect()
+        } else {
+            groups
+        };
+        to_verify(groups, tracks, changed || damaged)
+    })
+    .await??
     else {
         return Ok(false);
     };
