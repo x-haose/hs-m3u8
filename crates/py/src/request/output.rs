@@ -100,6 +100,14 @@ variants! {
             /// 本地 HLS 目录的路径
             hls: PyPath,
         },
+        /// 仅下载字幕文件（`.srt` 或 `.vtt`），不下载视频与音频分片
+        #[pyo3(constructor = (*, path, format))]
+        Subtitles {
+            /// 单条字幕时的输出路径，多条时按 `<主名>.<语言>[.forced][.n].<扩展名>` 写到同目录
+            path: PyPath,
+            /// 字幕文件格式
+            format: SubtitleFileFormat,
+        },
     }
 }
 
@@ -197,6 +205,19 @@ impl Target {
                 file: file(path, container),
                 hls: hls.0.clone(),
             },
+            Target::Subtitles { path, format } => core::Target::Subtitles(core::SubtitleFiles {
+                path: path.0.clone(),
+                format: format.to_core(),
+            }),
+        }
+    }
+}
+
+impl SubtitleFileFormat {
+    pub(crate) fn to_core(&self) -> core::SubtitleFileFormat {
+        match self {
+            SubtitleFileFormat::Srt {} => core::SubtitleFileFormat::Srt,
+            SubtitleFileFormat::WebVtt {} => core::SubtitleFileFormat::WebVtt,
         }
     }
 }
@@ -224,10 +245,11 @@ impl OutputOptions {
         let mut options = core::OutputOptions::new(self.target.to_core());
         options.subtitles = core::SubtitleOutput {
             embed: self.subtitles.embed,
-            files: self.subtitles.files.as_ref().map(|format| match format {
-                SubtitleFileFormat::Srt {} => core::SubtitleFileFormat::Srt,
-                SubtitleFileFormat::WebVtt {} => core::SubtitleFileFormat::WebVtt,
-            }),
+            files: self
+                .subtitles
+                .files
+                .as_ref()
+                .map(SubtitleFileFormat::to_core),
         };
         options.work_dir = self.work_dir.as_ref().map(|dir| dir.0.clone());
         options.overwrite = self.overwrite;

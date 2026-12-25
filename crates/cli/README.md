@@ -47,6 +47,9 @@ hs-m3u8 completions fish | source
 - `--audio` 和 `--subtitles` 接受 default、none、all、index:0,2、lang:en,zh、first:en,zh、require:en,zh。index 按主清单中同类声明的序号。lang 取匹配的全部，first 按偏好取一条，未命中时音频取默认、字幕不选。require 按顺序在清单组内精确匹配语言。没有音频组时核心仍使用内封音频，指定第几路内封音频用 `--audio muxed:1`。是否存在到合并时才能核实。
 - 模板先探测并按轨道身份匹配，可能多请求一次清单。{resolution} 需要已声明的宽高，{language} 需要所选独立音频的语言，限英文字母、数字、连字符和下划线，多条以 + 相连。信息不全时报错。
 - `--clip 3:7` 按秒裁切，`--clip 3:` 保留到末尾。只转封装，实际边界受关键帧和音频包限制。本地 HLS 保留整片，内封流筛选和精确裁切仅对合并文件生效。`--hls DIR` 可以单独用，也可同时指定合并文件。`--subtitle-files srt` 或 vtt 另存字幕。`--no-embed` 关闭字幕内封。
+- `--subtitles-only`（或 `-o out.srt` / `-o out.vtt`）仅下载字幕，不请求视频和音频分片，支持 `--clip`。
+- `--external-audio PATH[,lang=...,name=...,default]` 与 `--external-subtitle PATH[,lang=...,name=...,default,forced,offset=MS]` 可在下载或补轨时混入本地音轨及 WebVTT / SRT / TTML 字幕，有 `--clip` 时与主视频共享同一裁切起点。
+- `--base FILE [--base-sha256 HEX] [--drop-existing-subtitles]` 对已有成品补下远端字幕、独立音轨或混入外部轨道，绝不请求视频播放列表与视频分片；摘要不符退出 2（`base_file_mismatch`），失败不破坏原文件。保留任务目录时可用 `--append` 复用已落盘轨道增量补下。
 
 ## 硬条件与偏好
 
@@ -153,4 +156,4 @@ cargo test -p hs-m3u8-core --test e2e rules::
 | HLS 同语言普通字幕与 FORCED=YES 的 Signs，字幕内容为第 3 至 4 秒的 Signs | `--subtitle-rule role=forced` 与 `--subtitle-rule name=Signs` 都保留文字和 forced 标记 | `-ss role=ForcedSubtitle:for=best` 未选入，改用 `-ss name=Signs:for=best` 有文字，forced 为 0 |
 | 原 MPD 复制为两个 12 秒 Period，ID 为 ad、film，第一段媒体路径加 ad- 前缀 | `--period id=film --audio-rule lang=zh` 只请求第二段，300 帧和 800 Hz | `-sv period=film:for=best -sa period=film:lang=zho:for=best` 无匹配，退出 1 |
 
-这些结果只覆盖指定样本和命令。RE 的正则表达式、按 URL 筛选、只下载字幕和导入外部轨道等功能仍有差距。
+这些结果只覆盖指定样本和命令。RE 的正则表达式与按 URL 筛选仍有差距；仅下字幕、导入外部轨道与按轨补下已在当前开发版补齐并经 `tests/python/cli_cases.py` 端到端实测。

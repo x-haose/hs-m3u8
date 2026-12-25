@@ -439,6 +439,14 @@ exception! {
 }
 
 exception! {
+    /// 已有成品文件的内容摘要与预期不符，拒绝复用。
+    pub struct BaseFileMismatchError extends RequestError {
+        /// 被拒收的成品路径
+        pub path: PyPath,
+    }
+}
+
+exception! {
     /// 合并或下载中核对能否合并时失败：FFmpeg 初始化、读分片、写出或回读核对出错；内容放不进合并文件是
     /// `Mp4UnsupportedError`。
     pub struct RemuxError extends HsM3u8Error {}
@@ -500,6 +508,7 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<SystemProxyError>()?;
     module.add_class::<HttpClientInitError>()?;
     module.add_class::<RemuxError>()?;
+    module.add_class::<BaseFileMismatchError>()?;
     module.add_class::<WorkDirError>()?;
     module.add_class::<NothingRecordedError>()?;
     module.add_class::<HookError>()?;

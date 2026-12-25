@@ -41,7 +41,8 @@ asyncio.run(download("https://example.com/master.m3u8", "downloads/video.mp4"))
 | **直播** | 边播边录，可以往回多录一段；窗口滑过或取不到的部分在结果里列明；中断后接着录 |
 | **续传** | 续传时核对来源身份及相邻分片的时间戳 |
 | **选轨** | 按清晰度上限、语言次序、编码兼容性挑；也能只要音频，或只要其中一段 |
-| **字幕与多音轨** | 封进 MKV、MP4，或另存为 SRT、WebVTT |
+| **字幕与多音轨** | 封进 MKV、MP4，或仅下字幕存为 SRT、WebVTT；支持导入本地外部音轨与 SRT / WebVTT / TTML 字幕 |
+| **按轨补下** | 对已有成品（可带 SHA-256 核验与裁切范围）或保留的任务目录补下字幕与独立音轨，视频零重下 |
 | **限速** | 单个任务与全部任务各有上限，运行中随时改 |
 | **站点适配** | 用回调改写播放列表、请求、密钥与分片 |
 | **输出** | MP4、MKV，或可以直接播放的本地 HLS 目录 |
@@ -158,6 +159,57 @@ options = OutputOptions(
 同一个 TS 中有多路音频且清单没有音频声明时，默认取第一路。清单中没有 URI 的音频声明按语言匹配内嵌音频，语言缺失或重复时按组内无 URI 声明的顺序区分。`AudioChoice.Muxed(1)` 单选第二路，按输入顺序只数音频，从 0 起。序号越界时合并报 `SelectError`，原因是 `SelectFailure.AudioIndexOutOfRange`。`AudioChoice.Index(1)` 仍指清单中第二条音频声明。`All()` 选择音频组里的全部条目，每条输入中的音频也全部保留。选中独立音频且组中没有内嵌音频时，变体只提供画面。
 
 合并结果的 `report.unused` 列出所取类型中未选中的输入流，`index` 是包含视频在内的输入流下标。目标容器不支持所选编码时，保留同一任务目录和选轨，换成支持该编码的容器重试即可复用分片。
+
+### 仅下字幕、外部轨道与按轨补下
+
+```python
+import asyncio
+
+from hs_m3u8 import (
+    AudioChoice,
+    Container,
+    Engine,
+    ExistingFile,
+    ExternalSubtitle,
+    JobRequest,
+    OutputOptions,
+    Preference,
+    Source,
+    SubtitleChoice,
+    SubtitleFileFormat,
+    SupplementRequest,
+    Target,
+    file_sha256,
+)
+
+
+async def supplement() -> None:
+    engine = Engine()
+    url = "https://example.com/master.m3u8"
+    # 1. 仅下载字幕（不请求视频与音频分片）
+    await engine.start(
+        JobRequest(
+            Source(url, preference=Preference(subtitles=SubtitleChoice.All())),
+            OutputOptions(Target.Subtitles(path="downloads/subs.srt", format=SubtitleFileFormat.Srt())),
+        )
+    ).wait()
+
+    # 2. 对已有成品补下字幕并混入本地 SRT（校验 SHA-256，不重下视频，失败不破坏原文件）
+    digest = file_sha256("downloads/video.mkv")
+    await engine.supplement_file(
+        SupplementRequest(
+            ExistingFile("downloads/video.mkv", expected_sha256=digest),
+            OutputOptions(Target.File(path="downloads/video.mkv", container=Container.Matroska()), overwrite=True),
+            source=Source(url, preference=Preference(audio=AudioChoice.Off(), subtitles=SubtitleChoice.All())),
+            external_subtitles=(ExternalSubtitle("local/zh.srt", language="zh-Hans"),),
+        )
+    ).wait()
+
+
+asyncio.run(supplement())
+```
+
+保留任务目录（`keep_work_dir=True`）时也可用 `JobRequest(..., append=True)` 按轨增量补下，已有视频与音轨直接复用本地分片。
 
 ### 录直播
 

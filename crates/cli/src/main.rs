@@ -164,6 +164,15 @@ impl Run {
                 engine.start_local(*req, base)?
             }
             request::Task::Download(req, _) => engine.start(*req)?,
+            request::Task::Supplement(req, base)
+                if req
+                    .source
+                    .as_ref()
+                    .is_some_and(|s| s.url.scheme() == "file") =>
+            {
+                engine.supplement_file_local(*req, base)?
+            }
+            request::Task::Supplement(req, _) => engine.supplement_file(*req)?,
         };
         self.wait(job, record, export).await
     }
@@ -201,6 +210,7 @@ impl Run {
             request::Task::Probe(_) => None,
             request::Task::Export(out) => Some(out.as_ref()),
             request::Task::Download(req, _) => Some(&req.output),
+            request::Task::Supplement(req, _) => Some(&req.output),
         };
         if self.tty {
             self.work = output

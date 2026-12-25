@@ -4,7 +4,10 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use h::hls::{RenditionChoice, Renditions, VariantChoice, VariantOrder, VariantPreference};
-use h::{Engine, JobRequest, MergedFile, OutputOptions, Source, Target, Url};
+use h::{
+    Engine, ExistingFile, JobRequest, MergedFile, OutputOptions, Source, SubtitleFileFormat,
+    SubtitleFiles, SupplementRequest, Target, Url,
+};
 use hs_m3u8_core as h;
 use sha2::{Digest, Sha256};
 
@@ -14,6 +17,7 @@ use crate::{Result, invalid, io_error};
 pub enum Task {
     Probe(Box<h::Probe>),
     Download(Box<JobRequest>, Option<Url>),
+    Supplement(Box<SupplementRequest>, Option<Url>),
     Export(Box<OutputOptions>),
 }
 
@@ -170,6 +174,91 @@ fn hex(s: &str) -> Result<[u8; 16]> {
     Ok(bytes)
 }
 
+fn sha256_hex(s: &str) -> Result<[u8; 32]> {
+    let bad = || invalid("--base-sha256 须为 64 个十六进制字符");
+    if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(bad());
+    }
+    let mut bytes = [0; 32];
+    for (i, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).map_err(|_| bad())?;
+    }
+    Ok(bytes)
+}
+
+fn parse_external_audio(spec: &str) -> Result<h::remux::ExternalAudio> {
+    let mut parts = spec.split(',');
+    let path = parts
+        .next()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| invalid("--external-audio 缺少文件路径"))?;
+    let mut label = h::remux::Label::default();
+    for item in parts {
+        if item == "default" {
+            label.default = true;
+        } else if let Some(v) = item.strip_prefix("lang=") {
+            label.language = Some(v.to_owned());
+        } else if let Some(v) = item.strip_prefix("name=") {
+            label.name = Some(v.to_owned());
+        } else {
+            return Err(invalid(format!("--external-audio 无法识别的项：{item}")));
+        }
+    }
+    Ok(h::remux::ExternalAudio {
+        path: PathBuf::from(path),
+        streams: h::remux::Streams::AllAudio { video: false },
+        label,
+    })
+}
+
+fn parse_external_subtitle(spec: &str) -> Result<h::remux::ExternalSubtitle> {
+    let mut parts = spec.split(',');
+    let path = parts
+        .next()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| invalid("--external-subtitle 缺少文件路径"))?;
+    let mut label = h::remux::Label::default();
+    let mut offset_us: i64 = 0;
+    for item in parts {
+        if item == "default" {
+            label.default = true;
+        } else if item == "forced" {
+            label.forced = true;
+        } else if let Some(v) = item.strip_prefix("lang=") {
+            label.language = Some(v.to_owned());
+        } else if let Some(v) = item.strip_prefix("name=") {
+            label.name = Some(v.to_owned());
+        } else if let Some(v) = item.strip_prefix("offset=") {
+            let ms: i64 = v
+                .parse()
+                .map_err(|_| invalid("--external-subtitle offset 须为毫秒整数"))?;
+            offset_us = ms
+                .checked_mul(1000)
+                .ok_or_else(|| invalid("--external-subtitle offset 超出范围"))?;
+        } else {
+            return Err(invalid(format!("--external-subtitle 无法识别的项：{item}")));
+        }
+    }
+    Ok(h::remux::ExternalSubtitle {
+        path: PathBuf::from(path),
+        label,
+        offset_us,
+    })
+}
+
+fn subtitle_format_of_path(path: &Path) -> Option<SubtitleFileFormat> {
+    match path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("srt") => Some(SubtitleFileFormat::Srt),
+        Some("vtt") => Some(SubtitleFileFormat::WebVtt),
+        _ => None,
+    }
+}
+
 fn file(name: &str) -> Result<MergedFile> {
     let path = PathBuf::from(name);
     let container = match path
@@ -309,14 +398,33 @@ impl Args {
     }
 
     fn output(&self, name: Option<&str>) -> Result<OutputOptions> {
-        let target = match (
-            name.map(file).transpose()?,
-            self.get("hls").map(PathBuf::from),
-        ) {
-            (Some(file), Some(hls)) => Target::Both { file, hls },
-            (Some(file), None) => Target::File(file),
-            (None, Some(hls)) => Target::Hls(hls),
-            (None, None) => return Err(invalid("缺少 -o FILE 或 --hls DIR")),
+        let subtitle_only = self.has("subtitles-only")
+            || name.is_some_and(|n| subtitle_format_of_path(Path::new(n)).is_some());
+        let target = if subtitle_only {
+            if self.has("hls") {
+                return Err(invalid("仅下字幕不能与 --hls 同用"));
+            }
+            let path = PathBuf::from(name.ok_or_else(|| invalid("仅下字幕需要 -o FILE"))?);
+            let format = subtitle_format_of_path(&path)
+                .or_else(|| match self.get("subtitle-files") {
+                    Some("srt") => Some(SubtitleFileFormat::Srt),
+                    Some("vtt") => Some(SubtitleFileFormat::WebVtt),
+                    _ => None,
+                })
+                .ok_or_else(|| {
+                    invalid("仅下字幕输出后缀应为 .srt 或 .vtt，或传 --subtitle-files srt|vtt")
+                })?;
+            Target::Subtitles(SubtitleFiles { path, format })
+        } else {
+            match (
+                name.map(file).transpose()?,
+                self.get("hls").map(PathBuf::from),
+            ) {
+                (Some(file), Some(hls)) => Target::Both { file, hls },
+                (Some(file), None) => Target::File(file),
+                (None, Some(hls)) => Target::Hls(hls),
+                (None, None) => return Err(invalid("缺少 -o FILE 或 --hls DIR")),
+            }
         };
         let mut output = OutputOptions::new(target);
         output.work_dir = if self.command == "export" {
@@ -339,33 +447,53 @@ impl Args {
         Ok(output)
     }
 
+    fn clip(&self) -> Result<Option<h::Clip>> {
+        let Some(clip) = self.get("clip") else {
+            return Ok(None);
+        };
+        let (start, end) = clip
+            .split_once(':')
+            .ok_or_else(|| invalid("--clip START:END"))?;
+        Ok(Some(h::Clip {
+            start: seconds(start)?,
+            end: if end.is_empty() {
+                None
+            } else {
+                Some(seconds(end)?)
+            },
+        }))
+    }
+
+    fn key(&self) -> Result<Option<h::KeyOverride>> {
+        if let Some(k) = self.get("key") {
+            Ok(Some(h::KeyOverride {
+                key: hex(k)?,
+                iv: self.get("iv").map(hex).transpose()?,
+            }))
+        } else if self.has("iv") {
+            Err(invalid("--iv 需要 --key"))
+        } else {
+            Ok(None)
+        }
+    }
+
     fn job(&self, s: Source, out: OutputOptions) -> Result<JobRequest> {
         let mut req = JobRequest::new(s, out);
         self.set("concurrency", &mut req.concurrency)?;
         req.speed_limit = self.get("speed-limit").map(speed).transpose()?;
         req.audio_only = self.has("audio-only");
         req.reselect = self.has("reselect");
-        if let Some(k) = self.get("key") {
-            req.key = Some(h::KeyOverride {
-                key: hex(k)?,
-                iv: self.get("iv").map(hex).transpose()?,
-            });
-        } else if self.has("iv") {
-            return Err(invalid("--iv 需要 --key"));
-        }
-        if let Some(clip) = self.get("clip") {
-            let (start, end) = clip
-                .split_once(':')
-                .ok_or_else(|| invalid("--clip START:END"))?;
-            req.clip = Some(h::Clip {
-                start: seconds(start)?,
-                end: if end.is_empty() {
-                    None
-                } else {
-                    Some(seconds(end)?)
-                },
-            });
-        }
+        req.append = self.has("append");
+        req.key = self.key()?;
+        req.clip = self.clip()?;
+        req.external_audio = self
+            .external_audio()
+            .map(|s| parse_external_audio(s))
+            .collect::<Result<_>>()?;
+        req.external_subtitles = self
+            .external_subtitles()
+            .map(|s| parse_external_subtitle(s))
+            .collect::<Result<_>>()?;
         if self.has("vod-only") {
             if ["max-duration", "stall-timeout", "from-end"]
                 .iter()
@@ -388,6 +516,49 @@ impl Args {
         let mut name = self.get("output");
         if self.command == "export" {
             return Ok(Task::Export(Box::new(self.output(name)?)));
+        }
+        if let Some(base_file) = self.get("base") {
+            let mut existing = ExistingFile::new(PathBuf::from(base_file));
+            existing.expected_sha256 = self.get("base-sha256").map(sha256_hex).transpose()?;
+            existing.clip = self.clip()?;
+            existing.keep_subtitles = !self.has("drop-existing-subtitles");
+            let (source, base_url) = if self.input.is_empty() {
+                (None, None)
+            } else {
+                let mut s = self.source()?;
+                // --base 默认只补用户显式选择的音轨或字幕：未指定 --audio/--audio-rule 时默认不补音轨
+                if !self.has("audio") && !self.has("audio-rule") {
+                    s.preference.audio = Renditions::None;
+                }
+                let local = s.url.scheme() == "file";
+                let base_url = self
+                    .get("base-url")
+                    .map(|v| parse("base-url", v))
+                    .transpose()?;
+                if !local && base_url.is_some() {
+                    return Err(invalid("--base-url 仅适用于本地清单"));
+                }
+                (Some(s), base_url)
+            };
+            let out_name = name.unwrap_or(base_file);
+            let mut req = SupplementRequest::new(existing, source, self.output(Some(out_name))?);
+            self.set("concurrency", &mut req.concurrency)?;
+            req.speed_limit = self.get("speed-limit").map(speed).transpose()?;
+            req.key = self.key()?;
+            req.external_audio = self
+                .external_audio()
+                .map(|s| parse_external_audio(s))
+                .collect::<Result<_>>()?;
+            req.external_subtitles = self
+                .external_subtitles()
+                .map(|s| parse_external_subtitle(s))
+                .collect::<Result<_>>()?;
+            return Ok(Task::Supplement(Box::new(req), base_url));
+        }
+        if self.has("base-sha256") || self.has("drop-existing-subtitles") {
+            return Err(invalid(
+                "--base-sha256 与 --drop-existing-subtitles 需要配合 --base",
+            ));
         }
         let mut s = self.source()?;
         let local = s.url.scheme() == "file";
@@ -445,7 +616,15 @@ impl Args {
         }
         let generated;
         if name.is_none() && !self.has("hls") {
-            generated = automatic(&s.url, base.as_ref());
+            if self.has("subtitles-only") {
+                let ext = match self.get("subtitle-files") {
+                    Some("vtt") => "vtt",
+                    _ => "srt",
+                };
+                generated = automatic(&s.url, base.as_ref()).replace(".mp4", &format!(".{ext}"));
+            } else {
+                generated = automatic(&s.url, base.as_ref());
+            }
             name = Some(&generated);
         }
         let mut req = self.job(s, self.output(name)?)?;

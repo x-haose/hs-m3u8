@@ -5,7 +5,8 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use hs_m3u8_core as core;
 use pyo3::coroutine::CancelHandle;
 use pyo3::prelude::*;
-use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
+use pyo3::types::PyBytes;
+use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pyfunction, gen_stub_pymethods};
 
 use crate::convert::{Positive, PyPath, Seq};
 use crate::error::to_pyerr;
@@ -13,7 +14,7 @@ use crate::hooks::Hooks;
 use crate::info::Probe;
 use crate::job::Job;
 use crate::report::Leftover;
-use crate::request::{JobRequest, OutputOptions, Source, Unsettled};
+use crate::request::{JobRequest, OutputOptions, Source, SupplementRequest, Unsettled};
 use crate::runtime::{self, Owned};
 
 /// 下载引擎：所有任务共用一个在途请求上限与一个总的下载速度上限（默认不限，见 `set_speed_limit`）。异步方法返回协程，在
@@ -125,6 +126,22 @@ impl Engine {
         start_job(py, || engine.start(request), hooks)
     }
 
+    /// 对已完成的本地成品文件按轨补下字幕与/或独立音轨，或混入本地外部轨道（视频数据网络请求严格为 0 字节）。
+    fn supplement_file(
+        &self,
+        py: Python<'_>,
+        request: &Bound<'_, SupplementRequest>,
+    ) -> PyResult<Job> {
+        let engine = self.inner.get("Engine")?;
+        let hooks = request
+            .get()
+            .source
+            .as_ref()
+            .and_then(|s| s.get().hooks.as_ref().map(|h| h.clone_ref(py)));
+        let request = request.get().to_core(py)?;
+        start_job(py, || engine.supplement_file(request), hooks)
+    }
+
     /// 不联网，只把任务目录中已录到的直播分片写成输出；用于中断后不再续录、或来源已取不到的录制。进度给出已录的
     /// 分片数、字节数与时长，阶段先为 `Stage.Preparing`、写出时为 `Stage.Writing`；开始写出前可取消，停止不起作用。
     /// 参数错误立即抛出。目录里是点播的下载时抛 `WorkDirError`（`WorkDirProblem.NotLiveRecording`；点播用同样的请求
@@ -204,6 +221,16 @@ fn start_job(
     Ok(Job::spawn(&runtime, job, hooks))
 }
 
+/// 流式计算本地文件的 SHA-256 摘要（32 字节），用于 `ExistingFile.expected_sha256` 身份核验。
+#[gen_stub_pyfunction]
+#[pyfunction]
+fn file_sha256<'py>(py: Python<'py>, path: PyPath) -> PyResult<Bound<'py, PyBytes>> {
+    let digest = core::file_sha256(&path.0).map_err(|error| to_pyerr(py, error))?;
+    Ok(PyBytes::new(py, &digest))
+}
+
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    module.add_class::<Engine>()
+    module.add_class::<Engine>()?;
+    module.add_function(wrap_pyfunction!(file_sha256, module)?)?;
+    Ok(())
 }

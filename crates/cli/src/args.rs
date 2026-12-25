@@ -270,6 +270,55 @@ const OPTIONS: &[(&str, &str, &str, &str, &str)] = &[
     ),
     ("audio-only", "", JOB, "仅音频", "Audio only"),
     (
+        "subtitles-only",
+        "",
+        JOB,
+        "仅下字幕，不下音视频分片",
+        "Subtitles only, skip audio/video segments",
+    ),
+    (
+        "external-audio",
+        "SPEC",
+        JOB,
+        "导入本地音轨 PATH[,lang=CODE][,name=TITLE][,default]，可重复",
+        "Import local audio PATH[,lang=CODE][,name=TITLE][,default], repeatable",
+    ),
+    (
+        "external-subtitle",
+        "SPEC",
+        JOB,
+        "导入本地字幕 PATH[,lang=CODE][,name=TITLE][,default][,forced][,offset=MS]，可重复",
+        "Import local subtitle PATH[,lang=CODE][,name=TITLE][,default][,forced][,offset=MS], repeatable",
+    ),
+    (
+        "append",
+        "",
+        "download",
+        "在已有任务目录上按轨增量补下",
+        "Append new tracks to an existing work directory",
+    ),
+    (
+        "base",
+        "FILE",
+        "download",
+        "对已有成品文件按轨补下（视频请求为 0 字节）",
+        "Supplement an existing media file (zero video bytes)",
+    ),
+    (
+        "base-sha256",
+        "HEX",
+        "download",
+        "核对 --base 成品的 64 位十六进制 SHA-256",
+        "Expected 64-hex SHA-256 digest of --base file",
+    ),
+    (
+        "drop-existing-subtitles",
+        "",
+        "download",
+        "配合 --base 时不保留原成品内置字幕",
+        "Drop existing embedded subtitles when using --base",
+    ),
+    (
         "reselect",
         "",
         JOB,
@@ -371,10 +420,16 @@ fn config(path: &str, json: &mut bool) -> Result<Options> {
             Value::Number(n) if matches!(param, "N" | "BPS" | "SEC" | "PX" | "best|INDEX") => {
                 vec![n.to_string()]
             }
-            Value::Array(a) if name == "header" && !a.is_empty() => a
-                .iter()
-                .map(|v| v.as_str().map(String::from).ok_or_else(bad))
-                .collect::<Result<_>>()?,
+            Value::Array(a)
+                if matches!(
+                    name.as_str(),
+                    "header" | "external-audio" | "external-subtitle"
+                ) && !a.is_empty() =>
+            {
+                a.iter()
+                    .map(|v| v.as_str().map(String::from).ok_or_else(bad))
+                    .collect::<Result<_>>()?
+            }
             _ => return Err(bad()),
         };
         options.insert(name, values);
@@ -450,7 +505,9 @@ pub fn parse(json: &mut bool) -> Result<Args> {
             }
         };
         let (param, _) = spec(name)?;
-        if name != "header" && explicit.contains_key(name) {
+        if !matches!(name, "header" | "external-audio" | "external-subtitle")
+            && explicit.contains_key(name)
+        {
             return Err(invalid(format!("重复选项 --{name}")));
         }
         let values = explicit.entry(name.into()).or_default();
@@ -511,7 +568,9 @@ pub fn parse(json: &mut bool) -> Result<Args> {
         return Ok(args);
     }
     if args.command.is_empty()
-        || (!args.has("help") && args.input.is_empty())
+        || (!args.has("help")
+            && args.input.is_empty()
+            && !(args.command == "download" && args.has("base")))
         || values.next().is_some()
     {
         return Err(invalid(
@@ -554,6 +613,12 @@ impl Args {
     }
     pub fn headers(&self) -> impl Iterator<Item = &String> {
         self.options.get("header").into_iter().flatten()
+    }
+    pub fn external_audio(&self) -> impl Iterator<Item = &String> {
+        self.options.get("external-audio").into_iter().flatten()
+    }
+    pub fn external_subtitles(&self) -> impl Iterator<Item = &String> {
+        self.options.get("external-subtitle").into_iter().flatten()
     }
 
     pub fn help(&self) -> String {
