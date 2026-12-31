@@ -537,6 +537,94 @@ pub(crate) fn write_subtitle_files(
     Ok(())
 }
 
+/// 针对点播纯 TS 多不连续段组遭遇跨组变参冲突（如采集站插播的短时异构贴片广告）时，按主正片压倒性时长占比自动选出
+/// 可合并的兼容主组；若含 fMP4 init 段、存在首片不可判定组、或冲突组并非短时贴片（单组 `> 35s` 或累计剔除 `> 60s`），
+/// 返回 `Ok(None)` 保留原错误与任务目录，绝不静默误删正片片头/片尾/彩蛋。
+pub(crate) fn pick_dominant_compatible_groups(
+    streams: &[Streams],
+    groups: &[(usize, Vec<GroupTrack>)],
+    durations_us: &[u64],
+    container: Container,
+    work_dir: &Path,
+) -> Result<Option<Vec<bool>>, Error> {
+    const DOMINANT_MIN_PERCENT: u128 = 75;
+    const AD_MAX_DURATION_US: u64 = 35_000_000;
+    const AD_MAX_TOTAL_DURATION_US: u128 = 60_000_000;
+    const AD_MAX_SINGLE_PERCENT: u128 = 20;
+
+    if groups.len() < 2 || groups.len() != durations_us.len() {
+        return Ok(None);
+    }
+    if groups
+        .iter()
+        .any(|(_, tracks)| tracks.iter().any(|gt| gt.init.is_some()))
+    {
+        return Ok(None);
+    }
+    let total_us: u128 = durations_us.iter().map(|&d| u128::from(d)).sum();
+    if total_us == 0 {
+        return Ok(None);
+    }
+    let remux: Vec<(usize, DiscontinuityGroup)> =
+        groups.iter().map(|(n, g)| (*n, remux_group(g))).collect();
+    let numbered: Vec<(usize, &DiscontinuityGroup)> = remux.iter().map(|(n, g)| (*n, g)).collect();
+    let classes = hs_m3u8_remux::compatible_group_classes(streams, &numbered, container)
+        .map_err(|e| remux_error(e, work_dir))?;
+    if classes.len() < 2 {
+        return Ok(None);
+    }
+
+    let Some((best_class, best_us)) = classes
+        .iter()
+        .map(|cls| {
+            let dur: u128 = cls.iter().map(|&idx| u128::from(durations_us[idx])).sum();
+            (cls, dur)
+        })
+        .max_by_key(|&(_, dur)| dur)
+    else {
+        return Ok(None);
+    };
+    if best_us * 100 < total_us * DOMINANT_MIN_PERCENT {
+        return Ok(None);
+    }
+
+    let mut keep = vec![false; groups.len()];
+    for &idx in best_class {
+        keep[idx] = true;
+    }
+    // 严格防误杀：每个被剔除的冲突组须为短时插播（单组 <= 35s、整片累计剔除 <= 60s、单组占比 < 20%、主正片至少为其 3 倍）
+    let mut dropped_total_us: u128 = 0;
+    for (idx, &kept) in keep.iter().enumerate() {
+        if kept {
+            continue;
+        }
+        let d = durations_us[idx];
+        let d128 = u128::from(d);
+        dropped_total_us = dropped_total_us.saturating_add(d128);
+        if d > AD_MAX_DURATION_US
+            || dropped_total_us > AD_MAX_TOTAL_DURATION_US
+            || d128 * 100 >= total_us * AD_MAX_SINGLE_PERCENT
+            || best_us < dropped_total_us * 3
+        {
+            return Ok(None);
+        }
+    }
+
+    // 最终复核保留组之间完全兼容
+    let kept_numbered: Vec<(usize, &DiscontinuityGroup)> = numbered
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| keep[*idx])
+        .map(|(_, pair)| *pair)
+        .collect();
+    if kept_numbered.is_empty() {
+        return Ok(None);
+    }
+    hs_m3u8_remux::check(streams, &kept_numbered, container)
+        .map_err(|e| remux_error(e, work_dir))?;
+    Ok(Some(keep))
+}
+
 /// 下载完之前核对能否合并进 `container`（见 [`hs_m3u8_remux::check`]），各轨只需开头的分片。`groups` 的各项为合并时的组号
 /// 与这一组，第一项为第 0 组；`work_dir` 为分片所在的任务目录。要读文件，在阻塞线程池中调用。
 pub(crate) fn check_merge(

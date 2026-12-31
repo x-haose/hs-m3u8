@@ -758,3 +758,167 @@ async fn ranges_keep_the_negotiated_representation() {
     assert_eq!(std::fs::read(path).unwrap(), b"AAAAAAAA");
     assert_eq!(server.hits("resource"), 3);
 }
+
+/// 服务端在 HTTP/2 上触发协议错误（如违规发送 `keep-alive` 逐跳头）而 HTTP/1.1 正常时：
+/// 首个请求立即无感回落至 HTTP/1.1 并记住该源站，后续同源站分片不再重复尝试 HTTP/2，整片正常下载合并。
+#[tokio::test(flavor = "multi_thread")]
+async fn http2_protocol_error_falls_back_to_http1_and_remembers_origin() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut config = self_signed_config();
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let acceptor = TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let h2_hits = Arc::new(AtomicUsize::new(0));
+    let h1_hits = Arc::new(AtomicUsize::new(0));
+    let playlist = Arc::new(
+        b"#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nseg0.ts\n#EXTINF:1,\nseg1.ts\n#EXT-X-ENDLIST\n"
+            .to_vec(),
+    );
+    let seg0 = Arc::new(fixture("ts_a/seg0.ts"));
+    let seg1 = Arc::new(fixture("ts_a/seg1.ts"));
+
+    let h2_count = h2_hits.clone();
+    let h1_count = h1_hits.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            let h2_count = h2_count.clone();
+            let h1_count = h1_count.clone();
+            let playlist = playlist.clone();
+            let seg0 = seg0.clone();
+            let seg1 = seg1.clone();
+            tokio::spawn(async move {
+                let mut tls = acceptor.accept(stream).await.ok()?;
+                let alpn = tls.get_ref().1.alpn_protocol().map(|p| p.to_vec());
+                if alpn.as_deref() == Some(b"h2") {
+                    let mut conn = h2::server::handshake(tls).await.ok()?;
+                    while let Some(Ok((_, mut respond))) = conn.accept().await {
+                        h2_count.fetch_add(1, Ordering::Relaxed);
+                        respond.send_reset(h2::Reason::PROTOCOL_ERROR);
+                    }
+                } else {
+                    while let Some(head) = read_request_head(&mut tls).await {
+                        let line = String::from_utf8_lossy(&head);
+                        let path = line
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        h1_count.fetch_add(1, Ordering::Relaxed);
+                        let (status, body): (&str, &[u8]) = match path {
+                            "/index.m3u8" => ("200 OK", &playlist),
+                            "/seg0.ts" => ("200 OK", &seg0),
+                            "/seg1.ts" => ("200 OK", &seg1),
+                            _ => ("404 Not Found", b""),
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nKeep-Alive: timeout=5\r\nConnection: keep-alive\r\n\r\n",
+                            body.len()
+                        );
+                        tls.write_all(resp.as_bytes()).await.ok()?;
+                        tls.write_all(body).await.ok()?;
+                    }
+                }
+                Some(())
+            });
+        }
+    });
+
+    let dir = test_dir("http2_fallback_http1");
+    let url = Url::parse(&format!("https://{addr}/index.m3u8")).unwrap();
+    let mut req = request(url, &dir);
+    req.source.http.insecure = true;
+    req.source.http.retry.attempts = NonZeroU32::MIN;
+    let output = run(req).await.unwrap();
+    assert!(output.merged.is_some());
+    assert!(dir.join("out.mp4").is_file());
+    // 仅首次请求触发 HTTP/2 协议错误并切到 HTTP/1.1，后续分片不再重复尝试 HTTP/2
+    assert_eq!(h2_hits.load(Ordering::Relaxed), 1);
+    assert_eq!(h1_hits.load(Ordering::Relaxed), 3);
+}
+
+/// 服务端在 HTTP/2 发出 200 响应头后、传输 DATA 帧中途发送 `RST_STREAM(PROTOCOL_ERROR)`（`hyper` 包装为 `Kind::Body`）时：
+/// 即使 `retry.attempts == 1` 无外层重试额度，`get_once` 也能按类型识别 `h2::Error` 并在当次请求内回落至 HTTP/1.1 完成下载。
+#[tokio::test(flavor = "multi_thread")]
+async fn http2_mid_body_data_protocol_error_falls_back_to_http1_without_retry_budget() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut config = self_signed_config();
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let acceptor = TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let h2_hits = Arc::new(AtomicUsize::new(0));
+    let h1_hits = Arc::new(AtomicUsize::new(0));
+    let playlist = Arc::new(
+        b"#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nseg0.ts\n#EXTINF:1,\nseg1.ts\n#EXT-X-ENDLIST\n"
+            .to_vec(),
+    );
+    let seg0 = Arc::new(fixture("ts_a/seg0.ts"));
+    let seg1 = Arc::new(fixture("ts_a/seg1.ts"));
+
+    let h2_count = h2_hits.clone();
+    let h1_count = h1_hits.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            let h2_count = h2_count.clone();
+            let h1_count = h1_count.clone();
+            let playlist = playlist.clone();
+            let seg0 = seg0.clone();
+            let seg1 = seg1.clone();
+            tokio::spawn(async move {
+                let mut tls = acceptor.accept(stream).await.ok()?;
+                let alpn = tls.get_ref().1.alpn_protocol().map(|p| p.to_vec());
+                if alpn.as_deref() == Some(b"h2") {
+                    let mut conn = h2::server::handshake(tls).await.ok()?;
+                    while let Some(Ok((_, mut respond))) = conn.accept().await {
+                        h2_count.fetch_add(1, Ordering::Relaxed);
+                        let resp = http::Response::builder().status(200).body(()).unwrap();
+                        let mut body_stream = respond.send_response(resp, false).ok()?;
+                        let _ = body_stream.send_data(b"#EXTM3U\n"[..].into(), false);
+                        body_stream.send_reset(h2::Reason::PROTOCOL_ERROR);
+                    }
+                } else {
+                    while let Some(head) = read_request_head(&mut tls).await {
+                        let line = String::from_utf8_lossy(&head);
+                        let path = line
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        h1_count.fetch_add(1, Ordering::Relaxed);
+                        let (status, body): (&str, &[u8]) = match path {
+                            "/index.m3u8" => ("200 OK", &playlist),
+                            "/seg0.ts" => ("200 OK", &seg0),
+                            "/seg1.ts" => ("200 OK", &seg1),
+                            _ => ("404 Not Found", b""),
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nKeep-Alive: timeout=5\r\nConnection: keep-alive\r\n\r\n",
+                            body.len()
+                        );
+                        tls.write_all(resp.as_bytes()).await.ok()?;
+                        tls.write_all(body).await.ok()?;
+                    }
+                }
+                Some(())
+            });
+        }
+    });
+
+    let dir = test_dir("http2_mid_body_fallback_http1");
+    let url = Url::parse(&format!("https://{addr}/index.m3u8")).unwrap();
+    let mut req = request(url, &dir);
+    req.source.http.insecure = true;
+    req.source.http.retry.attempts = NonZeroU32::MIN;
+    let output = run(req).await.unwrap();
+    assert!(output.merged.is_some());
+    assert!(dir.join("out.mp4").is_file());
+    assert_eq!(h2_hits.load(Ordering::Relaxed), 1);
+    assert_eq!(h1_hits.load(Ordering::Relaxed), 3);
+}

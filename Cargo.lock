@@ -679,7 +679,7 @@ dependencies = [
 
 [[package]]
 name = "hs-m3u8-core"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "aes",
  "axum",
@@ -709,7 +709,7 @@ dependencies = [
 
 [[package]]
 name = "hs-m3u8-dash"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "hs-m3u8-hls",
  "roxmltree",
@@ -731,7 +731,7 @@ dependencies = [
 
 [[package]]
 name = "hs-m3u8-hls"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "thiserror",
  "url",
@@ -750,7 +750,7 @@ dependencies = [
 
 [[package]]
 name = "hs-m3u8-remux"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "hs-m3u8-ffmpeg-sys",
  "hs-m3u8-subtitle",
@@ -761,7 +761,7 @@ dependencies = [
 
 [[package]]
 name = "hs-m3u8-subtitle"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "roxmltree",
  "thiserror",
@@ -769,7 +769,7 @@ dependencies = [
 
 [[package]]
 name = "hs-m3u8-sysproxy"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "system-configuration",
  "windows-registry",

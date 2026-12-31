@@ -63,6 +63,71 @@ fn proxy_refusal(error: &(dyn std::error::Error + 'static)) -> Option<String> {
     None
 }
 
+/// 原因链中是否包含 HTTP/2 协议栈拒绝错误（例如部分反代/CDN 在 HTTP/2 响应中违规夹带 `keep-alive` /
+/// `connection` 等 HTTP/1.1 逐跳头，导致严格遵循 RFC 9113 的 `h2` 报 `PROTOCOL_ERROR`）。
+/// 这类错误对同一源站退回 HTTP/1.1 即可恢复正常，且与连接超时、证书校验失败、普通 TCP 断开严格区分。
+pub(super) fn is_http2_protocol_error(error: &reqwest::Error) -> bool {
+    is_http2_protocol_chain(error)
+}
+
+fn is_http2_protocol_chain(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut saw_h2 = false;
+    let mut next: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(layer) = next {
+        let mut inner = layer;
+        loop {
+            if let Some(h2_err) = inner.downcast_ref::<h2::Error>() {
+                if h2_err.is_io() {
+                    return false;
+                }
+                if let Some(reason) = h2_err.reason() {
+                    return is_http2_fallback_reason(reason);
+                }
+                saw_h2 = true;
+            }
+            match inner
+                .downcast_ref::<io::Error>()
+                .and_then(io::Error::get_ref)
+            {
+                Some(wrapped) => inner = wrapped,
+                None => break,
+            }
+        }
+        let lower = layer.to_string().to_ascii_lowercase();
+        if lower.contains("http2 error") {
+            saw_h2 = true;
+        }
+        if saw_h2 && has_http2_protocol_detail(&lower) {
+            return true;
+        }
+        next = layer.source();
+    }
+    false
+}
+
+fn is_http2_fallback_reason(reason: h2::Reason) -> bool {
+    matches!(
+        reason,
+        h2::Reason::PROTOCOL_ERROR
+            | h2::Reason::HTTP_1_1_REQUIRED
+            | h2::Reason::COMPRESSION_ERROR
+            | h2::Reason::FRAME_SIZE_ERROR
+            | h2::Reason::INADEQUATE_SECURITY
+    )
+}
+
+fn has_http2_protocol_detail(lower: &str) -> bool {
+    lower.contains("protocol error")
+        || lower.contains("endpoint requires http/1.1")
+        || lower.contains("http_1_1_required")
+        || lower.contains("header compression context")
+        || lower.contains("compression error")
+        || lower.contains("frame with invalid size")
+        || lower.contains("frame size error")
+        || lower.contains("malformed")
+        || lower.contains("invalid header")
+}
+
 /// 错误本身与各层原因的说明，以「：」相连。
 pub(super) fn chain_text(error: &(dyn std::error::Error + 'static)) -> String {
     let mut text = error.to_string();
@@ -100,4 +165,85 @@ fn invalid_certificate<'a>(
         next = layer.source();
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fmt;
+
+    use super::is_http2_protocol_chain;
+
+    #[derive(Debug)]
+    struct ChainErr {
+        msg: &'static str,
+        source: Option<Box<ChainErr>>,
+    }
+
+    impl fmt::Display for ChainErr {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(self.msg)
+        }
+    }
+
+    impl std::error::Error for ChainErr {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            self.source.as_deref().map(|s| s as _)
+        }
+    }
+
+    fn chain(parts: &[&'static str]) -> ChainErr {
+        let mut cur: Option<Box<ChainErr>> = None;
+        for &msg in parts.iter().rev() {
+            cur = Some(Box::new(ChainErr { msg, source: cur }));
+        }
+        *cur.unwrap()
+    }
+
+    #[test]
+    fn detects_only_http2_protocol_errors_in_error_chain() {
+        assert!(is_http2_protocol_chain(&chain(&[
+            "error sending request",
+            "client error (SendRequest)",
+            "http2 error",
+            "stream error detected: unspecific protocol error detected",
+        ])));
+        assert!(is_http2_protocol_chain(&chain(&[
+            "http2 error",
+            "connection error detected: protocol error",
+        ])));
+        assert!(!is_http2_protocol_chain(&chain(&[
+            "error sending request",
+            "http2 error",
+            "stream error detected: refused stream",
+        ])));
+        assert!(!is_http2_protocol_chain(&chain(&[
+            "error sending request",
+            "operation timed out",
+        ])));
+    }
+
+    #[test]
+    fn detects_typed_h2_reason_even_under_hyper_body_wrapper() {
+        #[derive(Debug)]
+        struct BodyWrap(h2::Error);
+        impl fmt::Display for BodyWrap {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("error reading a body from connection")
+            }
+        }
+        impl std::error::Error for BodyWrap {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+
+        let proto_err = BodyWrap(h2::Error::from(h2::Reason::PROTOCOL_ERROR));
+        assert!(is_http2_protocol_chain(&proto_err));
+
+        let h11_req = BodyWrap(h2::Error::from(h2::Reason::HTTP_1_1_REQUIRED));
+        assert!(is_http2_protocol_chain(&h11_req));
+
+        let refused = BodyWrap(h2::Error::from(h2::Reason::REFUSED_STREAM));
+        assert!(!is_http2_protocol_chain(&refused));
+    }
 }

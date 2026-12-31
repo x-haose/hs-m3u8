@@ -5,9 +5,10 @@ mod classify;
 mod client;
 mod speed;
 
+use std::collections::HashSet;
 use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use hs_m3u8_hls::ByteRange;
@@ -21,7 +22,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use self::classify::classify;
+use self::classify::{classify, is_http2_protocol_error};
 use self::client::{Clients, Cookies};
 use self::speed::Pace;
 pub(crate) use self::speed::Transfer;
@@ -427,11 +428,28 @@ impl Http {
             }),
             if_range: None,
         };
-        let (url, response, clock) = self.send(purpose, url, &request, cancel).await?;
-        check_status(&response, &url, range)?;
-        self.streaming(url, response, clock, held)
-            .read_to_end(Vec::new(), body_limit(purpose), purpose, range, cancel)
+        let (final_url, response, clock) = self.send(purpose, url, &request, cancel).await?;
+        check_status(&response, &final_url, range)?;
+        let mut stream = self.streaming(final_url, response, clock, held);
+        match stream
+            .read_into_response(Vec::new(), body_limit(purpose), purpose, range, cancel)
             .await
+        {
+            Ok(resp) => Ok(resp),
+            Err(err) => {
+                if !stream.h2_downgraded {
+                    return Err(err);
+                }
+                drop(stream);
+                let held_retry = self.acquire(purpose, permit, cancel).await?;
+                let (retry_url, retry_resp, retry_clock) =
+                    self.send(purpose, url, &request, cancel).await?;
+                check_status(&retry_resp, &retry_url, range)?;
+                self.streaming(retry_url, retry_resp, retry_clock, held_retry)
+                    .read_to_end(Vec::new(), body_limit(purpose), purpose, range, cancel)
+                    .await
+            }
+        }
     }
 
     /// 发出 GET `url`、收到响应头即返回，响应体由调用方读（见 [`Streaming`]）；用于文件任务、认出地址是什么与取回小资
@@ -481,22 +499,34 @@ impl Http {
             unsent: true,
         };
         let parts = self.prepare(purpose, url).await.map_err(unsent)?;
-        let mut builder = self
-            .request(http_method(method), false, &parts)
-            .map_err(unsent)?;
-        if let Some(body) = body {
-            if parts.headers.iter().any(|(name, _)| is_content_type(name)) {
-                let cause = "带了请求体时 Content-Type 随请求体给出，回调不能另加";
-                return Err(unsent(Error::Hook {
-                    hook: HookKind::Request,
-                    cause: cause.into(),
-                }));
-            }
-            builder = builder
-                .header(CONTENT_TYPE, &body.content_type)
-                .body(body.data.clone());
+        if body.is_some() && parts.headers.iter().any(|(name, _)| is_content_type(name)) {
+            let cause = "带了请求体时 Content-Type 随请求体给出，回调不能另加";
+            return Err(unsent(Error::Hook {
+                hook: HookKind::Request,
+                cause: cause.into(),
+            }));
         }
-        let (response, clock) = self.dispatch(builder, &parts.url, cancel).await?;
+        let req_method = http_method(method);
+        let (mut client, mut used_http1) = self.clients.get(&parts.url).map_err(unsent)?;
+        let (response, clock) = loop {
+            let mut builder = Self::build_request(&client, req_method.clone(), false, &parts);
+            if let Some(body) = body {
+                builder = builder
+                    .header(CONTENT_TYPE, &body.content_type)
+                    .body(body.data.clone());
+            }
+            match self.dispatch_raw(builder, cancel).await {
+                Ok(ok) => break ok,
+                Err(RawSendError::Reqwest(e))
+                    if method == Method::Get && !used_http1 && is_http2_protocol_error(&e) =>
+                {
+                    let origins = fallback_origins(&parts.url, &e);
+                    client = self.clients.fallback_http1(&origins).map_err(unsent)?;
+                    used_http1 = true;
+                }
+                Err(raw) => return Err(raw.into_send_failure(&parts.url)),
+            }
+        };
         let held = Held {
             transfer: self.limits.admit(Pace::Free).await,
             _permit: None,
@@ -517,6 +547,8 @@ impl Http {
             response,
             clock,
             observer: self.observer.clone(),
+            http1_origins: self.clients.http1_origins(),
+            h2_downgraded: false,
             held,
         }
     }
@@ -623,29 +655,37 @@ impl Http {
         request: &RangeRequest,
         cancel: &CancellationToken,
     ) -> Result<(reqwest::Response, Clock), Error> {
-        let mut builder = self.request(reqwest::Method::GET, navigate, parts)?;
-        if let Some(Span { start, end }) = request.span {
-            let range = match end {
-                Some(end) => format!("bytes={start}-{}", end - 1),
-                None => format!("bytes={start}-"),
-            };
-            builder = builder.header(RANGE, range);
+        let (mut client, mut used_http1) = self.clients.get(&parts.url)?;
+        loop {
+            let mut builder = Self::build_request(&client, reqwest::Method::GET, navigate, parts);
+            if let Some(Span { start, end }) = request.span {
+                let range = match end {
+                    Some(end) => format!("bytes={start}-{}", end - 1),
+                    None => format!("bytes={start}-"),
+                };
+                builder = builder.header(RANGE, range);
+            }
+            if let Some(validator) = &request.if_range {
+                builder = builder.header(IF_RANGE, validator);
+            }
+            match self.dispatch_raw(builder, cancel).await {
+                Ok(ok) => return Ok(ok),
+                Err(RawSendError::Reqwest(e)) if !used_http1 && is_http2_protocol_error(&e) => {
+                    let origins = fallback_origins(&parts.url, &e);
+                    client = self.clients.fallback_http1(&origins)?;
+                    used_http1 = true;
+                }
+                Err(raw) => return Err(raw.into_send_failure(&parts.url).error),
+            }
         }
-        if let Some(validator) = &request.if_range {
-            builder = builder.header(IF_RANGE, validator);
-        }
-        self.dispatch(builder, &parts.url, cancel)
-            .await
-            .map_err(|failure| failure.error)
     }
 
-    /// 发出请求 `builder`（发往 `url`，用于错误信息），收到响应头即返回；读空闲超时从发出时算起。
-    async fn dispatch(
+    /// 发出请求 `builder`，收到响应头即返回；读空闲超时从发出时算起。
+    async fn dispatch_raw(
         &self,
         builder: reqwest::RequestBuilder,
-        url: &Url,
         cancel: &CancellationToken,
-    ) -> Result<(reqwest::Response, Clock), SendFailure> {
+    ) -> Result<(reqwest::Response, Clock), RawSendError> {
         let clock = Clock {
             idle: self.timeouts.read_idle,
             total: match self.deadline {
@@ -656,42 +696,32 @@ impl Http {
             paused: Duration::ZERO,
         };
         let sent = tokio::select! {
-            _ = cancel.cancelled() => return Err(SendFailure {
-                error: Error::Cancelled,
-                unsent: false,
-            }),
+            _ = cancel.cancelled() => return Err(RawSendError::Cancelled),
             sent = tokio::time::timeout(clock.remaining(), builder.send()) => sent,
         };
         match sent {
             Ok(Ok(response)) => Ok((response, clock)),
-            Ok(Err(e)) => Err(SendFailure {
-                // 连接（含 TLS 握手、经代理的隧道）没建成：请求还没写出
-                unsent: e.is_connect(),
-                error: http_error(url, classify(e)),
-            }),
-            Err(_) => Err(SendFailure {
-                unsent: false,
-                error: http_error(url, HttpErrorKind::Timeout),
-            }),
+            Ok(Err(e)) => Err(RawSendError::Reqwest(e)),
+            Err(_) => Err(RawSendError::Timeout),
         }
     }
 
-    /// 用 `method` 发出 `parts` 请求，带上它的请求头、按浏览器补的请求头（见 [`browser`]）与
+    /// 用 `client` 构造 `method` 请求，带上它的请求头、按浏览器补的请求头（见 [`browser`]）与
     /// `Accept-Encoding: identity`：本库不解压，要原样的字节（不带这个头即表示什么编码都接受，RFC 9110 12.5.3）。
-    fn request(
-        &self,
+    fn build_request(
+        client: &reqwest::Client,
         method: reqwest::Method,
         navigate: bool,
         parts: &RequestParts,
-    ) -> Result<reqwest::RequestBuilder, Error> {
-        let mut builder = self.clients.get()?.request(method, parts.url.as_str());
+    ) -> reqwest::RequestBuilder {
+        let mut builder = client.request(method, parts.url.as_str());
         for (name, value) in &parts.headers {
             builder = builder.header(name, value);
         }
         for (name, value) in browser::headers(navigate, &parts.url, &parts.headers) {
             builder = builder.header(name, value);
         }
-        Ok(builder.header(ACCEPT_ENCODING, "identity"))
+        builder.header(ACCEPT_ENCODING, "identity")
     }
 
     /// 第 `attempt` 次失败后的等待，抖动由地址与次数的哈希决定。
@@ -765,6 +795,44 @@ impl From<Error> for OpenFailure {
     }
 }
 
+/// 收集需要回落 HTTP/1.1 的源站（初始请求源站与重定向失败落点源站）。
+fn fallback_origins(url: &Url, error: &reqwest::Error) -> Vec<url::Origin> {
+    let mut origins = vec![url.origin()];
+    if let Some(err_url) = error.url() {
+        let err_origin = err_url.origin();
+        if !origins.contains(&err_origin) {
+            origins.push(err_origin);
+        }
+    }
+    origins
+}
+
+enum RawSendError {
+    Cancelled,
+    Timeout,
+    Reqwest(reqwest::Error),
+}
+
+impl RawSendError {
+    fn into_send_failure(self, url: &Url) -> SendFailure {
+        match self {
+            RawSendError::Cancelled => SendFailure {
+                error: Error::Cancelled,
+                unsent: false,
+            },
+            RawSendError::Timeout => SendFailure {
+                unsent: false,
+                error: http_error(url, HttpErrorKind::Timeout),
+            },
+            RawSendError::Reqwest(e) => SendFailure {
+                // 连接（含 TLS 握手、经代理的隧道）没建成：请求还没写出
+                unsent: e.is_connect(),
+                error: http_error(url, classify(e)),
+            },
+        }
+    }
+}
+
 /// 没收到响应的一次请求。
 pub(crate) struct SendFailure {
     pub error: Error,
@@ -814,6 +882,8 @@ pub(crate) struct Streaming {
     response: reqwest::Response,
     clock: Clock,
     observer: Option<Arc<dyn Observer>>,
+    http1_origins: Arc<Mutex<HashSet<url::Origin>>>,
+    h2_downgraded: bool,
     held: Held,
 }
 
@@ -871,6 +941,18 @@ impl Streaming {
         range: Option<ByteRange>,
         cancel: &CancellationToken,
     ) -> Result<Response, Error> {
+        self.read_into_response(body, limit, purpose, range, cancel)
+            .await
+    }
+
+    async fn read_into_response(
+        &mut self,
+        body: Vec<u8>,
+        limit: Option<u64>,
+        purpose: Purpose,
+        range: Option<ByteRange>,
+        cancel: &CancellationToken,
+    ) -> Result<Response, Error> {
         let final_url = self.final_url().clone();
         let server_time = self.server_time();
         Response {
@@ -878,13 +960,7 @@ impl Streaming {
             server_time,
             body,
         }
-        .read(
-            limit,
-            purpose,
-            range,
-            MediaReader::Remote(&mut self),
-            cancel,
-        )
+        .read(limit, purpose, range, MediaReader::Remote(self), cancel)
         .await
     }
 
@@ -920,7 +996,22 @@ impl Streaming {
             _ = cancel.cancelled() => return Err(Error::Cancelled),
             chunk = tokio::time::timeout(self.clock.remaining(), self.response.chunk()) => chunk
                 .map_err(|_| http_error(&self.url, HttpErrorKind::Timeout))?
-                .map_err(|e| http_error(&self.url, classify(e)))?,
+                .map_err(|e| {
+                    if self.response.version() == http::Version::HTTP_2
+                        && is_http2_protocol_error(&e)
+                    {
+                        self.h2_downgraded = true;
+                        let mut set = self
+                            .http1_origins
+                            .lock()
+                            .expect("源站降级集合持锁期间不会 panic");
+                        for origin in fallback_origins(&self.url, &e) {
+                            set.insert(origin);
+                        }
+                        set.insert(self.response.url().origin());
+                    }
+                    http_error(&self.url, classify(e))
+                })?,
         };
         let Some(chunk) = chunk else { return Ok(None) };
         self.held.transfer.charge(chunk.len());

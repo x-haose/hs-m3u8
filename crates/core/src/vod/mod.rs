@@ -4,7 +4,7 @@ mod plan;
 
 use std::cmp::Reverse;
 use std::ops::Range;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, RwLock};
 
 use hs_m3u8_hls::{InitSection, Segment};
 use hs_m3u8_remux::{Container, Streams};
@@ -41,7 +41,7 @@ use crate::{
 pub(crate) struct DownloadTarget<'a> {
     pub dir: &'a WorkDir,
     pub track_kinds: &'a [TrackKind],
-    pub manifest: &'a OnceLock<Arc<VodManifest>>,
+    pub manifest: &'a RwLock<Option<Arc<VodManifest>>>,
     pub priority: PriorityTarget,
     pub merge: Option<(&'a [Streams], Container)>,
 }
@@ -94,7 +94,6 @@ pub(crate) async fn download(
             plan = planner(lead_in)?;
         }
     }
-    let plan = plan;
     progress.send_modify(|p| {
         p.stage = Stage::Downloading;
         for (track, (total, gap)) in plan.track_counts().enumerate() {
@@ -106,13 +105,16 @@ pub(crate) async fn download(
     });
     let inits = store_inits(&direct, &plan, dir, &mut stored, progress, cancel).await?;
     plan.check_inits(&inits)?;
-    let names = names(&plan, &inits);
-    let _ = manifest.set(Arc::new(build_manifest(&names, track_kinds)));
+    let mut names = names(&plan, &inits);
     fetcher.observed.load(dir, names.clone(), cancel).await?;
     if !verified {
         verify_completed(fetcher, &plan, &names, dir, cancel).await?;
     }
 
+    *manifest
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+        Some(Arc::new(build_manifest(&names, track_kinds)));
     let mut items = items(&plan, &names, layout);
     if let Some((streams, container)) = merge {
         let heads = plan
@@ -129,9 +131,90 @@ pub(crate) async fn download(
         .into_iter()
         .enumerate()
         .collect();
-        let streams = streams.to_vec();
+        let streams_vec = streams.to_vec();
         let root = layout.root().to_path_buf();
-        blocking(move || output::check_merge(&streams, &groups, container, &root)).await??;
+        let check_groups = groups.clone();
+        let check_streams = streams_vec.clone();
+        let check_root = root.clone();
+        let check_res = blocking(move || {
+            output::check_merge(&check_streams, &check_groups, container, &check_root)
+        })
+        .await?;
+        if let Err(err) = check_res {
+            let can_filter_ads = plan.clip().is_none()
+                && plan.groups.len() >= 2
+                && matches!(
+                    err,
+                    Error::Unsupported(crate::Unsupported::Merge(
+                        crate::MergeUnsupported::ParamsChanged { .. }
+                            | crate::MergeUnsupported::LayoutChanged { .. }
+                            | crate::MergeUnsupported::ConfigChanged { .. }
+                    ))
+                );
+            let dominant = if can_filter_ads {
+                let durations_us = plan.group_durations_us();
+                blocking(move || {
+                    output::pick_dominant_compatible_groups(
+                        &streams_vec,
+                        &groups,
+                        &durations_us,
+                        container,
+                        &root,
+                    )
+                })
+                .await??
+            } else {
+                None
+            };
+            let Some(keep) = dominant else {
+                return Err(err);
+            };
+            // 从进度中扣除被剔除异构短插播组的计划总数与已预取首片计数
+            let mut dropped_head_stats: Vec<(usize, u64, u64)> = Vec::new();
+            let mut dropped_totals = vec![0usize; plan.tracks.len()];
+            for (g_idx, ranges) in plan.groups.iter().enumerate() {
+                if keep[g_idx] {
+                    continue;
+                }
+                for (track, range) in ranges.iter().enumerate() {
+                    if range.is_empty() {
+                        continue;
+                    }
+                    dropped_totals[track] += range.len();
+                    let head_name = names[track][range.start];
+                    let head_path = layout.segment(track, &head_name);
+                    let head_len = tokio::fs::metadata(&head_path).await.map_or(0, |m| m.len());
+                    dropped_head_stats.push((track, head_name.duration_us, head_len));
+                }
+            }
+            progress.send_modify(|p| {
+                for (track, count) in dropped_totals.iter().enumerate() {
+                    if *count > 0 {
+                        p.segments_of(track, |s| s.total = s.total.saturating_sub(*count));
+                    }
+                }
+                for &(track, dur_us, len) in &dropped_head_stats {
+                    p.remove_segment(track, dur_us, len);
+                }
+            });
+            let keep_seg = plan.retain_groups(&keep);
+            let new_starts = plan.segment_starts_us();
+            for t in 0..plan.tracks.len() {
+                let mut mask = keep_seg[t].iter().copied();
+                names[t].retain(|_| mask.next().unwrap_or(false));
+                let mut mask_items = keep_seg[t].iter().copied();
+                items[t].retain(|_| mask_items.next().unwrap_or(false));
+                for (slot, &start_us) in items[t].iter_mut().zip(&new_starts[t]) {
+                    if let Some(item) = slot.as_mut() {
+                        item.start_us = start_us;
+                    }
+                }
+            }
+            *manifest
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(Arc::new(build_manifest(&names, track_kinds)));
+        }
     }
     let rest = items.into_iter().flatten().flatten().collect();
     fetcher.set_priority_source(priority);

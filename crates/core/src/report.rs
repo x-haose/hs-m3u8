@@ -224,11 +224,15 @@ impl Progress {
 
     /// 已落盘的音视频分片经相邻时间戳核对后确认截断，从进度扣除。
     pub(crate) fn remove_segment(&mut self, track: usize, duration_us: u64, len: u64) {
-        self.segments_of(track, |s| s.done -= 1);
-        self.tracks[track].bytes -= len;
-        self.bytes -= len;
+        self.segments_of(track, |s| s.done = s.done.saturating_sub(1));
+        self.tracks[track].bytes = self.tracks[track].bytes.saturating_sub(len);
+        if self.tracks[track].kind.counted() {
+            self.bytes = self.bytes.saturating_sub(len);
+        }
         if track == 0 {
-            self.duration -= Duration::from_micros(duration_us);
+            self.duration = self
+                .duration
+                .saturating_sub(Duration::from_micros(duration_us));
         }
     }
 
