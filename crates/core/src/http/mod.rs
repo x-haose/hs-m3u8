@@ -428,31 +428,19 @@ impl Http {
             }),
             if_range: None,
         };
-        let was_http1 = self
-            .clients
-            .http1_origins()
-            .lock()
-            .expect("源站降级集合持锁期间不会 panic")
-            .contains(&url.origin());
         let (final_url, response, clock) = self.send(purpose, url, &request, cancel).await?;
         check_status(&response, &final_url, range)?;
-        match self
-            .streaming(final_url.clone(), response, clock, held)
-            .read_to_end(Vec::new(), body_limit(purpose), purpose, range, cancel)
+        let mut stream = self.streaming(final_url, response, clock, held);
+        match stream
+            .read_into_response(Vec::new(), body_limit(purpose), purpose, range, cancel)
             .await
         {
             Ok(resp) => Ok(resp),
             Err(err) => {
-                let downgraded_mid_body = !was_http1
-                    && self
-                        .clients
-                        .http1_origins()
-                        .lock()
-                        .expect("源站降级集合持锁期间不会 panic")
-                        .contains(&final_url.origin());
-                if !downgraded_mid_body {
+                if !stream.h2_downgraded {
                     return Err(err);
                 }
+                drop(stream);
                 let held_retry = self.acquire(purpose, permit, cancel).await?;
                 let (retry_url, retry_resp, retry_clock) =
                     self.send(purpose, url, &request, cancel).await?;
@@ -560,6 +548,7 @@ impl Http {
             clock,
             observer: self.observer.clone(),
             http1_origins: self.clients.http1_origins(),
+            h2_downgraded: false,
             held,
         }
     }
@@ -894,6 +883,7 @@ pub(crate) struct Streaming {
     clock: Clock,
     observer: Option<Arc<dyn Observer>>,
     http1_origins: Arc<Mutex<HashSet<url::Origin>>>,
+    h2_downgraded: bool,
     held: Held,
 }
 
@@ -951,6 +941,18 @@ impl Streaming {
         range: Option<ByteRange>,
         cancel: &CancellationToken,
     ) -> Result<Response, Error> {
+        self.read_into_response(body, limit, purpose, range, cancel)
+            .await
+    }
+
+    async fn read_into_response(
+        &mut self,
+        body: Vec<u8>,
+        limit: Option<u64>,
+        purpose: Purpose,
+        range: Option<ByteRange>,
+        cancel: &CancellationToken,
+    ) -> Result<Response, Error> {
         let final_url = self.final_url().clone();
         let server_time = self.server_time();
         Response {
@@ -958,13 +960,7 @@ impl Streaming {
             server_time,
             body,
         }
-        .read(
-            limit,
-            purpose,
-            range,
-            MediaReader::Remote(&mut self),
-            cancel,
-        )
+        .read(limit, purpose, range, MediaReader::Remote(self), cancel)
         .await
     }
 
@@ -1001,7 +997,10 @@ impl Streaming {
             chunk = tokio::time::timeout(self.clock.remaining(), self.response.chunk()) => chunk
                 .map_err(|_| http_error(&self.url, HttpErrorKind::Timeout))?
                 .map_err(|e| {
-                    if is_http2_protocol_error(&e) {
+                    if self.response.version() == http::Version::HTTP_2
+                        && is_http2_protocol_error(&e)
+                    {
+                        self.h2_downgraded = true;
                         let mut set = self
                             .http1_origins
                             .lock()

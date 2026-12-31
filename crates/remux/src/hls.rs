@@ -154,10 +154,11 @@ pub fn compatible_group_classes(
                 .and_then(|opened| primed(opened, layout, references)),
             );
             match res {
-                Ok(_) => {
+                Ok(Some(_)) => {
                     matched_class = Some(class_idx);
                     break;
                 }
+                Ok(None) => return Ok(Vec::new()),
                 Err(Error::Unsupported(
                     Unsupported::ParamsChanged { .. }
                     | Unsupported::LayoutChanged { .. }

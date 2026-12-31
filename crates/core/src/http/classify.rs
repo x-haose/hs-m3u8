@@ -74,26 +74,58 @@ fn is_http2_protocol_chain(error: &(dyn std::error::Error + 'static)) -> bool {
     let mut saw_h2 = false;
     let mut next: Option<&(dyn std::error::Error + 'static)> = Some(error);
     while let Some(layer) = next {
+        let mut inner = layer;
+        loop {
+            if let Some(h2_err) = inner.downcast_ref::<h2::Error>() {
+                if h2_err.is_io() {
+                    return false;
+                }
+                if let Some(reason) = h2_err.reason() {
+                    return is_http2_fallback_reason(reason);
+                }
+                saw_h2 = true;
+            }
+            match inner
+                .downcast_ref::<io::Error>()
+                .and_then(io::Error::get_ref)
+            {
+                Some(wrapped) => inner = wrapped,
+                None => break,
+            }
+        }
         let lower = layer.to_string().to_ascii_lowercase();
         if lower.contains("http2 error") {
             saw_h2 = true;
         }
-        if saw_h2
-            && (lower.contains("protocol error")
-                || lower.contains("endpoint requires http/1.1")
-                || lower.contains("http_1_1_required")
-                || lower.contains("header compression context")
-                || lower.contains("compression error")
-                || lower.contains("frame with invalid size")
-                || lower.contains("frame size error")
-                || lower.contains("malformed")
-                || lower.contains("invalid header"))
-        {
+        if saw_h2 && has_http2_protocol_detail(&lower) {
             return true;
         }
         next = layer.source();
     }
     false
+}
+
+fn is_http2_fallback_reason(reason: h2::Reason) -> bool {
+    matches!(
+        reason,
+        h2::Reason::PROTOCOL_ERROR
+            | h2::Reason::HTTP_1_1_REQUIRED
+            | h2::Reason::COMPRESSION_ERROR
+            | h2::Reason::FRAME_SIZE_ERROR
+            | h2::Reason::INADEQUATE_SECURITY
+    )
+}
+
+fn has_http2_protocol_detail(lower: &str) -> bool {
+    lower.contains("protocol error")
+        || lower.contains("endpoint requires http/1.1")
+        || lower.contains("http_1_1_required")
+        || lower.contains("header compression context")
+        || lower.contains("compression error")
+        || lower.contains("frame with invalid size")
+        || lower.contains("frame size error")
+        || lower.contains("malformed")
+        || lower.contains("invalid header")
 }
 
 /// 错误本身与各层原因的说明，以「：」相连。
@@ -188,5 +220,30 @@ mod tests {
             "error sending request",
             "operation timed out",
         ])));
+    }
+
+    #[test]
+    fn detects_typed_h2_reason_even_under_hyper_body_wrapper() {
+        #[derive(Debug)]
+        struct BodyWrap(h2::Error);
+        impl fmt::Display for BodyWrap {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("error reading a body from connection")
+            }
+        }
+        impl std::error::Error for BodyWrap {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+
+        let proto_err = BodyWrap(h2::Error::from(h2::Reason::PROTOCOL_ERROR));
+        assert!(is_http2_protocol_chain(&proto_err));
+
+        let h11_req = BodyWrap(h2::Error::from(h2::Reason::HTTP_1_1_REQUIRED));
+        assert!(is_http2_protocol_chain(&h11_req));
+
+        let refused = BodyWrap(h2::Error::from(h2::Reason::REFUSED_STREAM));
+        assert!(!is_http2_protocol_chain(&refused));
     }
 }

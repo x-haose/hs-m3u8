@@ -23,6 +23,7 @@ hs-m3u8-hls.workspace = true
 hs-m3u8-remux.workspace = true
 hs-m3u8-subtitle.workspace = true
 hs-m3u8-sysproxy.workspace = true
+h2.workspace = true
 http.workspace = true
 httpdate.workspace = true
 reqwest.workspace = true

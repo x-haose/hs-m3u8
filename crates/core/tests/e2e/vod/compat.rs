@@ -226,3 +226,86 @@ main_3.ts
         "{err:?}"
     );
 }
+
+/// 恰好 188 字节的 `GIF89a` 伪装头（首字节 `'G' == 0x47`，第 188 字节恰好为真 TS 首包 `0x47`）仍能准确剥离并无损合并；
+/// 而 `< 376` 字节的纯 GIF 图（如 Nginx 43 字节 `empty_gif`）绝不被误认作裸 TS 落盘。
+#[tokio::test(flavor = "multi_thread")]
+async fn gif_188_camouflaged_ts_strips_cleanly_while_tiny_empty_gif_is_rejected() {
+    let dir = test_dir("camo_gif_188_and_empty_gif");
+    let server = Server::start().await;
+    let mut gif_188 = vec![0u8; 188];
+    gif_188[..6].copy_from_slice(b"GIF89a");
+
+    let wrap_gif = |ts: &[u8]| [gif_188.as_slice(), ts].concat();
+    server.put("seg0.ts", wrap_gif(&fixture("ts_a/seg0.ts")));
+    server.put("seg1.ts", wrap_gif(&fixture("ts_a/seg1.ts")));
+    server.put(
+        "ok.m3u8",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nseg0.ts\n#EXTINF:1,\nseg1.ts\n#EXT-X-ENDLIST\n",
+    );
+    let output = run(request(server.url("ok.m3u8"), &dir)).await.unwrap();
+    assert_output(&output, &expected_ts_a(&dir));
+
+    let bad_dir = test_dir("camo_reject_43b_empty_gif");
+    let mut empty_gif = vec![0u8; 43];
+    empty_gif[..6].copy_from_slice(b"GIF89a");
+    server.put("empty.ts", empty_gif);
+    server.put(
+        "bad.m3u8",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nempty.ts\n#EXT-X-ENDLIST\n",
+    );
+    let err = run(request(server.url("bad.m3u8"), &bad_dir))
+        .await
+        .unwrap_err();
+    let err_text = err.to_string();
+    assert!(
+        err_text.contains("47 49 46 38 39 61"),
+        "43 字节 GIF 须作为未识别分片拒绝，实际错误：{err:?}"
+    );
+}
+
+/// 当后续大组首片无关键帧（`NoKeyframe`，`judgeable` 返回 `Ok(None)`）无法仅凭首片判定兼容性时，
+/// 严禁将其误归入组 0 贴片广告类并误删组 1 正片片头，而应中止删组并在最终合并核验时报出 `ParamsChanged`。
+#[tokio::test(flavor = "multi_thread")]
+async fn unjudgeable_no_keyframe_head_group_never_deletes_feature_intro() {
+    let dir = test_dir("vod_unjudgeable_head_group_no_delete");
+    let server = Server::start().await;
+    // 组 0：10s 320x180 广告；组 1：30s 160x90 正片片头；组 2：300s 160x90 正片主体（首片无关键帧）
+    server.put("ad.ts", fixture("ts_a/seg0.ts"));
+    server.put("intro.ts", fixture("ts_long_gop/seg0.ts"));
+    server.put("body_no_kf.ts", fixture("ts_long_gop/seg1.ts"));
+    server.put("body_kf.ts", fixture("ts_long_gop/seg0.ts"));
+    server.put(
+        "index.m3u8",
+        "\
+#EXTM3U
+#EXT-X-TARGETDURATION:150
+#EXTINF:10.0,
+ad.ts
+#EXT-X-DISCONTINUITY
+#EXTINF:30.0,
+intro.ts
+#EXT-X-DISCONTINUITY
+#EXTINF:150.0,
+body_no_kf.ts
+#EXTINF:150.0,
+body_kf.ts
+#EXT-X-ENDLIST
+",
+    );
+
+    let err = run(request(server.url("index.m3u8"), &dir))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::Unsupported(Unsupported::Merge(
+                MergeUnsupported::ParamsChanged { .. } | MergeUnsupported::LayoutChanged { .. }
+            ))
+        ),
+        "{err:?}"
+    );
+    // 组 1 正片片头必须被完整下载而非被当作广告跳过
+    assert_eq!(server.hits("intro.ts"), 1);
+}

@@ -65,14 +65,17 @@ const MAX_CAMO_PREFIX: usize = 64 * 1024;
 /// 识别伪装头之后的 TS 至少连续验证的包数，防止图片压缩字节偶然碰撞 `0x47`。
 const CAMO_VERIFY_PACKETS: usize = 4;
 
-/// 验证非 PAT 起头分片时向后核对同 PID 复现的最大包数。
-const CAMO_PID_SCAN_PACKETS: usize = 16;
+/// 验证非 PSI/PES 起头延续分片时向后核对同 PID 复现的最大包数。
+const CAMO_PID_SCAN_PACKETS: usize = 32;
+
+fn is_gif_magic(data: &[u8]) -> bool {
+    data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a")
+}
 
 fn has_camouflage_magic(data: &[u8]) -> bool {
     data.starts_with(b"\x89PNG\r\n\x1a\n")
         || data.starts_with(&[0xff, 0xd8, 0xff])
-        || data.starts_with(b"GIF87a")
-        || data.starts_with(b"GIF89a")
+        || is_gif_magic(data)
         || (data.len() >= 14 && data.starts_with(b"BM") && data[6..10] == [0, 0, 0, 0])
         || (data.len() >= 12 && data.starts_with(b"RIFF") && &data[8..12] == b"WEBP")
 }
@@ -117,26 +120,83 @@ fn is_valid_unscrambled_ts_packet(pkt: &[u8]) -> bool {
     }
 }
 
-fn is_valid_psi_start_packet(pkt: &[u8]) -> bool {
-    let pid = ts_packet_pid(pkt);
-    if !matches!(pid, 0x0000 | 0x0011) || (pkt[1] & 0x40) == 0 {
-        return false;
-    }
-    let payload_start = match (pkt[3] >> 4) & 0x03 {
+fn ts_payload_offset(pkt: &[u8]) -> Option<usize> {
+    let offset = match (pkt[3] >> 4) & 0x03 {
         0b01 => 4usize,
         0b11 => 5usize + usize::from(pkt[4]),
-        _ => return false,
+        _ => return None,
     };
-    if payload_start >= TS_PACKET {
+    (offset < TS_PACKET).then_some(offset)
+}
+
+fn is_valid_psi_start_packet(pkt: &[u8]) -> bool {
+    if (pkt[1] & 0x40) == 0 {
         return false;
     }
+    let pid = ts_packet_pid(pkt);
+    let Some(payload_start) = ts_payload_offset(pkt) else {
+        return false;
+    };
     let pointer = usize::from(pkt[payload_start]);
-    let table_id_pos = payload_start + 1 + pointer;
-    if table_id_pos >= TS_PACKET {
+    let sec_pos = payload_start + 1 + pointer;
+    if sec_pos + 3 > TS_PACKET {
         return false;
     }
-    let table_id = pkt[table_id_pos];
-    (pid == 0x0000 && table_id == 0x00) || (pid == 0x0011 && matches!(table_id, 0x42 | 0x46))
+    let table_id = pkt[sec_pos];
+    let b1 = pkt[sec_pos + 1];
+    let b2 = pkt[sec_pos + 2];
+    if (b1 & 0x80) == 0 {
+        return false;
+    }
+    let section_length = (usize::from(b1 & 0x0f) << 8) | usize::from(b2);
+    if !(9..=1021).contains(&section_length) {
+        return false;
+    }
+    let valid_table = match (pid, table_id) {
+        (0x0000, 0x00) => (b1 & 0x40) == 0,
+        (0x0010, 0x40 | 0x41) | (0x0011, 0x42 | 0x46) => true,
+        (0x0020..=0x1ffe, 0x02) => {
+            if (b1 & 0x40) != 0 || section_length < 13 {
+                return false;
+            }
+            if sec_pos + 12 <= TS_PACKET {
+                let prog_info_len =
+                    (usize::from(pkt[sec_pos + 10] & 0x0f) << 8) | usize::from(pkt[sec_pos + 11]);
+                if prog_info_len > section_length - 13 {
+                    return false;
+                }
+            }
+            true
+        }
+        _ => false,
+    };
+    if !valid_table {
+        return false;
+    }
+    let sec_end = sec_pos + 3 + section_length;
+    if sec_end < TS_PACKET {
+        let next_byte = pkt[sec_end];
+        if next_byte != 0xff && (sec_end + 2 >= TS_PACKET || (pkt[sec_end + 1] & 0x80) == 0) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_valid_pes_start_packet(pkt: &[u8]) -> bool {
+    if (pkt[1] & 0x40) == 0 {
+        return false;
+    }
+    let pid = ts_packet_pid(pkt);
+    if !(0x0020..=0x1ffe).contains(&pid) {
+        return false;
+    }
+    let Some(payload_start) = ts_payload_offset(pkt) else {
+        return false;
+    };
+    payload_start + 4 <= TS_PACKET
+        && pkt[payload_start..payload_start + 3] == [0x00, 0x00, 0x01]
+        && pkt[payload_start + 3] >= 0xbc
 }
 
 fn is_valid_ts_run(tail: &[u8]) -> bool {
@@ -147,13 +207,14 @@ fn is_valid_ts_run(tail: &[u8]) -> bool {
         }
     }
     let first_pkt = &tail[..TS_PACKET];
-    if is_valid_psi_start_packet(first_pkt) {
+    if is_valid_psi_start_packet(first_pkt) || is_valid_pes_start_packet(first_pkt) {
         return true;
     }
     let first_pid = ts_packet_pid(first_pkt);
     if first_pid == 0x1fff {
         return false;
     }
+    let first_cc = first_pkt[3] & 0x0f;
     let scan_packets = (tail.len() / TS_PACKET).min(CAMO_PID_SCAN_PACKETS);
     for k in 1..scan_packets {
         let at = k * TS_PACKET;
@@ -162,7 +223,8 @@ fn is_valid_ts_run(tail: &[u8]) -> bool {
             return false;
         }
         if ts_packet_pid(pkt) == first_pid {
-            return true;
+            let next_cc = pkt[3] & 0x0f;
+            return next_cc == ((first_cc + 1) & 0x0f) || next_cc == first_cc;
         }
     }
     false
@@ -195,7 +257,7 @@ pub fn read_head(reader: &mut (impl Read + Seek)) -> io::Result<Option<Head>> {
             start += tag.len();
             continue;
         }
-        if data.first() == Some(&0x47) && start == 0 {
+        if data.first() == Some(&0x47) && start == 0 && !is_gif_magic(data) {
             return Ok(
                 (data.len() < PROBE_LEN || data[TS_PACKET] == 0x47).then_some(Head {
                     format: Format::Ts,
@@ -612,11 +674,40 @@ mod tests {
         let bmp_wrapped = [bmp_prefix.as_slice(), &valid_ts].concat();
         assert_eq!(camouflaged_ts_offset(&bmp_wrapped), Some(848));
 
-        // PNG 与 GIF89a（首字节 'G' == 0x47）伪装头均可准确剥离
+        // PNG 与 GIF89a（首字节 'G' == 0x47，含恰好 188 字节 GIF 伪装头）均可准确剥离，且小 GIF 图绝不被 read_head 误认作裸 TS
         let png_wrapped = [&b"\x89PNG\r\n\x1a\n"[..], &[0u8; 120], &valid_ts].concat();
         assert_eq!(camouflaged_ts_offset(&png_wrapped), Some(128));
         let gif_wrapped = [&b"GIF89a"[..], &[0u8; 58], &valid_ts].concat();
         assert_eq!(camouflaged_ts_offset(&gif_wrapped), Some(64));
+        let gif_188_wrapped = [&b"GIF89a"[..], &[0u8; 182], &valid_ts].concat();
+        assert_eq!(head(&gif_188_wrapped), None);
+        assert_eq!(camouflaged_ts_offset(&gif_188_wrapped), Some(188));
+        let tiny_empty_gif = [&b"GIF89a"[..], &[0u8; 37]].concat();
+        assert_eq!(head(&tiny_empty_gif), None);
+        assert_eq!(camouflaged_ts_offset(&tiny_empty_gif), None);
+
+        // 首包为孤立 PMT (PID=0x1000, table_id=0x02) 或单帧音频 PES (PID=0x0101)，后接 20 个连续视频包 (PID=0x0100) 时绝不误删首包
+        let mut video_run = vec![0u8; 20 * 188];
+        for (idx, pkt) in video_run.chunks_mut(188).enumerate() {
+            pkt[0] = 0x47;
+            pkt[1] = 0x01;
+            pkt[2] = 0x00;
+            pkt[3] = 0x10 | ((idx as u8) & 0x0f);
+        }
+        let mut pmt_pkt = vec![0xffu8; 188];
+        pmt_pkt[0..5].copy_from_slice(&[0x47, 0x50, 0x00, 0x10, 0x00]); // PID=0x1000, PUSI=1, pointer=0
+        pmt_pkt[5..18].copy_from_slice(&[
+            0x02, 0xb0, 0x0d, 0x00, 0x01, 0xc1, 0x00, 0x00, 0xe1, 0x00, 0xf0, 0x00,
+            0x12, // section_length=13, program_info_length=0 + CRC start
+        ]);
+        pmt_pkt[18..21].copy_from_slice(&[0x34, 0x56, 0x78]);
+        let bmp_pmt_ts = [bmp_prefix.as_slice(), &pmt_pkt, &video_run].concat();
+        assert_eq!(camouflaged_ts_offset(&bmp_pmt_ts), Some(848));
+
+        let mut audio_pes_pkt = vec![0u8; 188];
+        audio_pes_pkt[0..8].copy_from_slice(&[0x47, 0x41, 0x01, 0x10, 0x00, 0x00, 0x01, 0xc0]);
+        let bmp_audio_pes_ts = [bmp_prefix.as_slice(), &audio_pes_pkt, &video_run].concat();
+        assert_eq!(camouflaged_ts_offset(&bmp_audio_pes_ts), Some(848));
 
         // 纯图片与 HTML 不得误判
         assert_eq!(
