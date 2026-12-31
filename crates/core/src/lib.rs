@@ -68,7 +68,7 @@ mod workdir;
 
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -388,7 +388,7 @@ impl Engine {
         let info = Arc::new(JobInfo {
             incomplete: OnceLock::new(),
             tracks: self.track_info.then(OnceLock::new),
-            manifest: OnceLock::new(),
+            manifest: RwLock::new(None),
             priority: Arc::new(Mutex::new(None)),
         });
         let task = tokio::spawn(job::run(
@@ -677,7 +677,7 @@ pub struct JobControl<P = Progress> {
 struct JobInfo {
     incomplete: OnceLock<Clip>,
     tracks: Option<OnceLock<MasterInfo>>,
-    manifest: OnceLock<Arc<VodManifest>>,
+    manifest: RwLock<Option<Arc<VodManifest>>>,
     priority: fetch::PriorityTarget,
 }
 
@@ -737,7 +737,12 @@ impl JobControl<Progress> {
 
     /// 点播下载计划定稿后的完整分片清单（直播、只合并或尚未完成计划解析时为 None）。
     pub fn vod_manifest(&self) -> Option<Arc<VodManifest>> {
-        self.info.as_ref()?.manifest.get().cloned()
+        self.info
+            .as_ref()?
+            .manifest
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// 通知点播下载器优先拉取第 `track` 条轨从 `sequence` 起的预读窗口及伴随音轨/字幕轨同期分片（用于边下边播快进）。

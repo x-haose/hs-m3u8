@@ -59,6 +59,49 @@ const TS_PACKET: usize = 188;
 /// 识别格式要看的开头字节数：TS 的前两个包。
 const PROBE_LEN: usize = 2 * TS_PACKET;
 
+/// 允许前导伪装头（如 BMP / PNG / GIF / JPEG）的最大搜索字节数（64 KiB）。
+const MAX_CAMO_PREFIX: usize = 64 * 1024;
+
+/// 识别伪装头之后的 TS 至少连续验证的包数，防止 HTML/图片字节偶然碰撞 `0x47`。
+const CAMO_VERIFY_PACKETS: usize = 4;
+
+/// 扫描带前导伪装头（如 BMP / PNG / GIF / JPEG 等非 TS 前缀）的 MPEG-TS 起点偏移。
+///
+/// 要求从偏移 `offset >= 1` 起至少连续 4 个间隔 188 字节的合法 TS 包头
+/// （同步字节 `0x47`、无传输错误位、非保留 adaptation_field_control）。以 `0x47` 起头且非已知
+/// GIF 文件头的坏 TS 不会跳过首包，避免掩盖真正损坏的分片。
+pub fn camouflaged_ts_offset(data: &[u8]) -> Option<usize> {
+    let min_tail = CAMO_VERIFY_PACKETS * TS_PACKET;
+    if data.len() <= min_tail {
+        return None;
+    }
+    // 以 0x47 开头时仅放行明确是 GIF 图片伪装头（'G' == 0x47）的场景，绝不跳过坏 TS 首包
+    if data[0] == 0x47 && !data.starts_with(b"GIF8") {
+        return None;
+    }
+    let max_offset = (data.len() - min_tail).min(MAX_CAMO_PREFIX);
+    for offset in 1..=max_offset {
+        if is_valid_ts_run(&data[offset..]) {
+            return Some(offset);
+        }
+    }
+    None
+}
+
+fn is_valid_ts_run(tail: &[u8]) -> bool {
+    for k in 0..CAMO_VERIFY_PACKETS {
+        let at = k * TS_PACKET;
+        if tail[at] != 0x47 {
+            return false;
+        }
+        // TEI (transport_error_indicator) 须为 0，adaptation_field_control (bits 5..4) 不可为保留值 00
+        if tail[at + 1] & 0x80 != 0 || ((tail[at + 3] >> 4) & 0x03) == 0 {
+            return false;
+        }
+    }
+    true
+}
+
 /// ID3v1 标签的字节数（MP3 文件末尾，以 `TAG` 开头）。
 const ID3V1_LEN: usize = 128;
 
@@ -484,5 +527,40 @@ mod tests {
         let mut v2_2 = tag(0, &frame(b"PRIV", &priv_timestamp(1)), 0);
         v2_2[3] = 2;
         assert_eq!(timestamp(v2_2), None);
+    }
+
+    #[test]
+    fn camouflaged_ts_detects_image_prefix_and_rejects_corrupt_ts_or_plain_images() {
+        let mut valid_ts = ts_packets(5);
+        for pkt in valid_ts.chunks_mut(188) {
+            pkt[3] = 0x10; // payload-only adaptation_field_control = 01
+        }
+        // 848 字节 BMP 伪装头（复现真实采集站分段）
+        let mut bmp_prefix = vec![0u8; 848];
+        bmp_prefix[0] = b'B';
+        bmp_prefix[1] = b'M';
+        let bmp_wrapped = [bmp_prefix.as_slice(), &valid_ts].concat();
+        assert_eq!(camouflaged_ts_offset(&bmp_wrapped), Some(848));
+
+        // PNG 与 GIF89a（首字节 'G' == 0x47）伪装头均可准确剥离
+        let png_wrapped = [&b"\x89PNG\r\n\x1a\n"[..], &[0u8; 120], &valid_ts].concat();
+        assert_eq!(camouflaged_ts_offset(&png_wrapped), Some(128));
+        let gif_wrapped = [&b"GIF89a"[..], &[0u8; 58], &valid_ts].concat();
+        assert_eq!(camouflaged_ts_offset(&gif_wrapped), Some(64));
+
+        // 纯图片与 HTML 不得误判
+        assert_eq!(
+            camouflaged_ts_offset(&[&b"GIF89a"[..], &[0u8; 2048]].concat()),
+            None
+        );
+        assert_eq!(
+            camouflaged_ts_offset(b"<html><body>404 Not Found</body></html>"),
+            None
+        );
+
+        // 首字节 0x47 但非 GIF 的损坏 TS（如第 2 包损坏）不得跳过首包掩盖错误
+        let mut corrupt_ts = valid_ts.clone();
+        corrupt_ts[188] = 0x00;
+        assert_eq!(camouflaged_ts_offset(&corrupt_ts), None);
     }
 }

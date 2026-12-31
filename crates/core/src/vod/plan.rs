@@ -322,6 +322,86 @@ impl Plan {
         self.clip.as_ref()
     }
 
+    /// 返回每个可合并组按参考主轨计算的声明总时长（微秒）。
+    pub(crate) fn group_durations_us(&self) -> Vec<u64> {
+        let primary = self.media.first().copied().unwrap_or(0);
+        self.groups
+            .iter()
+            .map(|ranges| {
+                self.tracks[primary].segments[ranges[primary].clone()]
+                    .iter()
+                    .map(|s| s.duration_us)
+                    .fold(0u64, u64::saturating_add)
+            })
+            .collect()
+    }
+
+    /// 剔除 `keep[g] == false` 的异构短插播组，将其各轨分片记入 `skipped`（`MissReason::Unmergeable`）并重建组索引与起点。
+    /// 返回每条轨被剔除的分片掩码（对应调用前 `tracks[t].segments` 下标），供调用方同步裁剪 `names` 与 `items`。
+    pub(crate) fn retain_groups(&mut self, keep: &[bool]) -> Vec<Vec<bool>> {
+        assert_eq!(keep.len(), self.groups.len(), "掩码长度须与组数一致");
+        let track_count = self.tracks.len();
+        let mut keep_seg: Vec<Vec<bool>> = self
+            .tracks
+            .iter()
+            .map(|t| vec![false; t.segments.len()])
+            .collect();
+        for (g_idx, ranges) in self.groups.iter().enumerate() {
+            if keep[g_idx] {
+                for (t, range) in ranges.iter().enumerate() {
+                    for i in range.clone() {
+                        keep_seg[t][i] = true;
+                    }
+                }
+            }
+        }
+
+        let mut new_ranges_per_track: Vec<Vec<Range<usize>>> = vec![Vec::new(); track_count];
+        for t in 0..track_count {
+            let old_segs = std::mem::take(&mut self.tracks[t].segments);
+            let old_offs = std::mem::take(&mut self.tracks[t].offsets_us);
+            let mut new_segs = Vec::with_capacity(old_segs.len());
+            let mut new_offs = Vec::with_capacity(old_offs.len());
+            for (g_idx, ranges) in self.groups.iter().enumerate() {
+                let range = &ranges[t];
+                if keep[g_idx] {
+                    let start = new_segs.len();
+                    for i in range.clone() {
+                        new_segs.push(old_segs[i].clone());
+                        new_offs.push(old_offs[i]);
+                    }
+                    new_ranges_per_track[t].push(start..new_segs.len());
+                } else {
+                    for seg in &old_segs[range.clone()] {
+                        self.tracks[t]
+                            .skipped
+                            .push((seg.sequence, MissReason::Unmergeable));
+                    }
+                }
+            }
+            self.tracks[t].segments = new_segs;
+            self.tracks[t].offsets_us = new_offs;
+            self.tracks[t].skipped.sort_by_key(|(seq, _)| *seq);
+        }
+
+        let new_group_count = new_ranges_per_track.first().map_or(0, Vec::len);
+        self.groups = (0..new_group_count)
+            .map(|g| {
+                (0..track_count)
+                    .map(|t| new_ranges_per_track[t][g].clone())
+                    .collect()
+            })
+            .collect();
+        let durations = self.group_durations_us();
+        self.group_starts_us.clear();
+        let mut cursor_us = 0u64;
+        for d in durations {
+            self.group_starts_us.push(cursor_us);
+            cursor_us = cursor_us.saturating_add(d);
+        }
+        keep_seg
+    }
+
     /// 各轨要下载分片在统一播放时间线上的起始时刻（微秒），与 `tracks[t].segments` 一一对应。
     /// 组内计入前置 EXT-X-GAP 分片时长，跨组按第一条音视频轨前序各组总时长对齐，保证伴随轨提权时间窗不漂移。
     pub(crate) fn segment_starts_us(&self) -> Vec<Vec<u64>> {

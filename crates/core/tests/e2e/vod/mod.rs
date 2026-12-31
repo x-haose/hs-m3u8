@@ -3,6 +3,7 @@
 
 mod audio_only;
 mod clip;
+mod compat;
 mod decrypt;
 mod errors;
 mod hooks;

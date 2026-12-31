@@ -73,8 +73,9 @@ impl ContentError {
 
 /// 校验取到的 `data`：fMP4 的 init 段与分片见 [`fmp4::check`]（init 段按它自己的 trex；不是 fMP4 而是 TS 的 init 段
 /// 报不支持），并把长度写 0 的最后一个 box 改写成实际长度（见 [`fmp4::seal`]）；没有 init 段的分片须认得出格式（见
-/// [`standalone::read_head`]），截在 TS 包、帧或标签中间的为没写完（见 [`standalone::truncated`]）；字幕的文本不在这里核对。
-pub(crate) fn check(data: &mut [u8], container: &Container) -> Result<(), ContentError> {
+/// [`standalone::read_head`]），对带 BMP/PNG/GIF/JPEG 等前导伪装头的合法 MPEG-TS 自动就地剥离伪装头，截在 TS 包、帧或标签
+/// 中间的为没写完（见 [`standalone::truncated`]）；字幕的文本不在这里核对。
+pub(crate) fn check(data: &mut Vec<u8>, container: &Container) -> Result<(), ContentError> {
     match container {
         Container::Fmp4Init => {
             let trex = fmp4::trex_sample_sizes(data).map_err(|p| init_problem(p, data))?;
@@ -87,9 +88,23 @@ pub(crate) fn check(data: &mut [u8], container: &Container) -> Result<(), Conten
         Container::Standalone => match standalone_head(data) {
             Some(found) if standalone::truncated(data, &found) => Err(ContentError::Incomplete),
             Some(_) => Ok(()),
-            None => Err(ContentError::Invalid(
-                IntegrityFailure::UnrecognizedSegment(head(data)),
-            )),
+            None => {
+                if let Some(offset) = standalone::camouflaged_ts_offset(data) {
+                    let ts_head = standalone::Head {
+                        format: Format::Ts,
+                        data_start: 0,
+                        timestamp: None,
+                    };
+                    if standalone::truncated(&data[offset..], &ts_head) {
+                        return Err(ContentError::Incomplete);
+                    }
+                    data.drain(..offset);
+                    return Ok(());
+                }
+                Err(ContentError::Invalid(
+                    IntegrityFailure::UnrecognizedSegment(head(data)),
+                ))
+            }
         },
     }
 }
@@ -173,7 +188,30 @@ mod tests {
                 IntegrityFailure::UnrecognizedSegment("3c 68 74 6d 6c 3e".into())
             ))
         );
-        assert!(check(Vec::new()).is_err());
+        assert_eq!(
+            check(Vec::new()),
+            Err(ContentError::Invalid(
+                IntegrityFailure::UnrecognizedSegment(String::new())
+            ))
+        );
+
+        // 伪装 BMP 头包裹的 TS 应自动剥离前导字节；中途截断时仍报 Incomplete 以触发重试
+        let mut valid_ts = ts_packets(5);
+        for pkt in valid_ts.chunks_mut(188) {
+            pkt[3] = 0x10;
+        }
+        let mut bmp = vec![0u8; 848];
+        bmp[0] = b'B';
+        bmp[1] = b'M';
+        let mut wrapped = [bmp.as_slice(), &valid_ts].concat();
+        assert_eq!(super::check(&mut wrapped, &Container::Standalone), Ok(()));
+        assert_eq!(wrapped, valid_ts);
+
+        let mut cut_wrapped = [bmp.as_slice(), &valid_ts[..4 * 188 + 50]].concat();
+        assert_eq!(
+            super::check(&mut cut_wrapped, &Container::Standalone),
+            Err(ContentError::Incomplete)
+        );
     }
 
     #[test]

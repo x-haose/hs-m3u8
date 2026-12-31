@@ -67,7 +67,7 @@ pub use crate::files::{
     ExternalAudio, ExternalInputs, ExternalSubtitle, FileInput, FileStreamsInfo, MergeSubtitles,
     merge_files, merge_files_with_subtitles, probe_file_streams, write_files_with_subtitles,
 };
-pub use crate::hls::{check, remux, remux_with_external};
+pub use crate::hls::{check, compatible_group_classes, remux, remux_with_external};
 pub use crate::iso639::{language_aliases, same_language};
 pub use crate::subtitles::{align_subtitles, align_subtitles_from};
 pub use crate::text_samples::{TextSample, text_samples};

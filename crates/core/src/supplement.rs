@@ -5,7 +5,7 @@
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use hs_m3u8_hls::Renditions;
 use hs_m3u8_remux::{
@@ -139,7 +139,7 @@ pub(crate) async fn run(
                 Permit::Vod,
                 &cancel,
             );
-            let manifest_cell = OnceLock::new();
+            let manifest_cell = RwLock::new(None);
             let priority = Arc::new(Mutex::new(None));
             let (plan, groups) = vod::download(
                 &mut fetcher,

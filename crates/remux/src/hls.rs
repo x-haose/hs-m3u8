@@ -121,6 +121,73 @@ pub fn check(
     Ok(())
 }
 
+/// 将各不连续段组按「能否合并进同一 `container` 文件」划分为互容等价类（每个等价类为原组下标列表）。
+///
+/// 仅当跨组参数/布局/配置不同（`ParamsChanged` / `LayoutChanged` / `ConfigChanged`）时分入新类；
+/// 若某组自身编码不被目标容器支持或存在其他不可恢复错误，照常返回该错误，绝不掩盖容器不支持的编码问题。
+pub fn compatible_group_classes(
+    streams: &[Streams],
+    groups: &[(usize, &DiscontinuityGroup)],
+    container: Container,
+) -> Result<Vec<Vec<usize>>, Error> {
+    init();
+    validate(streams, groups)?;
+    let cancel = Cancel::never();
+    let tracks = streams.len();
+    type ClassRef = (Vec<Vec<Desc>>, Vec<Option<crate::inband::Inband>>);
+    let mut classes: Vec<(Option<ClassRef>, Vec<usize>)> = Vec::new();
+
+    for (pos, &numbered) in groups.iter().enumerate() {
+        let mut matched_class = None;
+        for (class_idx, (class_ref, _)) in classes.iter().enumerate() {
+            let Some((layout, references)) = class_ref.as_ref() else {
+                continue;
+            };
+            let res = judgeable(
+                open_group(
+                    streams,
+                    numbered,
+                    Some(layout.as_slice()),
+                    container,
+                    &cancel,
+                )
+                .and_then(|opened| primed(opened, layout, references)),
+            );
+            match res {
+                Ok(_) => {
+                    matched_class = Some(class_idx);
+                    break;
+                }
+                Err(Error::Unsupported(
+                    Unsupported::ParamsChanged { .. }
+                    | Unsupported::LayoutChanged { .. }
+                    | Unsupported::ConfigChanged { .. },
+                )) => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        if let Some(class_idx) = matched_class {
+            classes[class_idx].1.push(pos);
+            continue;
+        }
+        let opened = judgeable(open_group(streams, numbered, None, container, &cancel))?;
+        let class_ref = match opened {
+            Some(first) => {
+                let layout = layout_of(&first, tracks)?;
+                let outputs = layout.iter().map(Vec::len).sum();
+                let references = match judgeable(primed(first, &layout, &[]))? {
+                    Some(sources) => references_of(&sources, outputs),
+                    None => vec![None; outputs],
+                };
+                Some((layout, references))
+            }
+            None => None,
+        };
+        classes.push((class_ref, vec![pos]));
+    }
+    Ok(classes.into_iter().map(|(_, indices)| indices).collect())
+}
+
 /// 一个不连续段组与报错时用的组号。
 pub(crate) type Numbered<'a> = (usize, &'a DiscontinuityGroup);
 
