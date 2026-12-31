@@ -62,21 +62,29 @@ const PROBE_LEN: usize = 2 * TS_PACKET;
 /// 允许前导伪装头（如 BMP / PNG / GIF / JPEG）的最大搜索字节数（64 KiB）。
 const MAX_CAMO_PREFIX: usize = 64 * 1024;
 
-/// 识别伪装头之后的 TS 至少连续验证的包数，防止 HTML/图片字节偶然碰撞 `0x47`。
+/// 识别伪装头之后的 TS 至少连续验证的包数，防止图片压缩字节偶然碰撞 `0x47`。
 const CAMO_VERIFY_PACKETS: usize = 4;
 
-/// 扫描带前导伪装头（如 BMP / PNG / GIF / JPEG 等非 TS 前缀）的 MPEG-TS 起点偏移。
+/// 验证非 PAT 起头分片时向后核对同 PID 复现的最大包数。
+const CAMO_PID_SCAN_PACKETS: usize = 16;
+
+fn has_camouflage_magic(data: &[u8]) -> bool {
+    data.starts_with(b"\x89PNG\r\n\x1a\n")
+        || data.starts_with(&[0xff, 0xd8, 0xff])
+        || data.starts_with(b"GIF87a")
+        || data.starts_with(b"GIF89a")
+        || (data.len() >= 14 && data.starts_with(b"BM") && data[6..10] == [0, 0, 0, 0])
+        || (data.len() >= 12 && data.starts_with(b"RIFF") && &data[8..12] == b"WEBP")
+}
+
+/// 扫描带前导图片伪装头（PNG / JPEG / GIF / BMP / WebP）的 MPEG-TS 起点偏移。
 ///
-/// 要求从偏移 `offset >= 1` 起至少连续 4 个间隔 188 字节的合法 TS 包头
-/// （同步字节 `0x47`、无传输错误位、非保留 adaptation_field_control）。以 `0x47` 起头且非已知
-/// GIF 文件头的坏 TS 不会跳过首包，避免掩盖真正损坏的分片。
+/// 仅当开头明确命中已知伪装容器魔数时才启动扫描，绝不跳过未伪装但首包损坏的 TS 分片；
+/// 起点包除连续 4 包合法未加扰 TS 头与合法自适应区长度外，还须为合法 PAT（`PID == 0`）或与后续包共享有效 PID，
+/// 消除在 `real_offset - 188` 处退化为单包随机碰撞的误判。
 pub fn camouflaged_ts_offset(data: &[u8]) -> Option<usize> {
     let min_tail = CAMO_VERIFY_PACKETS * TS_PACKET;
-    if data.len() <= min_tail {
-        return None;
-    }
-    // 以 0x47 开头时仅放行明确是 GIF 图片伪装头（'G' == 0x47）的场景，绝不跳过坏 TS 首包
-    if data[0] == 0x47 && !data.starts_with(b"GIF8") {
+    if data.len() <= min_tail || !has_camouflage_magic(data) {
         return None;
     }
     let max_offset = (data.len() - min_tail).min(MAX_CAMO_PREFIX);
@@ -88,18 +96,76 @@ pub fn camouflaged_ts_offset(data: &[u8]) -> Option<usize> {
     None
 }
 
+fn ts_packet_pid(pkt: &[u8]) -> u16 {
+    (u16::from(pkt[1] & 0x1f) << 8) | u16::from(pkt[2])
+}
+
+fn is_valid_unscrambled_ts_packet(pkt: &[u8]) -> bool {
+    if pkt[0] != 0x47 {
+        return false;
+    }
+    // TEI 须为 0，且 standalone 明文 TS 的 transport_scrambling_control (bits 7..6) 须为 00
+    if (pkt[1] & 0x80) != 0 || (pkt[3] & 0xc0) != 0 {
+        return false;
+    }
+    match (pkt[3] >> 4) & 0x03 {
+        0b00 => false,
+        0b01 => true,
+        0b10 => pkt[4] == 183,
+        0b11 => pkt[4] <= 182,
+        _ => unreachable!(),
+    }
+}
+
+fn is_valid_psi_start_packet(pkt: &[u8]) -> bool {
+    let pid = ts_packet_pid(pkt);
+    if !matches!(pid, 0x0000 | 0x0011) || (pkt[1] & 0x40) == 0 {
+        return false;
+    }
+    let payload_start = match (pkt[3] >> 4) & 0x03 {
+        0b01 => 4usize,
+        0b11 => 5usize + usize::from(pkt[4]),
+        _ => return false,
+    };
+    if payload_start >= TS_PACKET {
+        return false;
+    }
+    let pointer = usize::from(pkt[payload_start]);
+    let table_id_pos = payload_start + 1 + pointer;
+    if table_id_pos >= TS_PACKET {
+        return false;
+    }
+    let table_id = pkt[table_id_pos];
+    (pid == 0x0000 && table_id == 0x00) || (pid == 0x0011 && matches!(table_id, 0x42 | 0x46))
+}
+
 fn is_valid_ts_run(tail: &[u8]) -> bool {
     for k in 0..CAMO_VERIFY_PACKETS {
         let at = k * TS_PACKET;
-        if tail[at] != 0x47 {
-            return false;
-        }
-        // TEI (transport_error_indicator) 须为 0，adaptation_field_control (bits 5..4) 不可为保留值 00
-        if tail[at + 1] & 0x80 != 0 || ((tail[at + 3] >> 4) & 0x03) == 0 {
+        if !is_valid_unscrambled_ts_packet(&tail[at..at + TS_PACKET]) {
             return false;
         }
     }
-    true
+    let first_pkt = &tail[..TS_PACKET];
+    if is_valid_psi_start_packet(first_pkt) {
+        return true;
+    }
+    let first_pid = ts_packet_pid(first_pkt);
+    if first_pid == 0x1fff {
+        return false;
+    }
+    let scan_packets = (tail.len() / TS_PACKET).min(CAMO_PID_SCAN_PACKETS);
+    for k in 1..scan_packets {
+        let at = k * TS_PACKET;
+        let pkt = &tail[at..at + TS_PACKET];
+        if !is_valid_unscrambled_ts_packet(pkt) {
+            return false;
+        }
+        if ts_packet_pid(pkt) == first_pid {
+            return true;
+        }
+    }
+    false
 }
 
 /// ID3v1 标签的字节数（MP3 文件末尾，以 `TAG` 开头）。
@@ -535,10 +601,14 @@ mod tests {
         for pkt in valid_ts.chunks_mut(188) {
             pkt[3] = 0x10; // payload-only adaptation_field_control = 01
         }
-        // 848 字节 BMP 伪装头（复现真实采集站分段）
+        // 848 字节 BMP 伪装头（即使在 848 - 188 = 660 处植入伪造 0x47 + 合法 afc + 随机 PID，也绝不在 660 提前误命中）
         let mut bmp_prefix = vec![0u8; 848];
         bmp_prefix[0] = b'B';
         bmp_prefix[1] = b'M';
+        bmp_prefix[848 - 188] = 0x47;
+        bmp_prefix[848 - 188 + 1] = 0x05;
+        bmp_prefix[848 - 188 + 2] = 0x55;
+        bmp_prefix[848 - 188 + 3] = 0x10;
         let bmp_wrapped = [bmp_prefix.as_slice(), &valid_ts].concat();
         assert_eq!(camouflaged_ts_offset(&bmp_wrapped), Some(848));
 
@@ -562,5 +632,10 @@ mod tests {
         let mut corrupt_ts = valid_ts.clone();
         corrupt_ts[188] = 0x00;
         assert_eq!(camouflaged_ts_offset(&corrupt_ts), None);
+
+        // 首字节本身损坏（非伪装图片魔数）的 TS 分片亦严禁跳过首包
+        let mut corrupt_first_byte = valid_ts;
+        corrupt_first_byte[0] = 0x00;
+        assert_eq!(camouflaged_ts_offset(&corrupt_first_byte), None);
     }
 }

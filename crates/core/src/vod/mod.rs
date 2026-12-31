@@ -198,11 +198,17 @@ pub(crate) async fn download(
                 }
             });
             let keep_seg = plan.retain_groups(&keep);
+            let new_starts = plan.segment_starts_us();
             for t in 0..plan.tracks.len() {
                 let mut mask = keep_seg[t].iter().copied();
                 names[t].retain(|_| mask.next().unwrap_or(false));
                 let mut mask_items = keep_seg[t].iter().copied();
                 items[t].retain(|_| mask_items.next().unwrap_or(false));
+                for (slot, &start_us) in items[t].iter_mut().zip(&new_starts[t]) {
+                    if let Some(item) = slot.as_mut() {
+                        item.start_us = start_us;
+                    }
+                }
             }
             *manifest
                 .write()

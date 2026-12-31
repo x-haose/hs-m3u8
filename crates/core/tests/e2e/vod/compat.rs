@@ -182,3 +182,47 @@ b1.ts
         "{err:?}"
     );
 }
+
+/// 异构段落时长超过 35s（如 90s 番剧片头/片尾 OP/ED，即便总正片占比超过 80%）时，绝不当作贴片广告静默删除，
+/// 严格报出 `ParamsChanged` 并保留已下分片供用户处理。
+#[tokio::test(flavor = "multi_thread")]
+async fn long_90s_op_ed_heterogeneous_group_is_never_silently_dropped() {
+    let dir = test_dir("vod_preserve_90s_op_ed");
+    let server = Server::start().await;
+    server.put("op.ts", fixture("ts_a/seg0.ts"));
+    for i in 0..4 {
+        server.put(
+            &format!("main_{i}.ts"),
+            fixture(&format!("ts_long/seg{i}.ts")),
+        );
+    }
+    // OP 声明 90s（<= 旧阈值 120s 且 < 20% 总长 690s），正片共 600s
+    let playlist = "\
+#EXTM3U
+#EXT-X-TARGETDURATION:150
+#EXTINF:90.0,
+op.ts
+#EXT-X-DISCONTINUITY
+#EXTINF:150.0,
+main_0.ts
+#EXTINF:150.0,
+main_1.ts
+#EXTINF:150.0,
+main_2.ts
+#EXTINF:150.0,
+main_3.ts
+#EXT-X-ENDLIST
+";
+    server.put("index.m3u8", playlist);
+
+    let err = run(request(server.url("index.m3u8"), &dir))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::Unsupported(Unsupported::Merge(MergeUnsupported::ParamsChanged { .. }))
+        ),
+        "{err:?}"
+    );
+}

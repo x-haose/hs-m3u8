@@ -428,11 +428,40 @@ impl Http {
             }),
             if_range: None,
         };
-        let (url, response, clock) = self.send(purpose, url, &request, cancel).await?;
-        check_status(&response, &url, range)?;
-        self.streaming(url, response, clock, held)
+        let was_http1 = self
+            .clients
+            .http1_origins()
+            .lock()
+            .expect("源站降级集合持锁期间不会 panic")
+            .contains(&url.origin());
+        let (final_url, response, clock) = self.send(purpose, url, &request, cancel).await?;
+        check_status(&response, &final_url, range)?;
+        match self
+            .streaming(final_url.clone(), response, clock, held)
             .read_to_end(Vec::new(), body_limit(purpose), purpose, range, cancel)
             .await
+        {
+            Ok(resp) => Ok(resp),
+            Err(err) => {
+                let downgraded_mid_body = !was_http1
+                    && self
+                        .clients
+                        .http1_origins()
+                        .lock()
+                        .expect("源站降级集合持锁期间不会 panic")
+                        .contains(&final_url.origin());
+                if !downgraded_mid_body {
+                    return Err(err);
+                }
+                let held_retry = self.acquire(purpose, permit, cancel).await?;
+                let (retry_url, retry_resp, retry_clock) =
+                    self.send(purpose, url, &request, cancel).await?;
+                check_status(&retry_resp, &retry_url, range)?;
+                self.streaming(retry_url, retry_resp, retry_clock, held_retry)
+                    .read_to_end(Vec::new(), body_limit(purpose), purpose, range, cancel)
+                    .await
+            }
+        }
     }
 
     /// 发出 GET `url`、收到响应头即返回，响应体由调用方读（见 [`Streaming`]）；用于文件任务、认出地址是什么与取回小资

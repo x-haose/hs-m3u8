@@ -537,8 +537,9 @@ pub(crate) fn write_subtitle_files(
     Ok(())
 }
 
-/// 针对点播多不连续段组遭遇跨组变参冲突（如采集站插播的异构贴片广告）时，按主正片压倒性时长占比自动选出
-/// 可合并的兼容主组；若冲突组并非短时插播（如两段相近时长的异构拼接视频），返回 `Ok(None)` 保留原错误。
+/// 针对点播纯 TS 多不连续段组遭遇跨组变参冲突（如采集站插播的短时异构贴片广告）时，按主正片压倒性时长占比自动选出
+/// 可合并的兼容主组；若含 fMP4 init 段、存在首片不可判定组、或冲突组并非短时贴片（单组 `> 35s` 或累计剔除 `> 60s`），
+/// 返回 `Ok(None)` 保留原错误与任务目录，绝不静默误删正片片头/片尾/彩蛋。
 pub(crate) fn pick_dominant_compatible_groups(
     streams: &[Streams],
     groups: &[(usize, Vec<GroupTrack>)],
@@ -546,11 +547,18 @@ pub(crate) fn pick_dominant_compatible_groups(
     container: Container,
     work_dir: &Path,
 ) -> Result<Option<Vec<bool>>, Error> {
-    const DOMINANT_MIN_PERCENT: u128 = 70;
-    const AD_MAX_DURATION_US: u64 = 120_000_000;
+    const DOMINANT_MIN_PERCENT: u128 = 75;
+    const AD_MAX_DURATION_US: u64 = 35_000_000;
+    const AD_MAX_TOTAL_DURATION_US: u128 = 60_000_000;
     const AD_MAX_SINGLE_PERCENT: u128 = 20;
 
     if groups.len() < 2 || groups.len() != durations_us.len() {
+        return Ok(None);
+    }
+    if groups
+        .iter()
+        .any(|(_, tracks)| tracks.iter().any(|gt| gt.init.is_some()))
+    {
         return Ok(None);
     }
     let total_us: u128 = durations_us.iter().map(|&d| u128::from(d)).sum();
@@ -584,16 +592,19 @@ pub(crate) fn pick_dominant_compatible_groups(
     for &idx in best_class {
         keep[idx] = true;
     }
-    // 严格防误杀：每个被剔除的冲突组须为短时插播（<= 120s、单段占比 < 20%、且主正片时长至少为其 3 倍）
+    // 严格防误杀：每个被剔除的冲突组须为短时插播（单组 <= 35s、整片累计剔除 <= 60s、单组占比 < 20%、主正片至少为其 3 倍）
+    let mut dropped_total_us: u128 = 0;
     for (idx, &kept) in keep.iter().enumerate() {
         if kept {
             continue;
         }
         let d = durations_us[idx];
         let d128 = u128::from(d);
+        dropped_total_us = dropped_total_us.saturating_add(d128);
         if d > AD_MAX_DURATION_US
+            || dropped_total_us > AD_MAX_TOTAL_DURATION_US
             || d128 * 100 >= total_us * AD_MAX_SINGLE_PERCENT
-            || best_us < d128 * 3
+            || best_us < dropped_total_us * 3
         {
             return Ok(None);
         }

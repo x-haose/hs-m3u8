@@ -171,19 +171,17 @@ pub fn compatible_group_classes(
             continue;
         }
         let opened = judgeable(open_group(streams, numbered, None, container, &cancel))?;
-        let class_ref = match opened {
-            Some(first) => {
-                let layout = layout_of(&first, tracks)?;
-                let outputs = layout.iter().map(Vec::len).sum();
-                let references = match judgeable(primed(first, &layout, &[]))? {
-                    Some(sources) => references_of(&sources, outputs),
-                    None => vec![None; outputs],
-                };
-                Some((layout, references))
-            }
-            None => None,
+        let Some(first) = opened else {
+            // 任一组仅凭首片无法判定参数或关键帧时，禁止基于不完整信息划分等价类或自动删组
+            return Ok(Vec::new());
         };
-        classes.push((class_ref, vec![pos]));
+        let layout = layout_of(&first, tracks)?;
+        let outputs = layout.iter().map(Vec::len).sum();
+        let Some(sources) = judgeable(primed(first, &layout, &[]))? else {
+            return Ok(Vec::new());
+        };
+        let references = references_of(&sources, outputs);
+        classes.push((Some((layout, references)), vec![pos]));
     }
     Ok(classes.into_iter().map(|(_, indices)| indices).collect())
 }

@@ -80,7 +80,11 @@ fn is_http2_protocol_chain(error: &(dyn std::error::Error + 'static)) -> bool {
         }
         if saw_h2
             && (lower.contains("protocol error")
+                || lower.contains("endpoint requires http/1.1")
+                || lower.contains("http_1_1_required")
+                || lower.contains("header compression context")
                 || lower.contains("compression error")
+                || lower.contains("frame with invalid size")
                 || lower.contains("frame size error")
                 || lower.contains("malformed")
                 || lower.contains("invalid header"))
